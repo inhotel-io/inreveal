@@ -119,6 +119,7 @@ features:
       - checksum-tombstone
       - switch-back-to-immich
       - storage-usage-accounting
+      - asset-licensing-metadata
     risk: high
     domains: [server, web, database, ci, e2e]
     owned_paths:
@@ -126,6 +127,7 @@ features:
       - server/src/controllers/storage-migration.controller.ts
       - server/src/backends/s3-storage.backend.ts
       - server/src/gallery/storage-usage*.ts
+      - server/src/gallery/asset-licensing-metadata*.ts
       - web/src/routes/admin/storage-migration/**
       - web/src/lib/components/import/**
       - web/src/lib/managers/import-manager.svelte.ts
@@ -135,6 +137,7 @@ features:
       - .github/workflows/storage-migration*.yml
       - .github/workflows/gallery-revert-to-immich-validation.yml
     upstream_extension_paths:
+      - server/src/dtos/asset.dto.ts
       - server/src/services/base.service.ts
       - server/src/services/media.service.ts
       - server/src/services/metadata.service.ts
