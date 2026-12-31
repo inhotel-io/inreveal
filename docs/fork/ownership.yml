@@ -727,12 +727,13 @@ features:
 
   # inReveal's own additions. Gallery does not carry them, so every update from Gallery has to keep them.
   inreveal:
-    title: inReveal Derived Image Presets And Licensing Metadata
+    title: inReveal Derived Image Presets, Licensing Metadata And Image Build
     aliases:
       - derived-image-presets
       - asset-licensing-metadata
+      - inreveal-server-image
     risk: high
-    domains: [server, web, database, docs, e2e, config]
+    domains: [server, web, database, ci, docs, e2e, config]
     owned_paths:
       # derived image presets (specs/2026-09-22-derived-image-presets-design.md)
       - native/crates/native_core/src/cover.rs
@@ -753,6 +754,10 @@ features:
       - e2e/src/specs/server/api/derived-image.e2e-spec.ts
       # typed `licensing` metadata (specs/asset-licensing-metadata.md)
       - server/src/gallery/dtos/asset-licensing-metadata.dto*.ts
+      # the server image
+      - .gcloudignore
+      - .github/workflows/inreveal-build-server.yml
+      - cloudbuild.yaml
     upstream_extension_paths:
       - native/crates/native_core/src/lib.rs
       - native/crates/native_core_node/src/lib.rs
