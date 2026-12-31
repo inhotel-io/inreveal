@@ -1,11 +1,16 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import handlebar from 'handlebars';
 import { DateTime } from 'luxon';
 import path from 'node:path';
 import sanitize from 'sanitize-filename';
-import { StorageCore } from 'src/cores/storage.core';
-import { OnEvent, OnJob } from 'src/decorators';
-import { SystemConfigTemplateStorageOptionDto } from 'src/dtos/system-config.dto';
+import { StorageCore } from 'src/cores/storage.core.js';
+import { OnEvent, OnJob } from 'src/decorators.js';
+import {
+  ConfigTemplateStorageOptionDto,
+  StorageTemplateOptionsResponseDto,
+  StorageTemplatePreviewDto,
+  StorageTemplatePreviewResponseDto,
+} from 'src/dtos/config.dto.js';
 import {
   AssetFileType,
   AssetPathType,
@@ -15,12 +20,17 @@ import {
   JobStatus,
   QueueName,
   StorageFolder,
-} from 'src/enum';
-import { ArgOf } from 'src/repositories/event.repository';
-import { BaseService } from 'src/services/base.service';
-import { JobOf, StorageAsset } from 'src/types';
-import { getAssetFile } from 'src/utils/asset.util';
-import { getFilenameExtension, getLivePhotoMotionFilename } from 'src/utils/file';
+} from 'src/enum.js';
+import {
+  getTemplateLibraryRoot,
+  isManualOnlyTemplateMove,
+  isTemplateDestinationTaken,
+} from 'src/gallery/utils/storage-template-s3.js';
+import type { ArgOf } from 'src/repositories/event.repository.js';
+import { BaseService } from 'src/services/base.service.js';
+import type { JobOf, StorageAsset } from 'src/types.js';
+import { getAssetFile } from 'src/utils/asset.util.js';
+import { getFilenameExtension, getLivePhotoMotionFilename } from 'src/utils/file.js';
 
 const storageTokens = {
   secondOptions: ['s', 'ss', 'SSS'],
@@ -73,6 +83,23 @@ interface RenderMetadata {
   lensModel: string | null;
 }
 
+const exampleMetadata: RenderMetadata = {
+  asset: {
+    fileCreatedAt: new Date('2022-02-03T04:56:05.250'),
+    originalPath: '/upload/test/IMAGE_56437.jpg',
+    type: AssetType.Image,
+    id: 'a8312960-e277-447d-b4ea-56717ccba856',
+  } as StorageAsset,
+  filename: 'IMAGE_56437',
+  extension: 'jpg',
+  albumName: 'Album Name',
+  albumStartDate: new Date('2021-12-31T05:32:41.750'),
+  albumEndDate: new Date('2023-05-06T09:15:17.100'),
+  make: 'FUJIFILM',
+  model: 'X-T50',
+  lensModel: 'XF27mm F2.8 R WR',
+};
+
 @Injectable()
 export class StorageTemplateService extends BaseService {
   private _template: {
@@ -92,10 +119,12 @@ export class StorageTemplateService extends BaseService {
   @OnEvent({ name: 'ConfigInit' })
   onConfigInit({ newConfig }: ArgOf<'ConfigInit'>) {
     const template = newConfig.storageTemplate.template;
-    if (!this._template || template !== this.template.raw) {
-      this.logger.debug(`Compiling new storage template: ${template}`);
-      this._template = this.compile(template);
+    if (this._template && template === this.template.raw) {
+      return;
     }
+
+    this.logger.debug(`Compiling new storage template: ${template}`);
+    this._template = this.compile(template);
   }
 
   @OnEvent({ name: 'ConfigUpdate', server: true })
@@ -106,31 +135,30 @@ export class StorageTemplateService extends BaseService {
   @OnEvent({ name: 'ConfigValidate' })
   onConfigValidate({ newConfig }: ArgOf<'ConfigValidate'>) {
     try {
-      const { compiled } = this.compile(newConfig.storageTemplate.template);
-      this.render(compiled, {
-        asset: {
-          fileCreatedAt: new Date(),
-          originalPath: '/upload/test/IMG_123.jpg',
-          type: AssetType.Image,
-          id: 'd587e44b-f8c0-4832-9ba3-43268bbf5d4e',
-        } as StorageAsset,
-        filename: 'IMG_123',
-        extension: 'jpg',
-        albumName: 'album',
-        albumStartDate: new Date(),
-        albumEndDate: new Date(),
-        make: 'FUJIFILM',
-        model: 'X-T50',
-        lensModel: 'XF27mm F2.8 R WR',
-      });
+      this.renderExample(newConfig.storageTemplate.template);
     } catch (error) {
       this.logger.warn(`Storage template validation failed: ${JSON.stringify(error)}`);
       throw new Error('Invalid storage template', { cause: error });
     }
   }
 
-  getStorageTemplateOptions(): SystemConfigTemplateStorageOptionDto {
+  getStorageTemplateOptions(): ConfigTemplateStorageOptionDto {
     return { ...storageTokens, presetOptions: storagePresets };
+  }
+
+  getAdminStorageTemplateOptions(): StorageTemplateOptionsResponseDto {
+    return {
+      ...storageTokens,
+      presets: storagePresets.map((template) => ({ template, preview: this.renderExample(template) })),
+    };
+  }
+
+  previewStorageTemplate({ template }: StorageTemplatePreviewDto): StorageTemplatePreviewResponseDto {
+    try {
+      return { preview: this.renderExample(template) };
+    } catch {
+      throw new BadRequestException('Invalid storage template');
+    }
   }
 
   @OnEvent({ name: 'AssetMetadataExtracted' })
@@ -151,8 +179,7 @@ export class StorageTemplateService extends BaseService {
       return JobStatus.Failed;
     }
 
-    if (!path.isAbsolute(asset.originalPath)) {
-      this.logger.debug(`Skipping storage template migration for S3 asset ${id}`);
+    if (await isManualOnlyTemplateMove(asset, this.systemMetadataRepository)) {
       return JobStatus.Skipped;
     }
 
@@ -170,7 +197,9 @@ export class StorageTemplateService extends BaseService {
         return JobStatus.Failed;
       }
       const motionFilename = getLivePhotoMotionFilename(filename, livePhotoVideo.originalPath);
-      await this.moveAsset(livePhotoVideo, { storageLabel, filename: motionFilename }, asset);
+      if (!(await isManualOnlyTemplateMove(livePhotoVideo, this.systemMetadataRepository))) {
+        await this.moveAsset(livePhotoVideo, { storageLabel, filename: motionFilename }, asset);
+      }
     }
     return JobStatus.Success;
   }
@@ -196,16 +225,20 @@ export class StorageTemplateService extends BaseService {
       const filename = asset.originalFileName || asset.id;
       await this.moveAsset(asset, { storageLabel, filename });
 
-      // move motion part of live photo
-      if (asset.livePhotoVideoId) {
-        const livePhotoVideo = await this.assetJobRepository.getForStorageTemplateJob(asset.livePhotoVideoId, {
-          includeHidden: true,
-        });
-        if (livePhotoVideo) {
-          const motionFilename = getLivePhotoMotionFilename(filename, livePhotoVideo.originalPath);
-          await this.moveAsset(livePhotoVideo, { storageLabel, filename: motionFilename }, asset);
-        }
+      if (!asset.livePhotoVideoId) {
+        continue;
       }
+
+      // move motion part of live photo
+      const livePhotoVideo = await this.assetJobRepository.getForStorageTemplateJob(asset.livePhotoVideoId, {
+        includeHidden: true,
+      });
+      if (!livePhotoVideo) {
+        continue;
+      }
+
+      const motionFilename = getLivePhotoMotionFilename(filename, livePhotoVideo.originalPath);
+      await this.moveAsset(livePhotoVideo, { storageLabel, filename: motionFilename }, asset);
     }
 
     this.logger.debug('Cleaning up empty directories...');
@@ -229,12 +262,6 @@ export class StorageTemplateService extends BaseService {
     if (asset.isExternal || StorageCore.isAndroidMotionPath(asset.originalPath)) {
       // External assets are not affected by storage template
       // TODO: shouldn't this only apply to external assets?
-      return;
-    }
-
-    if (!path.isAbsolute(asset.originalPath)) {
-      // S3 relative keys cannot be moved through fs.rename — S3 has its own placement rules.
-      this.logger.debug(`Skipping storage template migration for S3 asset ${asset.id}`);
       return;
     }
 
@@ -275,7 +302,7 @@ export class StorageTemplateService extends BaseService {
   private async getTemplatePath(
     asset: StorageAsset,
     metadata: MoveAssetMetadata,
-    stillPhoto?: StorageAsset,
+    stillPhoto: StorageAsset = asset,
   ): Promise<string> {
     const { storageLabel, filename } = metadata;
 
@@ -286,7 +313,7 @@ export class StorageTemplateService extends BaseService {
       let extension = getFilenameExtension(source).split('.').pop() as string;
       const sanitized = sanitize(path.basename(filenameWithoutExtension, `.${extension}`));
       extension = extension?.toLowerCase();
-      const rootPath = StorageCore.getLibraryFolder({ id: asset.ownerId, storageLabel });
+      const rootPath = getTemplateLibraryRoot(source, { id: asset.ownerId, storageLabel });
 
       switch (extension) {
         case 'jpeg':
@@ -317,7 +344,7 @@ export class StorageTemplateService extends BaseService {
       let albumName = null;
       let albumStartDate = null;
       let albumEndDate = null;
-      const assetForMetadata = stillPhoto || asset;
+      const assetForMetadata = stillPhoto;
 
       if (this.template.needsAlbum) {
         // For motion videos, use the still photo's album information since motion videos
@@ -351,8 +378,14 @@ export class StorageTemplateService extends BaseService {
       const fullPath = path.normalize(path.join(rootPath, storagePath));
       let destination = `${fullPath}.${extension}`;
 
-      if (!fullPath.startsWith(rootPath)) {
-        this.logger.warn(`Skipped attempt to access an invalid path: ${fullPath}. Path should start with ${rootPath}`);
+      const relativePath = path.relative(rootPath, fullPath);
+      if (
+        !relativePath ||
+        relativePath === '..' ||
+        relativePath.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relativePath)
+      ) {
+        this.logger.warn(`Skipped attempt to access an invalid path: ${fullPath}. Path should be inside ${rootPath}`);
         return source;
       }
 
@@ -361,19 +394,19 @@ export class StorageTemplateService extends BaseService {
       }
 
       /**
-       * In case of migrating duplicate filename to a new path, we need to check if it is already migrated
-       * Due to the mechanism of appending +1, +2, +3, etc to the filename
-       *
-       * Example:
-       * Source = upload/abc/def/FullSizeRender+7.heic
-       * Expected Destination = upload/abc/def/FullSizeRender.heic
-       *
-       * The file is already at the correct location, but since there are other FullSizeRender.heic files in the
-       * destination, it was renamed to FullSizeRender+7.heic.
-       *
-       * The lines below will be used to check if the differences between the source and destination is only the
-       * +7 suffix, and if so, it will be considered as already migrated.
-       */
+      In case of migrating duplicate filename to a new path, we need to check if it is already migrated
+      Due to the mechanism of appending +1, +2, +3, etc to the filename
+
+      Example:
+      Source = upload/abc/def/FullSizeRender+7.heic
+      Expected Destination = upload/abc/def/FullSizeRender.heic
+
+      The file is already at the correct location, but since there are other FullSizeRender.heic files in the
+      destination, it was renamed to FullSizeRender+7.heic.
+
+      The lines below will be used to check if the differences between the source and destination is only the
+      +7 suffix, and if so, it will be considered as already migrated.
+      */
       if (source.startsWith(fullPath) && source.endsWith(`.${extension}`)) {
         const diff = source.replace(fullPath, '').replace(`.${extension}`, '');
         const hasDuplicationAnnotation = /^\+\d+$/.test(diff);
@@ -385,7 +418,7 @@ export class StorageTemplateService extends BaseService {
       let duplicateCount = 0;
 
       while (true) {
-        const isExists = await this.storageRepository.checkFileExists(destination);
+        const isExists = await isTemplateDestinationTaken(destination, this.storageRepository, this.logger);
         if (!isExists) {
           break;
         }
@@ -399,6 +432,10 @@ export class StorageTemplateService extends BaseService {
       this.logger.error(`Unable to get template path for ${filename}: ${error}`);
       return asset.originalPath;
     }
+  }
+
+  private renderExample(template: string) {
+    return this.render(this.compile(template).compiled, exampleMetadata);
   }
 
   private compile(template: string) {
@@ -415,28 +452,30 @@ export class StorageTemplateService extends BaseService {
     const substitutions: Record<string, string> = {
       filename,
       ext: extension,
-      filetype: asset.type == AssetType.Image ? 'IMG' : 'VID',
-      filetypefull: asset.type == AssetType.Image ? 'IMAGE' : 'VIDEO',
+      filetype: asset.type === AssetType.Image ? 'IMG' : 'VID',
+      filetypefull: asset.type === AssetType.Image ? 'IMAGE' : 'VIDEO',
       assetId: asset.id,
       assetIdShort: asset.id.slice(-12),
       //just throw into the root if it doesn't belong to an album
       album: (albumName && sanitize(albumName.replaceAll(/\.+/g, ''))) || '',
-      make: make ?? '',
-      model: model ?? '',
-      lensModel: lensModel ?? '',
+      make: sanitize(make ?? ''),
+      model: sanitize(model ?? ''),
+      lensModel: sanitize(lensModel ?? ''),
     };
 
     const dt = DateTime.fromJSDate(asset.fileCreatedAt);
 
     for (const token of Object.values(storageTokens).flat()) {
       substitutions[token] = dt.toFormat(token);
-      if (albumName) {
-        // Album date tokens are rendered in the server time zone to match storage template datetime behavior.
-        substitutions['album-startDate-' + token] = albumStartDate
-          ? DateTime.fromJSDate(albumStartDate).toFormat(token)
-          : '';
-        substitutions['album-endDate-' + token] = albumEndDate ? DateTime.fromJSDate(albumEndDate).toFormat(token) : '';
+      if (!albumName) {
+        continue;
       }
+
+      // Album date tokens are rendered in the server time zone to match storage template datetime behavior.
+      substitutions['album-startDate-' + token] = albumStartDate
+        ? DateTime.fromJSDate(albumStartDate).toFormat(token)
+        : '';
+      substitutions['album-endDate-' + token] = albumEndDate ? DateTime.fromJSDate(albumEndDate).toFormat(token) : '';
     }
 
     return template(substitutions).replaceAll(/\/{2,}/gm, '/');

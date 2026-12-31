@@ -1,4 +1,5 @@
-import { DatabaseExtension } from 'src/enum';
+import { describe, expect, it } from 'vitest';
+import { DatabaseExtension } from 'src/enum.js';
 import {
   ASSET_CHECKSUM_CONSTRAINT,
   isAssetChecksumConstraint,
@@ -8,8 +9,7 @@ import {
   tokenizeForSearch,
   updateLockedColumns,
   vectorIndexQuery,
-} from 'src/utils/database';
-import { describe, expect, it } from 'vitest';
+} from 'src/utils/database.js';
 
 describe('tokenizeForSearch', () => {
   describe('Latin text', () => {
@@ -151,8 +151,8 @@ describe('vectorIndexQuery', () => {
     });
     expect(result).toContain('CREATE INDEX IF NOT EXISTS clip_index ON smart_search');
     expect(result).toContain('USING vchordrq');
-    expect(result).toContain('vector_cosine_ops');
-    expect(result).toContain('residual_quantization = false');
+    expect(result).toContain('halfvec_cosine_ops');
+    expect(result).toContain('residual_quantization = true');
     expect(result).toContain('spherical_centroids = true');
     expect(result).toContain('lists = [1]');
   });
@@ -175,7 +175,7 @@ describe('vectorIndexQuery', () => {
     });
     expect(result).toContain('CREATE INDEX IF NOT EXISTS clip_index ON smart_search');
     expect(result).toContain('USING hnsw');
-    expect(result).toContain('vector_cosine_ops');
+    expect(result).toContain('halfvec_cosine_ops');
     expect(result).toContain('ef_construction = 300');
     expect(result).toContain('m = 16');
   });

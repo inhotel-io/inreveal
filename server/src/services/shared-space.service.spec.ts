@@ -1,11 +1,10 @@
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { writeFile } from 'node:fs/promises';
-import { DiskStorageBackend } from 'src/backends/disk-storage.backend';
-import { FACE_THUMBNAIL_SIZE } from 'src/constants';
-import { AssetEditAction } from 'src/dtos/editing.dto';
-import { FilteredMapMarkerDto } from 'src/dtos/gallery-map.dto';
-import { MapMarkerResponseDto } from 'src/dtos/map.dto';
+import { FACE_THUMBNAIL_SIZE } from 'src/constants.js';
+import { AssetEditAction } from 'src/dtos/editing.dto.js';
+import { FilteredMapMarkerDto } from 'src/dtos/gallery-map.dto.js';
+import { MapMarkerResponseDto } from 'src/dtos/map.dto.js';
 import {
   AlbumUserRole,
   AssetFileType,
@@ -24,13 +23,19 @@ import {
   SharedSpaceRole,
   SystemMetadataKey,
   UserAvatarColor,
-} from 'src/enum';
-import { SHARED_SPACE_DEDUP_MAX_PASSES, SharedSpaceService } from 'src/services/shared-space.service';
-import { StorageService } from 'src/services/storage.service';
-import { ImmichFileResponse, ImmichStreamResponse } from 'src/utils/file';
-import { CROSS_OWNER_MERGE_ERROR_CODE } from 'src/utils/merge-policy';
-import { factory, newDate, newUuid } from 'test/small.factory';
-import { newTestService, ServiceMocks } from 'test/utils';
+} from 'src/enum.js';
+import {
+  SHARED_SPACE_ALBUM_FOLDER_CAP_MESSAGE,
+  SHARED_SPACE_ALBUM_FOLDER_MAX_PER_SPACE,
+  SHARED_SPACE_ALBUM_FOLDER_NAME_CONFLICT_MESSAGE,
+  SHARED_SPACE_DEDUP_MAX_PASSES,
+  SharedSpaceService,
+  sharedSpaceAlbumFolderDepthMessage,
+} from 'src/services/shared-space.service.js';
+import { ImmichFileResponse, ImmichStreamResponse } from 'src/utils/file.js';
+import { CROSS_OWNER_MERGE_ERROR_CODE } from 'src/utils/merge-policy.js';
+import { factory, newDate, newUuid } from 'test/small.factory.js';
+import { ServiceMocks, newTestService } from 'test/utils.js';
 
 const sharedSpaceFaceIdentityJobNames = new Set<JobName>([
   JobName.AssetDetectFacesQueueAll,
@@ -51,6 +56,11 @@ const expectNoSharedSpaceFaceIdentityRootJobs = (mocks: ServiceMocks) => {
 };
 
 /** Helper to build a joined member result (member + user fields from the repo join). */
+const mockServerConfig = (mocks: ServiceMocks, add: boolean, roles: boolean) =>
+  mocks.systemMetadata.get.mockResolvedValue({
+    server: { spaceEditorsCanAddMembers: add, spaceEditorsCanChangeRoles: roles },
+  });
+
 const makeMemberResult = (overrides: any = {}) => ({
   ...factory.sharedSpaceMember(),
   name: 'Test User',
@@ -62,6 +72,64 @@ const makeMemberResult = (overrides: any = {}) => ({
   sharePersonMetadata: true,
   ...overrides,
 });
+
+/** Helper to build an editor/viewer/owner space membership for the album folders tests below. */
+const setupAlbumFolderEditor = (mocks: ServiceMocks, role: SharedSpaceRole = SharedSpaceRole.Editor) => {
+  const auth = factory.auth({ user: { isAdmin: false } });
+  const space = factory.sharedSpace({ faceRecognitionEnabled: false });
+  mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ spaceId: space.id, userId: auth.user.id, role }));
+  return { auth, space };
+};
+
+const albumFolderRow = (overrides: Partial<Record<string, unknown>> = {}) => ({
+  id: newUuid(),
+  spaceId: newUuid(),
+  parentId: null,
+  name: 'Trips',
+  createdById: newUuid(),
+  createdAt: newDate(),
+  updatedAt: newDate(),
+  createId: newUuid(),
+  updateId: newUuid(),
+  ...overrides,
+});
+
+/** Helper to build a space-owner + linkable-album fixture for the linkAlbum-with-a-folder tests below. */
+const setupAlbumLink = (mocks: ServiceMocks) => {
+  const auth = factory.auth({ user: { isAdmin: false } });
+  const space = factory.sharedSpace({ faceRecognitionEnabled: false });
+  const albumId = newUuid();
+  mocks.sharedSpace.getMember.mockResolvedValue(
+    makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Owner }),
+  );
+  mocks.access.album.checkOwnerAccess.mockResolvedValue(new Set([albumId]));
+  mocks.access.album.checkSharedAlbumAccess.mockResolvedValue(new Set());
+  mocks.sharedSpace.addAlbum.mockResolvedValue({ spaceId: space.id, albumId } as any);
+  mocks.sharedSpace.getById.mockResolvedValue(space);
+  mocks.sharedSpace.update.mockResolvedValue(space);
+  mocks.album.getById.mockResolvedValue({ albumName: 'Rome' } as any);
+  mocks.sharedSpace.logActivity.mockResolvedValue(void 0);
+  return { auth, space, albumId };
+};
+
+/** Helper to build a move fixture (folder + destination target) for the updateAlbumFolder move tests below. */
+const setupAlbumFolderMove = (
+  mocks: ServiceMocks,
+  folderOverrides: Partial<Record<string, unknown>> = {},
+  // eslint-disable-next-line unicorn/no-unnecessary-parameters
+  targetOverrides: Partial<Record<string, unknown>> = {},
+) => {
+  const { auth, space } = setupAlbumFolderEditor(mocks);
+  const folder = albumFolderRow({ spaceId: space.id, name: 'Trips', ...folderOverrides });
+  const target = albumFolderRow({ spaceId: space.id, name: 'Archive', ...targetOverrides });
+  mocks.sharedSpace.getAlbumFolderById.mockImplementation((_s: string, id: string) =>
+    Promise.resolve(id === folder.id ? folder : id === target.id ? target : undefined),
+  );
+  mocks.sharedSpace.getAlbumFolderAncestors.mockResolvedValue([{ id: target.id, parentId: null, name: 'Archive' }]);
+  mocks.sharedSpace.getAlbumFolderSubtree.mockResolvedValue([{ id: folder.id, depth: 0 }]);
+  mocks.sharedSpace.moveAlbumFolderChecked.mockResolvedValue('ok');
+  return { auth, space, folder, target };
+};
 
 const makeRichRow = (over: Record<string, unknown> = {}) => {
   const albumId = newUuid();
@@ -93,6 +161,7 @@ const arrange = (mocks: ServiceMocks, rows: Record<string, unknown>[], metadata:
   );
   mocks.sharedSpace.getLinkedAlbums.mockResolvedValue(rows as any);
   mocks.album.getMetadataForIds.mockResolvedValue(metadata as any);
+  mocks.sharedSpace.getHiddenAlbumIdsForUser.mockResolvedValue([]);
   return { auth, space };
 };
 
@@ -120,26 +189,31 @@ const setupStrictReconciliationFixture = (
 ) => {
   mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: 'space-1', faceRecognitionEnabled: true }));
   mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ spaceId: 'space-1', userId: 'member-1' }));
-  mocks.sharedSpace.getSpacePersonsWithEmbeddings.mockResolvedValue(
-    (overrides.spacePeople ?? [
-      {
-        id: 'space-person-1',
-        name: '',
-        type: 'person',
-        identityId: 'space-identity',
-        isHidden: false,
-        faceCount: 1,
-        representativeFaceId: 'space-face-1',
-        representativeFaceSource: 'auto',
-        embedding: '[1,2,3]',
-        ...overrides.spacePerson,
-      },
-    ]) as any,
+  const spacePeople = overrides.spacePeople ?? [
+    {
+      id: 'space-person-1',
+      name: '',
+      type: 'person',
+      identityId: 'space-identity',
+      isHidden: false,
+      faceCount: 1,
+      representativeFaceId: 'space-face-1',
+      representativeFaceSource: 'auto',
+      embedding: '[1,2,3]',
+      ...overrides.spacePerson,
+    },
+  ];
+  mocks.sharedSpace.getSpacePersonsWithEmbeddings.mockResolvedValue(spacePeople as any);
+  // The claim re-reads its space person before applying (stale-claim guard).
+  mocks.sharedSpace.getPersonById.mockImplementation(
+    (id: string) => Promise.resolve(spacePeople.find((person) => person.id === id)) as any,
   );
-  mocks.search.searchFaces.mockResolvedValue([{ id: 'local-face-1', personId: 'local-person-1', distance: 0.2 }]);
-  mocks.person.getById.mockResolvedValue(
+  mocks.faceSearch.searchFaces.mockResolvedValue([
+    { id: 'local-face-1', personGroupId: 'local-person-1', distance: 0.2 },
+  ]);
+  mocks.person.getByGroupIdOnly.mockResolvedValue(
     factory.person({
-      id: 'local-person-1',
+      personGroupId: 'local-person-1',
       ownerId: 'member-1',
       type: 'person',
       isHidden: false,
@@ -256,13 +330,65 @@ type SpaceMergeAuthorizerFn = (plan: {
   unrepairableSpaceCollapseIds: string[];
 }) => Promise<void>;
 
+type EditorSetupOptions = {
+  callerRole?: SharedSpaceRole;
+  targetRole?: SharedSpaceRole;
+  add?: boolean | null;
+  roles?: boolean | null;
+  server?: [boolean, boolean];
+};
+
+const setupEditorManagement = (mocks: ServiceMocks, opts: EditorSetupOptions) => {
+  const auth = factory.auth();
+  const spaceId = newUuid();
+  const targetId = newUuid();
+  const space = factory.sharedSpace({
+    id: spaceId,
+    createdById: newUuid(),
+    editorsCanAddMembers: opts.add ?? null,
+    editorsCanChangeRoles: opts.roles ?? null,
+  });
+  mockServerConfig(mocks, ...(opts.server ?? [false, false]));
+  mocks.sharedSpace.getById.mockResolvedValue(space);
+  mocks.sharedSpace.getLinkedAlbumIds.mockResolvedValue([]);
+  mocks.sharedSpace.logActivity.mockResolvedValue(void 0);
+  const target = opts.targetRole ? makeMemberResult({ spaceId, userId: targetId, role: opts.targetRole }) : undefined;
+  let added = false;
+  mocks.sharedSpace.getMember.mockImplementation((_space: string, userId: string) => {
+    if (userId === auth.user.id) {
+      return Promise.resolve(makeMemberResult({ spaceId, userId, role: opts.callerRole ?? SharedSpaceRole.Editor }));
+    }
+    if (userId === targetId) {
+      return Promise.resolve(
+        target ?? (added ? makeMemberResult({ spaceId, userId, role: SharedSpaceRole.Viewer }) : undefined),
+      );
+    }
+    return Promise.resolve(void 0);
+  });
+  mocks.sharedSpace.addMember.mockImplementation(() => {
+    added = true;
+    return Promise.resolve(factory.sharedSpaceMember());
+  });
+  mocks.sharedSpace.updateMember.mockResolvedValue(factory.sharedSpaceMember());
+  return { auth, spaceId, targetId };
+};
+
+const inviterActivityRow = (type: string, invitedByName: string | null) => ({
+  id: newUuid(),
+  type,
+  data: { role: 'viewer', invitedById: newUuid() },
+  createdAt: new Date('2026-03-10T12:00:00Z'),
+  userId: newUuid(),
+  name: 'Ben',
+  email: 'ben@example.com',
+  profileImagePath: '',
+  avatarColor: null,
+  invitedByName,
+});
+
 describe(SharedSpaceService.name, () => {
   let sut: SharedSpaceService;
   let mocks: ServiceMocks;
-
-  beforeAll(() => {
-    (StorageService as any).diskBackend = new DiskStorageBackend('/data');
-  });
 
   beforeEach(() => {
     ({ sut, mocks } = newTestService(SharedSpaceService));
@@ -297,7 +423,7 @@ describe(SharedSpaceService.name, () => {
     });
     // Default: no stacks — expansion is the identity. Individual tests override
     // this to exercise stack-atomic add/remove (#751).
-    mocks.stack.getStackedAssetIds.mockImplementation((ids: string[]) => Promise.resolve(ids));
+    mocks.sharedSpace.getStackedAssetIds.mockImplementation((ids: string[]) => Promise.resolve(ids));
     // Default: treat every selected asset as a direct member and remove exactly what was asked (the
     // real repo filters to direct members and returns the deleted ids — see the medium S5 test).
     mocks.sharedSpace.getDirectAssetIds.mockImplementation((_spaceId: string, ids: string[]) => Promise.resolve(ids));
@@ -423,8 +549,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([space1, space2]);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: null }));
 
       const result = await sut.getAll(auth);
@@ -443,8 +568,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([space]);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: null }));
 
       const result = await sut.getAll(auth);
@@ -461,8 +585,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([space]);
       mocks.sharedSpace.getMembers.mockResolvedValue([member1, member2]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(10);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 10, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: null }));
 
       const result = await sut.getAll(auth);
@@ -481,8 +604,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([space]);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: null }));
 
       const result = await sut.getAll(auth);
@@ -496,8 +618,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([space]);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: null }));
 
       const result = await sut.getAll(auth);
@@ -515,8 +636,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([space]);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(5);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue(recentAssets);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 5, recentAssets });
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: null }));
 
       const result = await sut.getAll(auth);
@@ -536,8 +656,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([space]);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(5);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue(recentAssets);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 5, recentAssets });
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: null }));
 
       const result = await sut.getAll(auth);
@@ -552,8 +671,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([space]);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: null }));
 
       const result = await sut.getAll(auth);
@@ -569,8 +687,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([space]);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: null }));
 
       const result = await sut.getAll(auth);
@@ -584,8 +701,7 @@ describe(SharedSpaceService.name, () => {
       const space = factory.sharedSpace();
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([space]);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(5);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 5, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(
         makeMemberResult({ role: SharedSpaceRole.Owner, lastViewedAt: lastViewed }),
       );
@@ -603,8 +719,7 @@ describe(SharedSpaceService.name, () => {
       const space = factory.sharedSpace();
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([space]);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(5);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 5, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(
         makeMemberResult({ role: SharedSpaceRole.Owner, lastViewedAt: null }),
       );
@@ -620,8 +735,7 @@ describe(SharedSpaceService.name, () => {
       const space = factory.sharedSpace();
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([space]);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(5);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 5, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(
         makeMemberResult({ role: SharedSpaceRole.Owner, lastViewedAt: new Date() }),
       );
@@ -639,8 +753,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([space]);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: null }));
       mocks.sharedSpace.getLinkedAlbumCount.mockResolvedValue(3);
 
@@ -657,8 +770,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getAllByUserId.mockResolvedValue([spaceA, spaceB]);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: null }));
       mocks.sharedSpace.getLinkedAlbumCount.mockResolvedValueOnce(2).mockResolvedValueOnce(0);
 
@@ -682,9 +794,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member, makeMemberResult()]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(5);
-
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 5, recentAssets: [] });
 
       const result = await sut.get(auth, space.id);
 
@@ -707,8 +817,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
 
       const result = await sut.get(auth, space.id);
 
@@ -728,8 +837,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(3);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 3, recentAssets: [] });
 
       const result = await sut.get(auth, space.id);
 
@@ -748,8 +856,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(5);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 5, recentAssets: [] });
 
       const result = await sut.get(auth, space.id);
 
@@ -769,8 +876,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.update.mockResolvedValue(factory.sharedSpace({ id: space.id, thumbnailAssetId: null }));
 
       const result = await sut.get(auth, space.id);
@@ -793,8 +899,10 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(1);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([{ id: activeAssetId, thumbhash: null }]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({
+        count: 1,
+        recentAssets: [{ id: activeAssetId, thumbhash: null }],
+      });
       mocks.sharedSpace.update.mockResolvedValue(factory.sharedSpace({ id: space.id, thumbnailAssetId: null }));
 
       const result = await sut.get(auth, space.id);
@@ -816,12 +924,14 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(3);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([
-        { id: coverAssetId, thumbhash: null },
-        { id: newUuid(), thumbhash: null },
-        { id: newUuid(), thumbhash: null },
-      ]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({
+        count: 3,
+        recentAssets: [
+          { id: coverAssetId, thumbhash: null },
+          { id: newUuid(), thumbhash: null },
+          { id: newUuid(), thumbhash: null },
+        ],
+      });
 
       const result = await sut.get(auth, space.id);
 
@@ -841,8 +951,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
 
       const result = await sut.get(auth, space.id);
 
@@ -861,14 +970,13 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(2);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 2, recentAssets: [] });
 
       const result = await sut.get(auth, space.id);
       expect(result.assetCount).toBe(2);
 
       // Simulate deleted asset — repository now returns lower count
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(1);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 1, recentAssets: [] });
       const result2 = await sut.get(auth, space.id);
       expect(result2.assetCount).toBe(1);
     });
@@ -886,9 +994,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(10);
-
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue(recentAssets);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 10, recentAssets });
 
       const result = await sut.get(auth, space.id);
 
@@ -909,8 +1015,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(10);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue(recentAssets);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 10, recentAssets });
 
       const result = await sut.get(auth, space.id);
 
@@ -927,9 +1032,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
 
       const result = await sut.get(auth, space.id);
 
@@ -956,9 +1059,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
 
       const result = await sut.get(auth, space.id);
 
@@ -973,8 +1074,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.hasPetsBySpaceId.mockResolvedValue(true);
 
       const result = await sut.get(auth, space.id);
@@ -990,8 +1090,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.hasPetsBySpaceId.mockResolvedValue(false);
 
       const result = await sut.get(auth, space.id);
@@ -1007,8 +1106,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
 
       const result = await sut.get(auth, space.id);
 
@@ -1022,8 +1120,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: viewedAt }));
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMembers.mockResolvedValue([]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.getNewAssetCount.mockResolvedValue(3);
 
       const result = await sut.get(factory.auth(), space.id);
@@ -1700,6 +1797,301 @@ describe(SharedSpaceService.name, () => {
       expect(result[0].name).toBe('Owner');
       expect(result[1].name).toBe('Viewer');
       expect(result[2].name).toBe('Editor');
+    });
+  });
+
+  describe('member management settings', () => {
+    it('lets an owner set editorsCanAddMembers', async () => {
+      const auth = factory.auth();
+      const space = factory.sharedSpace();
+      mocks.sharedSpace.getMember.mockResolvedValue(
+        makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Owner }),
+      );
+      mocks.sharedSpace.getById.mockResolvedValue(space);
+      mocks.sharedSpace.update.mockResolvedValue({ ...space, editorsCanAddMembers: true });
+
+      const result = await sut.update(auth, space.id, { editorsCanAddMembers: true });
+
+      expect(mocks.sharedSpace.update).toHaveBeenCalledWith(
+        space.id,
+        expect.objectContaining({ editorsCanAddMembers: true }),
+      );
+      expect(result.memberManagement?.editorsCanAddMembers).toBe(true);
+      expect(result.memberManagement?.canAddMembers).toBe(true);
+    });
+
+    it('lets an owner reset a setting to null', async () => {
+      const auth = factory.auth();
+      const space = factory.sharedSpace({ editorsCanChangeRoles: true });
+      mocks.sharedSpace.getMember.mockResolvedValue(
+        makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Owner }),
+      );
+      mocks.sharedSpace.getById.mockResolvedValue(space);
+      mocks.sharedSpace.update.mockResolvedValue({ ...space, editorsCanChangeRoles: null });
+
+      await sut.update(auth, space.id, { editorsCanChangeRoles: null });
+
+      expect(mocks.sharedSpace.update).toHaveBeenCalledWith(
+        space.id,
+        expect.objectContaining({ editorsCanChangeRoles: null }),
+      );
+    });
+
+    describe.each([
+      ['editorsCanAddMembers: null', { editorsCanAddMembers: null }],
+      ['editorsCanAddMembers: true', { editorsCanAddMembers: true }],
+      ['editorsCanChangeRoles: false', { editorsCanChangeRoles: false }],
+      ['editorsCanChangeRoles: null', { editorsCanChangeRoles: null }],
+      ['a name together with editorsCanAddMembers', { name: 'New', editorsCanAddMembers: false }],
+    ])('rejects an editor sending %s', (_label, dto) => {
+      it('throws Forbidden and writes nothing', async () => {
+        const auth = factory.auth();
+        const space = factory.sharedSpace();
+        mocks.sharedSpace.getMember.mockResolvedValue(
+          makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Editor }),
+        );
+        mocks.sharedSpace.getById.mockResolvedValue(space);
+
+        await expect(sut.update(auth, space.id, dto)).rejects.toBeInstanceOf(ForbiddenException);
+        expect(mocks.sharedSpace.update).not.toHaveBeenCalled();
+      });
+    });
+
+    it('reports an editor permission inherited from the server on get', async () => {
+      const auth = factory.auth();
+      const space = factory.sharedSpace({ editorsCanAddMembers: null, editorsCanChangeRoles: null });
+      mockServerConfig(mocks, true, false);
+      mocks.sharedSpace.getMember.mockResolvedValue(
+        makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Editor }),
+      );
+      mocks.sharedSpace.getById.mockResolvedValue(space);
+      mocks.sharedSpace.getMembers.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
+
+      const result = await sut.get(auth, space.id);
+
+      expect(result.memberManagement).toEqual({
+        editorsCanAddMembers: null,
+        editorsCanChangeRoles: null,
+        serverEditorsCanAddMembers: true,
+        serverEditorsCanChangeRoles: false,
+        canAddMembers: true,
+        canChangeRoles: false,
+      });
+    });
+
+    it('reports no permissions to a viewer on get', async () => {
+      const auth = factory.auth();
+      const space = factory.sharedSpace({ editorsCanAddMembers: true, editorsCanChangeRoles: true });
+      mockServerConfig(mocks, true, true);
+      mocks.sharedSpace.getMember.mockResolvedValue(
+        makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Viewer }),
+      );
+      mocks.sharedSpace.getById.mockResolvedValue(space);
+      mocks.sharedSpace.getMembers.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
+
+      const result = await sut.get(auth, space.id);
+
+      expect(result.memberManagement?.canAddMembers).toBe(false);
+      expect(result.memberManagement?.canChangeRoles).toBe(false);
+      expect(result.memberManagement?.serverEditorsCanAddMembers).toBe(true);
+    });
+
+    it('reports each space with the caller role in that space, reading config once', async () => {
+      const auth = factory.auth();
+      const asEditor = factory.sharedSpace({ editorsCanAddMembers: true });
+      const asViewer = factory.sharedSpace({ editorsCanAddMembers: true });
+      mockServerConfig(mocks, false, false);
+      mocks.sharedSpace.getAllByUserId.mockResolvedValue([asEditor, asViewer]);
+      mocks.sharedSpace.getMembers.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
+      mocks.sharedSpace.getMember.mockImplementation((spaceId: string) =>
+        Promise.resolve(
+          makeMemberResult({
+            spaceId,
+            userId: auth.user.id,
+            role: spaceId === asEditor.id ? SharedSpaceRole.Editor : SharedSpaceRole.Viewer,
+            lastViewedAt: null,
+          }),
+        ),
+      );
+
+      const result = await sut.getAll(auth);
+
+      expect(result.map((s) => s.memberManagement?.canAddMembers)).toEqual([true, false]);
+      expect(mocks.systemMetadata.get).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns the owner block from create', async () => {
+      const auth = factory.auth();
+      const space = factory.sharedSpace({ createdById: auth.user.id });
+      mocks.sharedSpace.create.mockResolvedValue(space);
+      mocks.sharedSpace.addMember.mockResolvedValue(factory.sharedSpaceMember());
+
+      const result = await sut.create(auth, { name: 'Test Space' });
+
+      expect(result.memberManagement?.canAddMembers).toBe(true);
+      expect(result.memberManagement?.canChangeRoles).toBe(true);
+    });
+  });
+
+  describe('editor member management', () => {
+    describe('addMember', () => {
+      it('lets a permitted editor add a viewer when the role is omitted', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, { add: true });
+        await sut.addMember(auth, spaceId, { userId: targetId });
+        expect(mocks.sharedSpace.addMember).toHaveBeenCalledWith({
+          spaceId,
+          userId: targetId,
+          role: SharedSpaceRole.Viewer,
+        });
+      });
+
+      it('lets an editor add when only the server switch is on', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, { server: [true, false] });
+        await expect(sut.addMember(auth, spaceId, { userId: targetId })).resolves.toBeDefined();
+      });
+
+      it('records the editor as the inviter', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, { add: true });
+        await sut.addMember(auth, spaceId, { userId: targetId });
+        expect(mocks.sharedSpace.logActivity).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: SharedSpaceActivityType.MemberJoin,
+            data: expect.objectContaining({ invitedById: auth.user.id }),
+          }),
+        );
+      });
+
+      it('lets an editor add an editor only with both permissions', async () => {
+        const both = setupEditorManagement(mocks, { add: true, roles: true });
+        await expect(
+          sut.addMember(both.auth, both.spaceId, { userId: both.targetId, role: SharedSpaceRole.Editor }),
+        ).resolves.toBeDefined();
+
+        const addOnly = setupEditorManagement(mocks, { add: true, roles: false });
+        await expect(
+          sut.addMember(addOnly.auth, addOnly.spaceId, { userId: addOnly.targetId, role: SharedSpaceRole.Editor }),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+      });
+
+      it('rejects an editor adding an owner even with both permissions', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, { add: true, roles: true });
+        await expect(
+          sut.addMember(auth, spaceId, { userId: targetId, role: SharedSpaceRole.Owner }),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+        expect(mocks.sharedSpace.addMember).not.toHaveBeenCalled();
+      });
+
+      it('answers 403, not 400, when an editor without permission adds an existing member', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, {
+          add: false,
+          targetRole: SharedSpaceRole.Viewer,
+        });
+        await expect(sut.addMember(auth, spaceId, { userId: targetId })).rejects.toBeInstanceOf(ForbiddenException);
+      });
+
+      it('answers 400 when a permitted editor adds an existing member', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, {
+          add: true,
+          targetRole: SharedSpaceRole.Viewer,
+        });
+        await expect(sut.addMember(auth, spaceId, { userId: targetId })).rejects.toBeInstanceOf(BadRequestException);
+      });
+
+      it('rejects a viewer even when both switches are on', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, {
+          callerRole: SharedSpaceRole.Viewer,
+          add: true,
+          roles: true,
+        });
+        await expect(sut.addMember(auth, spaceId, { userId: targetId })).rejects.toBeInstanceOf(ForbiddenException);
+        expect(mocks.sharedSpace.addMember).not.toHaveBeenCalled();
+      });
+
+      it('reads the server switch fresh on every call', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, { server: [false, false] });
+        await expect(sut.addMember(auth, spaceId, { userId: targetId })).rejects.toBeInstanceOf(ForbiddenException);
+        mockServerConfig(mocks, true, false);
+        await expect(sut.addMember(auth, spaceId, { userId: targetId })).resolves.toBeDefined();
+      });
+    });
+
+    describe('updateMember', () => {
+      it('lets a permitted editor change a viewer to an editor', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, {
+          roles: true,
+          targetRole: SharedSpaceRole.Viewer,
+        });
+        await sut.updateMember(auth, spaceId, targetId, { role: SharedSpaceRole.Editor });
+        expect(mocks.sharedSpace.updateMember).toHaveBeenCalledWith(spaceId, targetId, {
+          role: SharedSpaceRole.Editor,
+        });
+      });
+
+      it('rejects an editor changing an owner', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, {
+          roles: true,
+          targetRole: SharedSpaceRole.Owner,
+        });
+        await expect(
+          sut.updateMember(auth, spaceId, targetId, { role: SharedSpaceRole.Viewer }),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+        expect(mocks.sharedSpace.updateMember).not.toHaveBeenCalled();
+      });
+
+      it('rejects an editor promoting someone to owner', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, {
+          roles: true,
+          targetRole: SharedSpaceRole.Editor,
+        });
+        await expect(sut.updateMember(auth, spaceId, targetId, { role: SharedSpaceRole.Owner })).rejects.toBeInstanceOf(
+          ForbiddenException,
+        );
+        expect(mocks.sharedSpace.updateMember).not.toHaveBeenCalled();
+      });
+
+      it('answers 400 when a permitted editor changes their own role', async () => {
+        const { auth, spaceId } = setupEditorManagement(mocks, { roles: true });
+        await expect(
+          sut.updateMember(auth, spaceId, auth.user.id, { role: SharedSpaceRole.Viewer }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      });
+
+      it('answers 403 when an editor without permission changes their own role', async () => {
+        const { auth, spaceId } = setupEditorManagement(mocks, { roles: false });
+        await expect(
+          sut.updateMember(auth, spaceId, auth.user.id, { role: SharedSpaceRole.Viewer }),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+      });
+
+      it('answers 403, not 400, when an editor without permission targets a non-member', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, { roles: false });
+        await expect(
+          sut.updateMember(auth, spaceId, targetId, { role: SharedSpaceRole.Viewer }),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+      });
+
+      it('rejects a viewer even when the switch is on', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, {
+          callerRole: SharedSpaceRole.Viewer,
+          roles: true,
+          targetRole: SharedSpaceRole.Viewer,
+        });
+        await expect(
+          sut.updateMember(auth, spaceId, targetId, { role: SharedSpaceRole.Editor }),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+      });
+
+      it('leaves the owner path unchanged: an owner can promote to owner', async () => {
+        const { auth, spaceId, targetId } = setupEditorManagement(mocks, {
+          callerRole: SharedSpaceRole.Owner,
+          targetRole: SharedSpaceRole.Editor,
+        });
+        await sut.updateMember(auth, spaceId, targetId, { role: SharedSpaceRole.Owner });
+        expect(mocks.sharedSpace.updateMember).toHaveBeenCalled();
+      });
     });
   });
 
@@ -2719,7 +3111,7 @@ describe(SharedSpaceService.name, () => {
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([ownedAssetId]));
       mocks.access.asset.checkAlbumAccess.mockResolvedValue(new Set());
       mocks.access.asset.checkPartnerAccess.mockResolvedValue(new Set());
-      mocks.access.asset.checkSpaceAccess.mockResolvedValue(new Set());
+      mocks.access.spaceAsset.checkSpaceAccess.mockResolvedValue(new Set());
 
       await expect(sut.addAssets(auth, spaceId, { assetIds: [ownedAssetId, foreignAssetId] })).rejects.toThrow();
 
@@ -2737,7 +3129,7 @@ describe(SharedSpaceService.name, () => {
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set());
       mocks.access.asset.checkPartnerAccess.mockResolvedValue(new Set());
       mocks.access.asset.checkAlbumAccess.mockResolvedValue(new Set([albumOnlyAssetId]));
-      mocks.access.asset.checkSpaceAccess.mockResolvedValue(new Set([albumOnlyAssetId]));
+      mocks.access.spaceAsset.checkSpaceAccess.mockResolvedValue(new Set([albumOnlyAssetId]));
 
       await expect(sut.addAssets(auth, spaceId, { assetIds: [albumOnlyAssetId] })).rejects.toBeInstanceOf(
         BadRequestException,
@@ -2746,7 +3138,7 @@ describe(SharedSpaceService.name, () => {
       expect(mocks.sharedSpace.addAssets).not.toHaveBeenCalled();
       // AssetShare must NOT consult the album/space READ arms — those are the escalation surface.
       expect(mocks.access.asset.checkAlbumAccess).not.toHaveBeenCalled();
-      expect(mocks.access.asset.checkSpaceAccess).not.toHaveBeenCalled();
+      expect(mocks.access.spaceAsset.checkSpaceAccess).not.toHaveBeenCalled();
     });
 
     it('allows an editor to add a partner-shared asset (AssetShare includes partner) (rbac-2)', async () => {
@@ -2937,7 +3329,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getMember.mockResolvedValue(editorMember);
       // The client only selected the primary, but the stack has a child.
-      mocks.stack.getStackedAssetIds.mockResolvedValue([primaryId, childId]);
+      mocks.sharedSpace.getStackedAssetIds.mockResolvedValue([primaryId, childId]);
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([primaryId, childId]));
       mocks.sharedSpace.addAssets.mockResolvedValue([
         { spaceId, assetId: primaryId, addedById: auth.user.id },
@@ -2950,7 +3342,7 @@ describe(SharedSpaceService.name, () => {
       await sut.addAssets(auth, spaceId, { assetIds: [primaryId] });
 
       // Add restricts auto-expanded siblings to space-eligible visibility.
-      expect(mocks.stack.getStackedAssetIds).toHaveBeenCalledWith(
+      expect(mocks.sharedSpace.getStackedAssetIds).toHaveBeenCalledWith(
         [primaryId],
         [AssetVisibility.Archive, AssetVisibility.Timeline],
       );
@@ -2960,24 +3352,37 @@ describe(SharedSpaceService.name, () => {
       ]);
     });
 
-    it('should reject the add when an expanded stack sibling is not accessible', async () => {
+    it('omits an inaccessible automatic sibling while adding the requested partner asset', async () => {
       const auth = factory.auth();
       const spaceId = newUuid();
       const childId = newUuid();
       const inaccessiblePrimaryId = newUuid();
       const editorMember = makeMemberResult({ spaceId, userId: auth.user.id, role: SharedSpaceRole.Editor });
+      const space = factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true });
 
       mocks.sharedSpace.getMember.mockResolvedValue(editorMember);
       // Selecting the child expands to a primary the user cannot read.
-      mocks.stack.getStackedAssetIds.mockResolvedValue([childId, inaccessiblePrimaryId]);
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([childId]));
+      mocks.sharedSpace.getStackedAssetIds.mockResolvedValue([childId, inaccessiblePrimaryId]);
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set());
       mocks.access.asset.checkAlbumAccess.mockResolvedValue(new Set());
-      mocks.access.asset.checkPartnerAccess.mockResolvedValue(new Set());
-      mocks.access.asset.checkSpaceAccess.mockResolvedValue(new Set());
+      mocks.access.asset.checkPartnerAccess.mockResolvedValue(new Set([childId]));
+      mocks.access.spaceAsset.checkSpaceAccess.mockResolvedValue(new Set());
+      mocks.sharedSpace.addAssets.mockResolvedValue([{ spaceId, assetId: childId, addedById: auth.user.id }] as any);
+      mocks.sharedSpace.getById.mockResolvedValue(space);
+      mocks.sharedSpace.update.mockResolvedValue(space);
+      mocks.sharedSpace.logActivity.mockResolvedValue();
 
-      await expect(sut.addAssets(auth, spaceId, { assetIds: [childId] })).rejects.toThrow();
+      await sut.addAssets(auth, spaceId, { assetIds: [childId] });
 
-      expect(mocks.sharedSpace.addAssets).not.toHaveBeenCalled();
+      expect(mocks.sharedSpace.addAssets).toHaveBeenCalledExactlyOnceWith([
+        { spaceId, assetId: childId, addedById: auth.user.id },
+      ]);
+      expect(mocks.job.queueAll).toHaveBeenCalledExactlyOnceWith([
+        { name: JobName.SharedSpaceFaceMatch, data: { spaceId, assetId: childId } },
+      ]);
+      expect(mocks.sharedSpace.logActivity).toHaveBeenCalledWith(
+        expect.objectContaining({ data: { count: 1, assetIds: [childId] } }),
+      );
     });
 
     it('should queue SharedSpaceFaceMatch jobs for every expanded stack member', async () => {
@@ -2989,7 +3394,7 @@ describe(SharedSpaceService.name, () => {
       const space = factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true });
 
       mocks.sharedSpace.getMember.mockResolvedValue(editorMember);
-      mocks.stack.getStackedAssetIds.mockResolvedValue([primaryId, childId]);
+      mocks.sharedSpace.getStackedAssetIds.mockResolvedValue([primaryId, childId]);
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([primaryId, childId]));
       mocks.sharedSpace.addAssets.mockResolvedValue([
         { spaceId, assetId: primaryId, addedById: auth.user.id },
@@ -3292,7 +3697,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getMember.mockResolvedValue(editorMember);
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId }));
-      mocks.stack.getStackedAssetIds.mockResolvedValue([primaryId, childId]);
+      mocks.sharedSpace.getStackedAssetIds.mockResolvedValue([primaryId, childId]);
       mocks.sharedSpace.removeAssets.mockImplementation((_spaceId: string, ids: string[]) => Promise.resolve(ids));
       mocks.sharedSpace.getLastAssetAddedAt.mockResolvedValue(void 0);
       mocks.sharedSpace.update.mockResolvedValue(factory.sharedSpace({ id: spaceId }));
@@ -3301,7 +3706,7 @@ describe(SharedSpaceService.name, () => {
       await sut.removeAssets(auth, spaceId, { assetIds: [primaryId] });
 
       // Remove reaches every live member regardless of visibility (no whitelist).
-      expect(mocks.stack.getStackedAssetIds).toHaveBeenCalledWith([primaryId], undefined);
+      expect(mocks.sharedSpace.getStackedAssetIds).toHaveBeenCalledWith([primaryId], undefined);
       expect(mocks.sharedSpace.removeAssets).toHaveBeenCalledWith(spaceId, [primaryId, childId]);
       expect(mocks.sharedSpace.removePersonFacesByAssetIds).toHaveBeenCalledWith(spaceId, [primaryId, childId]);
     });
@@ -3317,7 +3722,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getMember.mockResolvedValue(editorMember);
       mocks.sharedSpace.getById.mockResolvedValue(space);
-      mocks.stack.getStackedAssetIds.mockResolvedValue([primaryId, childId]);
+      mocks.sharedSpace.getStackedAssetIds.mockResolvedValue([primaryId, childId]);
       mocks.sharedSpace.removeAssets.mockImplementation((_spaceId: string, ids: string[]) => Promise.resolve(ids));
       mocks.sharedSpace.getLastAssetAddedAt.mockResolvedValue(void 0);
       mocks.sharedSpace.update.mockResolvedValue(factory.sharedSpace({ id: spaceId, thumbnailAssetId: null }));
@@ -3341,7 +3746,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId }));
       // getStackedAssetIds excludes soft-deleted assets, so a trashed input is
       // absent from its result — the service must still honor the explicit id.
-      mocks.stack.getStackedAssetIds.mockResolvedValue([]);
+      mocks.sharedSpace.getStackedAssetIds.mockResolvedValue([]);
       mocks.sharedSpace.removeAssets.mockImplementation((_spaceId: string, ids: string[]) => Promise.resolve(ids));
       mocks.sharedSpace.getLastAssetAddedAt.mockResolvedValue(void 0);
       mocks.sharedSpace.update.mockResolvedValue(factory.sharedSpace({ id: spaceId }));
@@ -3480,6 +3885,8 @@ describe(SharedSpaceService.name, () => {
           email: 'pierre@test.com',
           profileImagePath: '/path/to/img',
           avatarColor: UserAvatarColor.Primary,
+          invitedByName: null,
+          memberName: null,
         },
       ]);
 
@@ -3513,6 +3920,8 @@ describe(SharedSpaceService.name, () => {
           email: 'w@test.com',
           profileImagePath: null,
           avatarColor: UserAvatarColor.Primary,
+          invitedByName: null,
+          memberName: null,
         },
       ]);
       mocks.sharedSpace.getAlbumNamesByIds.mockResolvedValue([{ id: 'album-1', albumName: 'USA Trip' }]);
@@ -3536,6 +3945,8 @@ describe(SharedSpaceService.name, () => {
           email: 'w@test.com',
           profileImagePath: null,
           avatarColor: UserAvatarColor.Primary,
+          invitedByName: null,
+          memberName: null,
         },
       ]);
       mocks.sharedSpace.getAlbumNamesByIds.mockResolvedValue([]); // album no longer exists
@@ -3552,6 +3963,49 @@ describe(SharedSpaceService.name, () => {
       await sut.getActivities(factory.auth(), 'space-1', { limit: 10, offset: 20 });
 
       expect(mocks.sharedSpace.getActivities).toHaveBeenCalledWith('space-1', 10, 20);
+    });
+  });
+
+  describe('getActivities inviter name', () => {
+    it('copies invitedByName into data for member_join', async () => {
+      const auth = factory.auth();
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ userId: auth.user.id }));
+      mocks.sharedSpace.getActivities.mockResolvedValue([
+        inviterActivityRow(SharedSpaceActivityType.MemberJoin, 'Anna'),
+      ] as any);
+
+      const [activity] = await sut.getActivities(auth, newUuid(), {});
+
+      expect(activity.data.invitedByName).toBe('Anna');
+    });
+
+    it('adds nothing when the name is null or the type is not member_join', async () => {
+      const auth = factory.auth();
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ userId: auth.user.id }));
+      mocks.sharedSpace.getActivities.mockResolvedValue([
+        inviterActivityRow(SharedSpaceActivityType.MemberJoin, null),
+        inviterActivityRow(SharedSpaceActivityType.MemberRoleChange, 'Anna'),
+      ] as any);
+
+      const result = await sut.getActivities(auth, newUuid(), {});
+
+      expect(result[0].data).not.toHaveProperty('invitedByName');
+      expect(result[1].data).not.toHaveProperty('invitedByName');
+    });
+
+    it('copies memberName into data for member_remove and member_role_change only', async () => {
+      const auth = factory.auth();
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ userId: auth.user.id }));
+      mocks.sharedSpace.getActivities.mockResolvedValue([
+        { ...inviterActivityRow(SharedSpaceActivityType.MemberRemove, null), memberName: 'Anna' },
+        { ...inviterActivityRow(SharedSpaceActivityType.MemberRoleChange, null), memberName: 'Anna' },
+        { ...inviterActivityRow(SharedSpaceActivityType.MemberRemove, null), memberName: null },
+        { ...inviterActivityRow(SharedSpaceActivityType.MemberLeave, null), memberName: 'Anna' },
+      ] as any);
+
+      const result = await sut.getActivities(auth, newUuid(), {});
+
+      expect(result.map(({ data }) => data.memberName)).toEqual(['Anna', 'Anna', undefined, undefined]);
     });
   });
 
@@ -3620,6 +4074,18 @@ describe(SharedSpaceService.name, () => {
   });
 
   describe('handleSharedSpaceIdentityReconciliation', () => {
+    it('should skip a claim whose space person moved to another identity during the run (#1317)', async () => {
+      setupStrictReconciliationFixture(mocks);
+      // An earlier claim in the same run merged the space person's identity away.
+      mocks.sharedSpace.getPersonById.mockResolvedValue({ id: 'space-person-1', identityId: 'other-identity' } as any);
+
+      await expect(
+        sut.handleSharedSpaceIdentityReconciliation({ spaceId: 'space-1', userId: 'member-1' }),
+      ).resolves.toBe(JobStatus.Success);
+
+      expect(mocks.faceIdentity.mergeIdentities).not.toHaveBeenCalled();
+    });
+
     it('should merge one strict local member match into an accessible space identity', async () => {
       const space = factory.sharedSpace({ id: 'space-1', faceRecognitionEnabled: true });
 
@@ -3638,9 +4104,12 @@ describe(SharedSpaceService.name, () => {
           embedding: '[1,2,3]',
         },
       ]);
-      mocks.search.searchFaces.mockResolvedValue([{ id: 'local-face-1', personId: 'local-person-1', distance: 0.2 }]);
-      mocks.person.getById.mockResolvedValue(
-        factory.person({ id: 'local-person-1', ownerId: 'member-1', type: 'person', isHidden: false }),
+      mocks.sharedSpace.getPersonById.mockResolvedValue({ id: 'space-person-1', identityId: 'space-identity' } as any);
+      mocks.faceSearch.searchFaces.mockResolvedValue([
+        { id: 'local-face-1', personGroupId: 'local-person-1', distance: 0.2 },
+      ]);
+      mocks.person.getByGroupIdOnly.mockResolvedValue(
+        factory.person({ personGroupId: 'local-person-1', ownerId: 'member-1', type: 'person', isHidden: false }),
       );
       mocks.faceIdentity.ensurePersonIdentity.mockResolvedValue({ id: 'local-identity', type: 'person' } as any);
       mocks.faceIdentity.getMergeConflicts.mockResolvedValue({
@@ -3652,13 +4121,18 @@ describe(SharedSpaceService.name, () => {
         sut.handleSharedSpaceIdentityReconciliation({ spaceId: space.id, userId: 'member-1' }),
       ).resolves.toBe(JobStatus.Success);
 
-      expect(mocks.search.searchFaces).toHaveBeenCalledWith(
+      // #1317: the claim must only see the member's faces the space can see, never their private library.
+      expect(mocks.faceSearch.searchFaces).toHaveBeenCalledWith(
         expect.objectContaining({
-          userIds: ['member-1'],
+          spaceId: space.id,
+          spaceAssetOwnerId: 'member-1',
           embedding: '[1,2,3]',
           hasPerson: true,
           numResults: 2,
         }),
+      );
+      expect(mocks.faceSearch.searchFaces).not.toHaveBeenCalledWith(
+        expect.objectContaining({ userIds: expect.anything() }),
       );
       expect(mocks.faceIdentity.mergeIdentities).toHaveBeenCalledWith({
         targetIdentityId: 'space-identity',
@@ -3688,19 +4162,21 @@ describe(SharedSpaceService.name, () => {
         sut.handleSharedSpaceIdentityReconciliation({ spaceId: 'space-1', userId: 'removed-member' }),
       ).resolves.toBe(JobStatus.Success);
 
-      expect(mocks.search.searchFaces).not.toHaveBeenCalled();
+      expect(mocks.faceSearch.searchFaces).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.mergeIdentities).not.toHaveBeenCalled();
     });
 
     it('should skip automatic merge when two local candidates match within threshold', async () => {
       setupStrictReconciliationFixture(mocks);
-      mocks.search.searchFaces.mockResolvedValue([
-        { id: 'local-face-1', personId: 'local-person-1', distance: 0.2 },
-        { id: 'local-face-2', personId: 'local-person-2', distance: 0.21 },
+      mocks.faceSearch.searchFaces.mockResolvedValue([
+        { id: 'local-face-1', personGroupId: 'local-person-1', distance: 0.2 },
+        { id: 'local-face-2', personGroupId: 'local-person-2', distance: 0.21 },
       ]);
-      mocks.person.getById
-        .mockResolvedValueOnce(factory.person({ id: 'local-person-1', ownerId: 'member-1', type: 'person' }))
-        .mockResolvedValueOnce(factory.person({ id: 'local-person-2', ownerId: 'member-1', type: 'person' }));
+      mocks.person.getByGroupIdOnly
+        .mockResolvedValueOnce(factory.person({ personGroupId: 'local-person-1', ownerId: 'member-1', type: 'person' }))
+        .mockResolvedValueOnce(
+          factory.person({ personGroupId: 'local-person-2', ownerId: 'member-1', type: 'person' }),
+        );
       mocks.faceIdentity.ensurePersonIdentity
         .mockResolvedValueOnce({ id: 'local-identity-1', type: 'person' } as any)
         .mockResolvedValueOnce({ id: 'local-identity-2', type: 'person' } as any);
@@ -3723,7 +4199,7 @@ describe(SharedSpaceService.name, () => {
 
       await sut.handleSharedSpaceIdentityReconciliation({ spaceId: 'space-1', userId: 'member-1' });
 
-      expect(mocks.search.searchFaces).not.toHaveBeenCalled();
+      expect(mocks.faceSearch.searchFaces).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.mergeIdentities).not.toHaveBeenCalled();
     });
 
@@ -3797,8 +4273,36 @@ describe(SharedSpaceService.name, () => {
         personalProfileConflictCount: 0,
         spaceProfileConflictCount: 1,
       });
-      // Both rows are manually named, so the tie falls to face count: the target row (5 faces)
+      // Both rows are manually named, and alike, so the tie falls to face count: the target row (5 faces)
       // outweighs the source row (2 faces) and survives.
+      mocks.faceIdentity.getSpaceMergeConflictPairs.mockResolvedValue([
+        {
+          spaceId: 'space-1',
+          sourceId: 'space-person-dup',
+          sourceName: 'Robert',
+          sourceNameSource: 'manual',
+          sourceFaceCount: 2,
+          targetId: 'space-person-1',
+          targetName: 'Robert',
+          targetNameSource: 'manual',
+          targetFaceCount: 5,
+        },
+      ]);
+
+      await sut.handleSharedSpaceIdentityReconciliation({ spaceId: 'space-1', userId: 'member-1' });
+
+      expect(mocks.sharedSpace.reassignPersonFacesSafe).toHaveBeenCalledWith('space-person-dup', 'space-person-1');
+      expect(mocks.sharedSpace.deletePerson).toHaveBeenCalledWith('space-person-dup');
+      expect(mocks.sharedSpace.recountPersons).toHaveBeenCalledWith(['space-person-1']);
+      expect(mocks.faceIdentity.mergeIdentities).toHaveBeenCalled();
+    });
+
+    it('should not fold or join two people that editors named apart', async () => {
+      setupStrictReconciliationFixture(mocks);
+      mocks.faceIdentity.getMergeConflicts.mockResolvedValue({
+        personalProfileConflictCount: 0,
+        spaceProfileConflictCount: 1,
+      });
       mocks.faceIdentity.getSpaceMergeConflictPairs.mockResolvedValue([
         {
           spaceId: 'space-1',
@@ -3815,10 +4319,9 @@ describe(SharedSpaceService.name, () => {
 
       await sut.handleSharedSpaceIdentityReconciliation({ spaceId: 'space-1', userId: 'member-1' });
 
-      expect(mocks.sharedSpace.reassignPersonFacesSafe).toHaveBeenCalledWith('space-person-dup', 'space-person-1');
-      expect(mocks.sharedSpace.deletePerson).toHaveBeenCalledWith('space-person-dup');
-      expect(mocks.sharedSpace.recountPersons).toHaveBeenCalledWith(['space-person-1']);
-      expect(mocks.faceIdentity.mergeIdentities).toHaveBeenCalled();
+      expect(mocks.sharedSpace.reassignPersonFacesSafe).not.toHaveBeenCalled();
+      expect(mocks.sharedSpace.deletePerson).not.toHaveBeenCalled();
+      expect(mocks.faceIdentity.mergeIdentities).not.toHaveBeenCalled();
     });
 
     it('should still skip without collapsing when the conflict is a personal-profile conflict', async () => {
@@ -3887,7 +4390,9 @@ describe(SharedSpaceService.name, () => {
           },
         ],
       });
-      mocks.search.searchFaces.mockResolvedValue([{ id: 'local-face-1', personId: 'local-person-1', distance: 0.2 }]);
+      mocks.faceSearch.searchFaces.mockResolvedValue([
+        { id: 'local-face-1', personGroupId: 'local-person-1', distance: 0.2 },
+      ]);
       mocks.faceIdentity.ensurePersonIdentity.mockResolvedValue({ id: 'local-identity', type: 'person' } as any);
 
       await sut.handleSharedSpaceIdentityReconciliation({ spaceId: 'space-1', userId: 'member-1' });
@@ -4161,9 +4666,9 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.isPersonFaceAssigned.mockResolvedValue(false);
       mocks.sharedSpace.getSpacePersonByIdentity.mockResolvedValue(void 0 as any);
       mocks.sharedSpace.findClosestSpacePerson.mockResolvedValue([]);
-      mocks.person.getById.mockResolvedValue(
+      mocks.person.getByGroupIdOnly.mockResolvedValue(
         factory.person({
-          id: personalPersonId,
+          personGroupId: personalPersonId,
           faceAssetId: personalRepresentativeFaceId,
           thumbnailPath: '/personal-thumbnail.jpg',
         }),
@@ -4183,7 +4688,7 @@ describe(SharedSpaceService.name, () => {
       const result = await sut.handleSharedSpaceFaceMatch({ spaceId, assetId });
 
       expect(result).toBe(JobStatus.Success);
-      expect(mocks.person.getById).toHaveBeenCalledWith(personalPersonId);
+      expect(mocks.person.getByGroupIdOnly).toHaveBeenCalledWith(personalPersonId);
       expect(mocks.sharedSpace.isFaceInSpace).toHaveBeenCalledWith(spaceId, personalRepresentativeFaceId);
       expect(mocks.sharedSpace.createOrGetPersonForIdentity).toHaveBeenCalledWith({
         spaceId,
@@ -4717,6 +5222,7 @@ describe(SharedSpaceService.name, () => {
         { personId: staleSpacePersonId, identityId: null, type: 'person' },
       ]);
       mocks.sharedSpace.getPetFacesForAsset.mockResolvedValue([]);
+      mocks.facePersonVerdict.getNegativeVerdictTokens.mockResolvedValue(new Map());
 
       const result = await sut.handleSharedSpaceFaceMatch({ spaceId, assetId });
 
@@ -4867,7 +5373,7 @@ describe(SharedSpaceService.name, () => {
       const personalPersonId2 = newUuid();
       const space = factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true });
       const newPerson = factory.sharedSpacePerson({ id: newPersonId, spaceId });
-      const personalPerson = factory.person({ id: personalPersonId1, name: '' });
+      const personalPerson = factory.person({ personGroupId: personalPersonId1, name: '' });
 
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getAssetFacesForMatching.mockResolvedValue([
@@ -4883,7 +5389,7 @@ describe(SharedSpaceService.name, () => {
         .mockResolvedValueOnce([]);
       mocks.sharedSpace.createPerson.mockResolvedValue(newPerson);
       mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
-      mocks.person.getById.mockResolvedValue(personalPerson);
+      mocks.person.getByGroupIdOnly.mockResolvedValue(personalPerson);
       mocks.sharedSpace.getPetFacesForAsset.mockResolvedValue([]);
 
       const result = await sut.handleSharedSpaceFaceMatch({ spaceId, assetId });
@@ -4910,15 +5416,15 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.findSpacePersonByLinkedPersonId.mockResolvedValue(void 0 as any);
       mocks.sharedSpace.createPerson.mockResolvedValue(newPerson);
       mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
-      mocks.person.getById.mockResolvedValue(
-        factory.person({ id: personalPersonId, name: 'Private Name', faceAssetId: null }),
+      mocks.person.getByGroupIdOnly.mockResolvedValue(
+        factory.person({ personGroupId: personalPersonId, name: 'Private Name', faceAssetId: null }),
       );
       mocks.sharedSpace.getPetFacesForAsset.mockResolvedValue([]);
 
       const result = await sut.handleSharedSpaceFaceMatch({ spaceId, assetId });
 
       expect(result).toBe(JobStatus.Success);
-      expect(mocks.person.getById).toHaveBeenCalledWith(personalPersonId);
+      expect(mocks.person.getByGroupIdOnly).toHaveBeenCalledWith(personalPersonId);
       expect(mocks.sharedSpace.createPerson).toHaveBeenCalledWith({
         spaceId,
         name: '',
@@ -5301,15 +5807,15 @@ describe(SharedSpaceService.name, () => {
   describe('onBootstrap', () => {
     it('clears blocked failed face jobs from both pipeline queues and kicks identity maintenance', async () => {
       mocks.systemMetadata.get.mockResolvedValue(null);
-      mocks.job.removeFailedJobsByJobIdPrefix.mockResolvedValueOnce(1).mockResolvedValueOnce(2);
+      mocks.queueMaintenance.removeFailedJobsByJobIdPrefix.mockResolvedValueOnce(1).mockResolvedValueOnce(2);
 
       await sut.onBootstrap();
 
-      expect(mocks.job.removeFailedJobsByJobIdPrefix).toHaveBeenCalledWith(QueueName.PeopleBackfill, [
+      expect(mocks.queueMaintenance.removeFailedJobsByJobIdPrefix).toHaveBeenCalledWith(QueueName.PeopleBackfill, [
         'shared-space-face-match',
         'space-identity-reconcile-',
       ]);
-      expect(mocks.job.removeFailedJobsByJobIdPrefix).toHaveBeenCalledWith(QueueName.FacialRecognition, [
+      expect(mocks.queueMaintenance.removeFailedJobsByJobIdPrefix).toHaveBeenCalledWith(QueueName.FacialRecognition, [
         'shared-space-face-match',
         'space-identity-reconcile-',
       ]);
@@ -5321,7 +5827,7 @@ describe(SharedSpaceService.name, () => {
 
     it('does not kick identity maintenance when no blocked jobs were removed', async () => {
       mocks.systemMetadata.get.mockResolvedValue(null);
-      mocks.job.removeFailedJobsByJobIdPrefix.mockResolvedValue(0);
+      mocks.queueMaintenance.removeFailedJobsByJobIdPrefix.mockResolvedValue(0);
 
       await sut.onBootstrap();
 
@@ -5336,7 +5842,7 @@ describe(SharedSpaceService.name, () => {
 
       await sut.onBootstrap();
 
-      expect(mocks.job.removeFailedJobsByJobIdPrefix).not.toHaveBeenCalled();
+      expect(mocks.queueMaintenance.removeFailedJobsByJobIdPrefix).not.toHaveBeenCalled();
       expect(mocks.job.queue).not.toHaveBeenCalled();
       expect(mocks.systemMetadata.set).not.toHaveBeenCalled();
     });
@@ -5358,11 +5864,11 @@ describe(SharedSpaceService.name, () => {
             key === SystemMetadataKey.SharedSpaceFaceJobCleanupState ? { cleanedAt: '2026-07-25T00:00:00.000Z' } : null,
           ),
         );
-        mocks.job.removeFailedJobsByJobIdPrefix.mockResolvedValue(2);
+        mocks.queueMaintenance.removeFailedJobsByJobIdPrefix.mockResolvedValue(2);
 
         await sut.onBootstrap();
 
-        expect(mocks.job.removeFailedJobsByJobIdPrefix).toHaveBeenCalledWith(QueueName.PeopleBackfill, [
+        expect(mocks.queueMaintenance.removeFailedJobsByJobIdPrefix).toHaveBeenCalledWith(QueueName.PeopleBackfill, [
           'person-suggestion-scan/',
           'space-person-suggestion-scan/',
         ]);
@@ -5378,10 +5884,10 @@ describe(SharedSpaceService.name, () => {
 
         await sut.onBootstrap();
 
-        expect(mocks.job.removeFailedJobsByJobIdPrefix).not.toHaveBeenCalledWith(QueueName.PeopleBackfill, [
-          'person-suggestion-scan/',
-          'space-person-suggestion-scan/',
-        ]);
+        expect(mocks.queueMaintenance.removeFailedJobsByJobIdPrefix).not.toHaveBeenCalledWith(
+          QueueName.PeopleBackfill,
+          ['person-suggestion-scan/', 'space-person-suggestion-scan/'],
+        );
         expect(mocks.systemMetadata.set).not.toHaveBeenCalledWith(
           SystemMetadataKey.PersonSuggestionScanJobCleanupState,
           expect.anything(),
@@ -5870,6 +6376,7 @@ describe(SharedSpaceService.name, () => {
       expect(result).toHaveLength(1);
       expect(result[0].name).toBe('Has Thumb');
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: auth.user.id,
         withHidden: false,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -5897,6 +6404,7 @@ describe(SharedSpaceService.name, () => {
       expect(result).toHaveLength(1);
       expect(result[0].type).toBe('person');
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: expect.any(String),
         withHidden: false,
         petsEnabled: false,
         minimumFaceCount: 3,
@@ -5924,6 +6432,7 @@ describe(SharedSpaceService.name, () => {
       expect(result).toHaveLength(1);
       expect(result[0].name).toBe('Visible');
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: expect.any(String),
         withHidden: false,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -5954,6 +6463,7 @@ describe(SharedSpaceService.name, () => {
       expect(result).toHaveLength(2);
       expect(result.map((r) => r.type)).toEqual(expect.arrayContaining(['person', 'pet']));
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: expect.any(String),
         withHidden: false,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -5993,6 +6503,7 @@ describe(SharedSpaceService.name, () => {
       expect(result).toHaveLength(1);
       expect(result[0].name).toBe('Temporal Person');
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: auth.user.id,
         withHidden: false,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -6029,6 +6540,7 @@ describe(SharedSpaceService.name, () => {
 
       expect(result).toHaveLength(1);
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: auth.user.id,
         withHidden: false,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -6069,6 +6581,7 @@ describe(SharedSpaceService.name, () => {
       expect(result).toHaveLength(1);
       expect(result[0].name).toBe('In Range');
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: auth.user.id,
         withHidden: false,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -6134,6 +6647,7 @@ describe(SharedSpaceService.name, () => {
 
       expect(result).toHaveLength(0);
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: auth.user.id,
         withHidden: false,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -6160,6 +6674,7 @@ describe(SharedSpaceService.name, () => {
 
       expect(result).toHaveLength(0);
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: auth.user.id,
         withHidden: false,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -6204,6 +6719,7 @@ describe(SharedSpaceService.name, () => {
 
       expect(result).toHaveLength(1);
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: expect.any(String),
         withHidden: true,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -6229,6 +6745,7 @@ describe(SharedSpaceService.name, () => {
 
       expect(result).toHaveLength(0);
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: expect.any(String),
         withHidden: false,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -6253,6 +6770,7 @@ describe(SharedSpaceService.name, () => {
       await sut.getSpacePeople(auth, spaceId, { limit: 10 });
 
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: auth.user.id,
         withHidden: false,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -6277,6 +6795,7 @@ describe(SharedSpaceService.name, () => {
       await sut.getSpacePeople(auth, spaceId, { name: 'Ali', limit: 5 } as never);
 
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: auth.user.id,
         withHidden: false,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -6337,6 +6856,7 @@ describe(SharedSpaceService.name, () => {
       await sut.getSpacePeople(auth, spaceId, { withHidden: true, takenAfter, limit: 5 });
 
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: auth.user.id,
         withHidden: true,
         petsEnabled: false,
         minimumFaceCount: 3,
@@ -6361,6 +6881,7 @@ describe(SharedSpaceService.name, () => {
       await sut.getSpacePeople(auth, spaceId, { limit: 50, offset: 10 });
 
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: auth.user.id,
         withHidden: false,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -6385,6 +6906,7 @@ describe(SharedSpaceService.name, () => {
       await sut.getSpacePeople(auth, spaceId, { named: true });
 
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: auth.user.id,
         withHidden: false,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -6409,6 +6931,7 @@ describe(SharedSpaceService.name, () => {
       await sut.getSpacePeople(auth, spaceId, { named: true, withHidden: true });
 
       expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: auth.user.id,
         withHidden: true,
         petsEnabled: true,
         minimumFaceCount: 3,
@@ -6433,6 +6956,57 @@ describe(SharedSpaceService.name, () => {
       const result = await sut.getSpacePeople(auth, spaceId, { offset: 9999 });
 
       expect(result).toEqual([]);
+    });
+
+    it('passes a non-empty type filter through to the repository (S26)', async () => {
+      const auth = factory.auth();
+      const spaceId = newUuid();
+      const space = factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true, petsEnabled: true });
+
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Viewer }));
+      mocks.sharedSpace.getById.mockResolvedValue(space);
+      mocks.sharedSpace.getPersonsBySpaceId.mockResolvedValue([]);
+      mocks.sharedSpace.getAliasesBySpaceAndUser.mockResolvedValue([]);
+
+      await sut.getSpacePeople(auth, spaceId, { type: 'pet' });
+
+      const [, options] = mocks.sharedSpace.getPersonsBySpaceId.mock.calls.at(-1)!;
+      expect(options.type).toBe('pet');
+      expect(mocks.sharedSpace.getPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        viewerUserId: auth.user.id,
+        withHidden: false,
+        petsEnabled: true,
+        minimumFaceCount: 3,
+        limit: undefined,
+        offset: undefined,
+        named: undefined,
+        takenAfter: undefined,
+        takenBefore: undefined,
+        type: 'pet',
+      });
+    });
+
+    it('short-circuits to an empty list when face recognition is disabled, regardless of type (S28)', async () => {
+      const auth = factory.auth();
+      const spaceId = newUuid();
+      const space = factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: false });
+
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Viewer }));
+      mocks.sharedSpace.getById.mockResolvedValue(space);
+
+      const result = await sut.getSpacePeople(auth, spaceId, { type: 'pet' });
+
+      expect(result).toEqual([]);
+      expect(mocks.sharedSpace.getPersonsBySpaceId).not.toHaveBeenCalled();
+    });
+
+    it('requires membership before applying a type filter (S29)', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(void 0);
+
+      await expect(sut.getSpacePeople(factory.auth(), 'space-1', { type: 'pet' })).rejects.toThrow('Not a member');
+
+      expect(mocks.sharedSpace.getById).not.toHaveBeenCalled();
+      expect(mocks.sharedSpace.getPersonsBySpaceId).not.toHaveBeenCalled();
     });
   });
 
@@ -6489,6 +7063,61 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(void 0);
 
       await expect(sut.getSpacePeopleStatistics(factory.auth(), 'space-1')).rejects.toThrow('Not a member');
+
+      expect(mocks.sharedSpace.getById).not.toHaveBeenCalled();
+      expect(mocks.sharedSpace.countPersonsBySpaceId).not.toHaveBeenCalled();
+    });
+
+    it('passes a non-empty type filter through to the repository (S27)', async () => {
+      const auth = factory.auth();
+      const spaceId = newUuid();
+      const space = factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true, petsEnabled: true });
+
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Viewer }));
+      mocks.sharedSpace.getById.mockResolvedValue(space);
+      mocks.sharedSpace.countPersonsBySpaceId.mockResolvedValue({
+        total: 1,
+        hidden: 0,
+        detectedFaceCount: 2,
+      } as any);
+
+      await sut.getSpacePeopleStatistics(auth, spaceId, { type: 'pet' });
+
+      const [, options] = mocks.sharedSpace.countPersonsBySpaceId.mock.calls.at(-1)!;
+      expect((options as { type?: string }).type).toBe('pet');
+      expect(mocks.sharedSpace.countPersonsBySpaceId).toHaveBeenCalledWith(spaceId, {
+        petsEnabled: true,
+        minimumFaceCount: 3,
+        named: undefined,
+        name: undefined,
+        takenAfter: undefined,
+        takenBefore: undefined,
+        type: 'pet',
+      });
+    });
+
+    it('short-circuits to zero statistics when face recognition is disabled, regardless of type (S28)', async () => {
+      const auth = factory.auth();
+      const spaceId = newUuid();
+
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Viewer }));
+      mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: false }));
+
+      await expect(sut.getSpacePeopleStatistics(auth, spaceId, { type: 'pet' })).resolves.toEqual({
+        total: 0,
+        hidden: 0,
+        detectedFaceCount: 0,
+      });
+
+      expect(mocks.sharedSpace.countPersonsBySpaceId).not.toHaveBeenCalled();
+    });
+
+    it('requires membership before applying a type filter (S29)', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(void 0);
+
+      await expect(sut.getSpacePeopleStatistics(factory.auth(), 'space-1', { type: 'pet' })).rejects.toThrow(
+        'Not a member',
+      );
 
       expect(mocks.sharedSpace.getById).not.toHaveBeenCalled();
       expect(mocks.sharedSpace.countPersonsBySpaceId).not.toHaveBeenCalled();
@@ -6564,6 +7193,35 @@ describe(SharedSpaceService.name, () => {
 
       expect(mocks.sharedSpace.getById).not.toHaveBeenCalled();
       expect((mocks.sharedSpace as any).getPeopleFaceStatisticsBySpaceId).not.toHaveBeenCalled();
+    });
+
+    it('leaves the space face statistics unchanged by the type filter (S32)', async () => {
+      const auth = factory.auth();
+      const spaceId = newUuid();
+      const space = factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true, petsEnabled: true });
+
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Viewer }));
+      mocks.sharedSpace.getById.mockResolvedValue(space);
+      (mocks.sharedSpace as any).getPeopleFaceStatisticsBySpaceId.mockResolvedValue({
+        detectedFaceCount: 1201,
+        assignedVisibleFaceCount: 1100,
+        namedVisiblePersonCount: 152,
+        assignedHiddenFaceCount: 75,
+        unassignedFaceCount: 26,
+      });
+
+      const unfiltered = await sut.getSpacePeopleFaceStatistics(auth, spaceId, {});
+      const filtered = await sut.getSpacePeopleFaceStatistics(auth, spaceId, { type: 'pet' });
+
+      expect(filtered).toEqual(unfiltered);
+
+      const mockFn = (mocks.sharedSpace as any).getPeopleFaceStatisticsBySpaceId;
+      const [, unfilteredOptions] = mockFn.mock.calls.at(-2)!;
+      const [, filteredOptions] = mockFn.mock.calls.at(-1)!;
+      // getPeopleFaceStatisticsBySpaceId takes no `type` option — the DTO's `type` field must not
+      // leak into the call, and the two calls' options must be identical regardless of the filter.
+      expect(filteredOptions).toEqual(unfilteredOptions);
+      expect(filteredOptions.type).toBeUndefined();
     });
   });
 
@@ -6817,11 +7475,8 @@ describe(SharedSpaceService.name, () => {
         personId: newUuid(),
         thumbnailPath: '/personal.jpg',
       });
-      vi.spyOn(sut as any, 'ensureLocalFile').mockResolvedValue({ localPath: '/preview.jpg', cleanup });
-      mocks.media.decodeImage.mockResolvedValue({
-        data: Buffer.from('decoded-image'),
-        info: { width: 250, height: 250, channels: 3 },
-      } as any);
+      vi.spyOn((sut as any).backendMedia, 'ensureLocalFile').mockResolvedValue({ localPath: '/preview.jpg', cleanup });
+      mocks.media.decodeImage.mockResolvedValue({ width: 250, height: 250, [Symbol.dispose]: () => {} } as any);
       mocks.media.generateThumbnail.mockImplementation(async (_input, _options, output) => {
         await writeFile(output, Buffer.from('cropped-face'));
       });
@@ -6867,28 +7522,25 @@ describe(SharedSpaceService.name, () => {
       mocks.asset.getForThumbnail.mockResolvedValue({
         path: '/path/to/asset/preview.jpg',
       } as any);
-      vi.spyOn(sut as any, 'ensureLocalFile').mockResolvedValue({
+      vi.spyOn((sut as any).backendMedia, 'ensureLocalFile').mockResolvedValue({
         localPath: '/tmp/preview.jpg',
         cleanup,
       });
-      mocks.media.decodeImage.mockResolvedValue({
-        data: Buffer.from('decoded-image'),
-        info: { width: 500, height: 400, channels: 3 },
-      } as any);
+      mocks.media.decodeImage.mockResolvedValue({ width: 500, height: 400, [Symbol.dispose]: () => {} } as any);
       mocks.media.generateThumbnail.mockImplementation(async (_input, _options, output) => {
         await writeFile(output, Buffer.from('cropped-face'));
       });
 
-      const result = await sut.getSpacePersonThumbnail(factory.auth(), spaceId, personId);
+      const auth = factory.auth();
+      const result = await sut.getSpacePersonThumbnail(auth, spaceId, personId);
 
       expect(result).toBeInstanceOf(ImmichStreamResponse);
       expect(mocks.sharedSpace.isFaceInSpace).toHaveBeenCalledWith(spaceId, faceId);
-      expect(mocks.person.getFaceById).toHaveBeenCalledWith(faceId);
+      expect(mocks.person.getFaceById).toHaveBeenCalledWith(faceId, { viewingUserId: auth.user.id });
       expect(mocks.asset.getForThumbnail).toHaveBeenCalledWith(assetId, AssetFileType.Preview, false);
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
-        Buffer.from('decoded-image'),
+        expect.objectContaining({ width: 500, height: 400 }),
         expect.objectContaining({
-          colorspace: expect.any(String),
           format: ImageFormat.Jpeg,
           quality: expect.any(Number),
           size: FACE_THUMBNAIL_SIZE,
@@ -6938,14 +7590,11 @@ describe(SharedSpaceService.name, () => {
       mocks.asset.getForThumbnail.mockResolvedValue({
         path: '/path/to/asset/preview.jpg',
       } as any);
-      vi.spyOn(sut as any, 'ensureLocalFile').mockResolvedValue({
+      vi.spyOn((sut as any).backendMedia, 'ensureLocalFile').mockResolvedValue({
         localPath: '/tmp/preview.jpg',
         cleanup,
       });
-      mocks.media.decodeImage.mockResolvedValue({
-        data: Buffer.from('decoded-image'),
-        info: { width: 640, height: 480, channels: 3 },
-      } as any);
+      mocks.media.decodeImage.mockResolvedValue({ width: 640, height: 480, [Symbol.dispose]: () => {} } as any);
       mocks.media.generateThumbnail.mockImplementation(async (_input, options, output) => {
         thumbnailOptions = options;
         await writeFile(output, Buffer.from('cropped-face'));
@@ -7016,14 +7665,11 @@ describe(SharedSpaceService.name, () => {
       mocks.asset.getForThumbnail
         .mockResolvedValueOnce({ path: null } as any)
         .mockResolvedValueOnce({ path: '/path/to/asset/thumbnail.jpg' } as any);
-      vi.spyOn(sut as any, 'ensureLocalFile').mockResolvedValue({
+      vi.spyOn((sut as any).backendMedia, 'ensureLocalFile').mockResolvedValue({
         localPath: '/tmp/thumbnail.jpg',
         cleanup,
       });
-      mocks.media.decodeImage.mockResolvedValue({
-        data: Buffer.from('decoded-image'),
-        info: { width: 250, height: 200, channels: 3 },
-      } as any);
+      mocks.media.decodeImage.mockResolvedValue({ width: 250, height: 200, [Symbol.dispose]: () => {} } as any);
       mocks.media.generateThumbnail.mockImplementation(async (_input, _options, output) => {
         await writeFile(output, Buffer.from('cropped-face'));
       });
@@ -7112,6 +7758,8 @@ describe(SharedSpaceService.name, () => {
         identityId,
         assetFaceId: faceId,
       });
+      // Person covers: the hand pick gets its timestamp, for propagation through the identity later.
+      expect(mocks.personCover.recordSpaceHandPick).toHaveBeenCalledWith(personId, faceId);
     });
 
     it('clears a manual representative face override for a space person', async () => {
@@ -7145,6 +7793,8 @@ describe(SharedSpaceService.name, () => {
         representativeFaceSource: 'auto',
         representativeFaceId: faceId,
       });
+      // Person covers: back to automatic, so the cover job picks for it.
+      expect(mocks.job.queue).toHaveBeenCalledWith({ name: JobName.SpacePersonCover, data: { id: personId } });
     });
 
     it('rejects a representative face that is not assigned to the requested space person', async () => {
@@ -7289,6 +7939,9 @@ describe(SharedSpaceService.name, () => {
             boundingBoxY1: 20,
             boundingBoxY2: 140,
             fileCreatedAt: new Date('2026-01-01T00:00:00.000Z'),
+            frameTimeSeconds: 42,
+            trimStart: 10,
+            trimEnd: 60,
           },
         ],
       });
@@ -7318,6 +7971,7 @@ describe(SharedSpaceService.name, () => {
             boundingBoxY1: 20,
             boundingBoxY2: 140,
             fileCreatedAt: '2026-01-01T00:00:00.000Z',
+            videoFrameTime: 32,
           },
         ],
       });
@@ -7394,7 +8048,7 @@ describe(SharedSpaceService.name, () => {
       expect(mocks.faceIdentity.ensureSpacePersonIdentity).not.toHaveBeenCalled();
       expect(mocks.facePersonVerdict.claimPendingForSpacePerson).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.replaceFaceIdentity).not.toHaveBeenCalled();
-      expect(mocks.facePersonVerdict.resolveAssignedFace).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.drainPendingForFaces).not.toHaveBeenCalled();
     });
 
     it('denies removed members with no state change', async () => {
@@ -7408,7 +8062,7 @@ describe(SharedSpaceService.name, () => {
       expect(mocks.faceIdentity.ensureSpacePersonIdentity).not.toHaveBeenCalled();
       expect(mocks.facePersonVerdict.claimPendingForSpacePerson).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.replaceFaceIdentity).not.toHaveBeenCalled();
-      expect(mocks.facePersonVerdict.resolveAssignedFace).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.drainPendingForFaces).not.toHaveBeenCalled();
     });
 
     it('rejects a person from another space before identity creation', async () => {
@@ -7424,7 +8078,7 @@ describe(SharedSpaceService.name, () => {
       expect(mocks.faceIdentity.ensureSpacePersonIdentity).not.toHaveBeenCalled();
       expect(mocks.facePersonVerdict.claimPendingForSpacePerson).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.replaceFaceIdentity).not.toHaveBeenCalled();
-      expect(mocks.facePersonVerdict.resolveAssignedFace).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.drainPendingForFaces).not.toHaveBeenCalled();
     });
 
     it('no-ops stale or unreadable candidates with no identity creation', async () => {
@@ -7447,7 +8101,7 @@ describe(SharedSpaceService.name, () => {
       expect(mocks.faceIdentity.ensureSpacePersonIdentity).not.toHaveBeenCalled();
       expect(mocks.facePersonVerdict.claimPendingForSpacePerson).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.replaceFaceIdentity).not.toHaveBeenCalled();
-      expect(mocks.facePersonVerdict.resolveAssignedFace).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.drainPendingForFaces).not.toHaveBeenCalled();
     });
 
     it('ensures identity, marks confirmed, replaces identity link, then resolves other pending rows', async () => {
@@ -7488,7 +8142,7 @@ describe(SharedSpaceService.name, () => {
         },
         mocks.database,
       );
-      expect(mocks.facePersonVerdict.resolveAssignedFace).toHaveBeenCalledWith('face-1', mocks.database);
+      expect(mocks.facePersonVerdict.drainPendingForFaces).toHaveBeenCalledWith(['face-1'], mocks.database);
       // S11 (slice 11d): the editor just stated a fact that contradicts any durable rejected/ignored row for
       // this same target — clear it. Target shape is spacePersonId, NOT personId — this is the space twin.
       expect(mocks.facePersonVerdict.clearNegativeForTarget).toHaveBeenCalledWith(
@@ -7507,7 +8161,7 @@ describe(SharedSpaceService.name, () => {
         mocks.faceIdentity.replaceFaceIdentity.mock.invocationCallOrder[0],
       );
       expect(mocks.faceIdentity.replaceFaceIdentity.mock.invocationCallOrder[0]).toBeLessThan(
-        mocks.facePersonVerdict.resolveAssignedFace.mock.invocationCallOrder[0],
+        mocks.facePersonVerdict.drainPendingForFaces.mock.invocationCallOrder[0],
       );
     });
 
@@ -7531,7 +8185,7 @@ describe(SharedSpaceService.name, () => {
         mocks.database,
       );
       expect(mocks.faceIdentity.replaceFaceIdentity).not.toHaveBeenCalled();
-      expect(mocks.facePersonVerdict.resolveAssignedFace).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.drainPendingForFaces).not.toHaveBeenCalled();
     });
 
     it('does not confirm a space suggestion when suggestions are disabled but the band is still valid', async () => {
@@ -7549,6 +8203,534 @@ describe(SharedSpaceService.name, () => {
       ).resolves.toBe(false);
 
       expect(mocks.facePersonVerdict.hasPendingForSpacePerson).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('attachFaceToSpacePerson', () => {
+    beforeEach(() => {
+      mocks.sharedSpace.getPersonById.mockResolvedValue(
+        factory.sharedSpacePerson({ id: 'space-person-1', spaceId: 'space-1' }),
+      );
+      mocks.faceIdentity.ensureSpacePersonIdentity.mockResolvedValue({ id: 'space-identity-1' } as any);
+      // §6.3.1 default: the face has no owner-side personId, so the ordinary (row 1) path applies unless a
+      // test below overrides this to exercise row 2 or row 3. assetOwnerId is a fixed id distinct from
+      // factory.auth()'s random actor, so the §6.7 attribution write below fires by default too.
+      mocks.facePersonVerdict.getFaceOwnerLink.mockResolvedValue({
+        ownerIsSpaceMember: true,
+        ownerPersonName: null,
+        personGroupId: null,
+        identityId: null,
+        assetOwnerId: 'default-asset-owner',
+      });
+      // §6.3.1 (revised): every attach now propagates into the owner's layer, so the owner-person
+      // resolve is on the default path for all of these tests, not just the propagation ones.
+      mocks.galleryPerson.getOrCreateOwnerPersonForIdentity.mockResolvedValue({ personGroupId: 'owner-person-1' });
+      mocks.sharedSpace.logActivity.mockResolvedValue(void 0);
+    });
+
+    // F-4: a Viewer is refused. The fixture is otherwise identical to the F-5 grant below, so this can only
+    // fail on the role gate.
+    it('throws for a space Viewer (F-4)', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Viewer }));
+
+      await expect(
+        sut.attachFaceToSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1'),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(mocks.facePersonVerdict.isFaceAssignableInSpace).not.toHaveBeenCalled();
+      expect(mocks.sharedSpace.addPersonFaces).not.toHaveBeenCalled();
+    });
+
+    // F-5: a space Owner is granted — ROLE_HIERARCHY admits Owner as well as Editor, and only Editor is
+    // otherwise exercised.
+    it('permits a space Owner (F-5)', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Owner }));
+      mocks.facePersonVerdict.isFaceAssignableInSpace.mockResolvedValue(true);
+      mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
+
+      await expect(sut.attachFaceToSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1')).resolves.toBe(
+        true,
+      );
+    });
+
+    // F-9 at the service boundary: an unassignable face is refused before any write.
+    it('throws when the face is not assignable in this space', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.facePersonVerdict.isFaceAssignableInSpace.mockResolvedValue(false);
+
+      await expect(sut.attachFaceToSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1')).rejects.toThrow(
+        BadRequestException,
+      );
+      expect(mocks.sharedSpace.addPersonFaces).not.toHaveBeenCalled();
+    });
+
+    it('rejects a person from another space before checking face assignability', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.sharedSpace.getPersonById.mockResolvedValue(
+        factory.sharedSpacePerson({ id: 'space-person-1', spaceId: 'other-space' }),
+      );
+
+      await expect(sut.attachFaceToSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1')).rejects.toThrow(
+        new BadRequestException('Person not found'),
+      );
+      expect(mocks.facePersonVerdict.isFaceAssignableInSpace).not.toHaveBeenCalled();
+      expect(mocks.faceIdentity.ensureSpacePersonIdentity).not.toHaveBeenCalled();
+      expect(mocks.sharedSpace.addPersonFaces).not.toHaveBeenCalled();
+    });
+
+    it('links the face and writes the space projection row inside one transaction', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.facePersonVerdict.isFaceAssignableInSpace.mockResolvedValue(true);
+      mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
+
+      await expect(sut.attachFaceToSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1')).resolves.toBe(
+        true,
+      );
+
+      expect(mocks.facePersonVerdict.isFaceAssignableInSpace).toHaveBeenCalledWith('space-1', 'face-1');
+      expect(mocks.faceIdentity.ensureSpacePersonIdentity).toHaveBeenCalledWith('space-person-1', mocks.database, {
+        adoptIdentityId: null,
+      });
+      expect(mocks.faceIdentity.replaceFaceIdentity).toHaveBeenCalledWith(
+        { assetFaceId: 'face-1', identityId: 'space-identity-1', source: 'manual' },
+        mocks.database,
+      );
+      expect(mocks.facePersonVerdict.drainPendingForFaces).toHaveBeenCalledWith(['face-1'], mocks.database);
+      expect(mocks.sharedSpace.addPersonFaces).toHaveBeenCalledWith(
+        [{ personId: 'space-person-1', assetFaceId: 'face-1' }],
+        undefined,
+        mocks.database,
+      );
+    });
+
+    // F-34 (§6.3.1 row 1): unrecognised face — ordinary path, identity IS written. Covered structurally by
+    // the beforeEach default (getFaceOwnerLink -> personGroupId null), pinned explicitly here.
+    it('writes the identity for an unassigned face (F-34)', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.facePersonVerdict.isFaceAssignableInSpace.mockResolvedValue(true);
+      mocks.facePersonVerdict.getFaceOwnerLink.mockResolvedValue({
+        ownerIsSpaceMember: true,
+        ownerPersonName: null,
+        personGroupId: null,
+        identityId: null,
+        assetOwnerId: 'default-asset-owner',
+      });
+      mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
+
+      await expect(sut.attachFaceToSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1')).resolves.toBe(
+        true,
+      );
+
+      expect(mocks.faceIdentity.replaceFaceIdentity).toHaveBeenCalledWith(
+        { assetFaceId: 'face-1', identityId: 'space-identity-1', source: 'manual' },
+        mocks.database,
+      );
+
+      // §6.3.1 (revised): the ordinary path propagates too. The owner has never named this face
+      // (personGroupId null), so the resolve must run against the ASSET OWNER -- not the acting
+      // editor -- and create the person under the owner's id. Getting that wrong would file the new
+      // person in the editor's own library, where the owner would never see it.
+      expect(mocks.galleryPerson.getOrCreateOwnerPersonForIdentity).toHaveBeenCalledWith(
+        expect.objectContaining({ ownerId: 'default-asset-owner', identityId: 'space-identity-1' }),
+        mocks.database,
+      );
+      expect(mocks.galleryPerson.setFaceOwnerPerson).toHaveBeenCalledWith(
+        { assetFaceId: 'face-1', personGroupId: 'owner-person-1' },
+        mocks.database,
+      );
+    });
+
+    // F-35 (§6.3.1 row 2): the face's owner person already carries the SAME identity as the target space
+    // person. Granted, and the identity link is (harmlessly) written again — no rewrite is needed, but
+    // nothing forbids it either, unlike row 3.
+    it('succeeds without a rewrite when the identities already match (F-35)', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.sharedSpace.getPersonById.mockResolvedValue(
+        factory.sharedSpacePerson({ id: 'space-person-1', spaceId: 'space-1', identityId: 'shared-identity' }),
+      );
+      mocks.facePersonVerdict.isFaceAssignableInSpace.mockResolvedValue(true);
+      mocks.facePersonVerdict.getFaceOwnerLink.mockResolvedValue({
+        ownerIsSpaceMember: true,
+        ownerPersonName: null,
+        personGroupId: 'owner-person-1',
+        identityId: 'shared-identity',
+        assetOwnerId: 'default-asset-owner',
+      });
+      mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
+
+      await expect(sut.attachFaceToSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1')).resolves.toBe(
+        true,
+      );
+
+      expect(mocks.faceIdentity.replaceFaceIdentity).toHaveBeenCalledWith(
+        { assetFaceId: 'face-1', identityId: 'space-identity-1', source: 'manual' },
+        mocks.database,
+      );
+    });
+
+    // F-36 (§6.3.1 REVISED): the owner already named this face under a DIFFERENT identity. The attach is
+    // allowed and now propagates all the way into the owner's layer — both the identity AND
+    // `asset_face.personGroupId` move to the space person's human.
+    //
+    // This inverts the original F-36, which asserted the identity was left alone. The insulated model was
+    // dropped deliberately (an editor's edit must be visible on the owner's own copy of the photo); the
+    // assertion that matters now is that the two owner-side layers move TOGETHER, since a split between
+    // them is what applyResolvedPersonMetadata would resolve inconsistently.
+    it('overrides an owner-named face and propagates to the owner layer (F-36)', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.sharedSpace.getPersonById.mockResolvedValue(
+        factory.sharedSpacePerson({ id: 'space-person-1', spaceId: 'space-1', identityId: 'space-identity' }),
+      );
+      mocks.facePersonVerdict.isFaceAssignableInSpace.mockResolvedValue(true);
+      mocks.facePersonVerdict.getFaceOwnerLink.mockResolvedValue({
+        ownerIsSpaceMember: true,
+        ownerPersonName: null,
+        personGroupId: 'owner-person-1',
+        identityId: 'owner-identity',
+        assetOwnerId: 'default-asset-owner',
+      });
+      mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
+
+      await expect(sut.attachFaceToSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1')).resolves.toBe(
+        true,
+      );
+
+      // the space sees the new name
+      expect(mocks.sharedSpace.addPersonFaces).toHaveBeenCalledWith(
+        [{ personId: 'space-person-1', assetFaceId: 'face-1' }],
+        undefined,
+        mocks.database,
+      );
+      // the owner's identity now MOVES to the space person's identity, rather than being pinned
+      expect(mocks.faceIdentity.replaceFaceIdentity).toHaveBeenCalledWith(
+        { assetFaceId: 'face-1', identityId: 'space-identity-1', source: 'manual' },
+        mocks.database,
+      );
+      // and the owner's own person layer follows it, so the asset-detail People row agrees with the space
+      expect(mocks.galleryPerson.getOrCreateOwnerPersonForIdentity).toHaveBeenCalledWith(
+        expect.objectContaining({ ownerId: 'default-asset-owner', identityId: 'space-identity-1' }),
+        mocks.database,
+      );
+      expect(mocks.galleryPerson.setFaceOwnerPerson).toHaveBeenCalledWith(
+        { assetFaceId: 'face-1', personGroupId: 'owner-person-1' },
+        mocks.database,
+      );
+    });
+
+    // §6.3.1: an identity-less space person named like the owner's person on this face is the same
+    // human, so it adopts that person's identity and the owner keeps one "Dad" rather than gaining a
+    // second. A different name is a correction (F-36) and must not adopt; nor may a non-member's.
+    it.each([
+      { case: 'same name (case and spacing ignored)', spaceName: ' dad ', member: true, adopt: 'owner-identity' },
+      { case: 'a different name (a correction)', spaceName: 'Uncle Tom', member: true, adopt: null },
+      { case: 'same name, owner not a space member', spaceName: 'Dad', member: false, adopt: null },
+    ])('adopts the owner identity only for $case', async ({ spaceName, member, adopt }) => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.sharedSpace.getPersonById.mockResolvedValue(
+        factory.sharedSpacePerson({ id: 'space-person-1', spaceId: 'space-1', name: spaceName, identityId: null }),
+      );
+      mocks.facePersonVerdict.isFaceAssignableInSpace.mockResolvedValue(true);
+      mocks.facePersonVerdict.getFaceOwnerLink.mockResolvedValue({
+        ownerIsSpaceMember: member,
+        ownerPersonName: 'Dad',
+        personGroupId: 'owner-person-1',
+        identityId: 'owner-identity',
+        assetOwnerId: 'default-asset-owner',
+      });
+      mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
+
+      await sut.attachFaceToSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1');
+
+      expect(mocks.faceIdentity.ensureSpacePersonIdentity).toHaveBeenCalledWith('space-person-1', mocks.database, {
+        adoptIdentityId: adopt,
+      });
+    });
+
+    // §3: the owner-layer propagation above needs the asset owner to be a space member. Carol reached
+    // the space only through a linked album, so Anna's edit stays in the space projection: Carol's
+    // "Dad" keeps its identity and its face, and the space person records a negative verdict instead.
+    it('does not touch the owner layer when the asset owner is not a space member (F-6, §3)', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.sharedSpace.getPersonById.mockResolvedValue(
+        factory.sharedSpacePerson({ id: 'space-person-1', spaceId: 'space-1', identityId: 'space-identity' }),
+      );
+      mocks.facePersonVerdict.isFaceAssignableInSpace.mockResolvedValue(true);
+      mocks.facePersonVerdict.getFaceOwnerLink.mockResolvedValue({
+        ownerIsSpaceMember: false,
+        ownerPersonName: null,
+        personGroupId: 'carol-person-1',
+        identityId: 'carol-identity',
+        assetOwnerId: 'carol',
+      });
+      mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
+
+      await expect(sut.attachFaceToSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1')).resolves.toBe(
+        true,
+      );
+
+      expect(mocks.facePersonVerdict.getFaceOwnerLink).toHaveBeenCalledWith('space-1', 'face-1', mocks.database);
+      expect(mocks.sharedSpace.addPersonFaces).toHaveBeenCalledWith(
+        [{ personId: 'space-person-1', assetFaceId: 'face-1' }],
+        undefined,
+        mocks.database,
+      );
+      expect(mocks.faceIdentity.replaceFaceIdentity).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.markRejectedForSpacePerson).toHaveBeenCalledWith(
+        'space-person-1',
+        'face-1',
+        { identityId: 'carol-identity', source: 'suggestion', actorId: expect.any(String) },
+        mocks.database,
+      );
+      expect(mocks.galleryPerson.getOrCreateOwnerPersonForIdentity).not.toHaveBeenCalled();
+      expect(mocks.galleryPerson.setFaceOwnerPerson).not.toHaveBeenCalled();
+    });
+
+    // §3, row 1: an unnamed face on a non-member's asset still gets the space person's identity (what
+    // the ML pipeline already does for her), but no person is created in Carol's library.
+    it('writes the identity of an unnamed face but creates no owner person for a non-member (F-6, §3)', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.facePersonVerdict.isFaceAssignableInSpace.mockResolvedValue(true);
+      mocks.facePersonVerdict.getFaceOwnerLink.mockResolvedValue({
+        ownerIsSpaceMember: false,
+        ownerPersonName: null,
+        personGroupId: null,
+        identityId: null,
+        assetOwnerId: 'carol',
+      });
+      mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
+
+      await expect(sut.attachFaceToSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1')).resolves.toBe(
+        true,
+      );
+
+      expect(mocks.faceIdentity.replaceFaceIdentity).toHaveBeenCalledWith(
+        { assetFaceId: 'face-1', identityId: 'space-identity-1', source: 'manual' },
+        mocks.database,
+      );
+      expect(mocks.galleryPerson.getOrCreateOwnerPersonForIdentity).not.toHaveBeenCalled();
+      expect(mocks.galleryPerson.setFaceOwnerPerson).not.toHaveBeenCalled();
+    });
+
+    // F-13: reassign between two space people in the SAME space. Attaching a face already held by another
+    // space person moves it, and the old person must not be silently re-suggested the face it just lost.
+    it('moves the face off the previous space person and records a negative verdict (F-13)', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.facePersonVerdict.isFaceAssignableInSpace.mockResolvedValue(true);
+      mocks.sharedSpace.removePersonFaceAssignmentsForSpaceFace.mockResolvedValue(['other-person-id']);
+      mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
+
+      await expect(sut.attachFaceToSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1')).resolves.toBe(
+        true,
+      );
+
+      expect(mocks.sharedSpace.removePersonFaceAssignmentsForSpaceFace).toHaveBeenCalledWith(
+        'space-1',
+        'face-1',
+        mocks.database,
+      );
+      // §6.4: removing the old row must go through the same recount as adding it.
+      expect(mocks.sharedSpace.recountPersons).toHaveBeenCalledWith(['other-person-id'], mocks.database);
+      expect(mocks.facePersonVerdict.markRejectedForSpacePerson).toHaveBeenCalledWith(
+        'other-person-id',
+        'face-1',
+        expect.objectContaining({ source: 'suggestion' }),
+        mocks.database,
+      );
+    });
+
+    // F-24 (spec §6.7): an editor naming a face on someone ELSE's asset is attributed in the
+    // space's activity feed. Written inside the same transaction as the attach itself.
+    it('logs a person_face_assign activity attributed to the editor (F-24)', async () => {
+      const auth = factory.auth({ user: { id: 'anna' } });
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.sharedSpace.getPersonById.mockResolvedValue(
+        factory.sharedSpacePerson({ id: 'space-person-1', spaceId: 'space-1', name: 'Bob' }),
+      );
+      mocks.facePersonVerdict.isFaceAssignableInSpace.mockResolvedValue(true);
+      mocks.facePersonVerdict.getFaceOwnerLink.mockResolvedValue({
+        ownerIsSpaceMember: true,
+        ownerPersonName: null,
+        personGroupId: null,
+        identityId: null,
+        assetOwnerId: 'bob',
+      });
+      mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
+      mocks.sharedSpace.logActivity.mockResolvedValue(void 0);
+
+      await expect(sut.attachFaceToSpacePerson(auth, 'space-1', 'space-person-1', 'face-1')).resolves.toBe(true);
+
+      expect(mocks.sharedSpace.logActivity).toHaveBeenCalledWith(
+        {
+          spaceId: 'space-1',
+          userId: 'anna',
+          type: SharedSpaceActivityType.PersonFaceAssign,
+          data: { personId: 'space-person-1', personName: 'Bob', count: 1 },
+        },
+        mocks.database,
+      );
+    });
+
+    // F-26 (spec §6.7): the owner-self rule. Bob attaching a face on his OWN asset must log
+    // nothing -- this is the only one of F-24/F-25/F-26 that an implementation logging
+    // unconditionally would fail. Ownership is read from the ASSET's owner, never space role.
+    it('logs nothing when the actor owns the asset (F-26)', async () => {
+      const auth = factory.auth({ user: { id: 'bob' } });
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.sharedSpace.getPersonById.mockResolvedValue(
+        factory.sharedSpacePerson({ id: 'space-person-1', spaceId: 'space-1', name: 'Bob' }),
+      );
+      mocks.facePersonVerdict.isFaceAssignableInSpace.mockResolvedValue(true);
+      mocks.facePersonVerdict.getFaceOwnerLink.mockResolvedValue({
+        ownerIsSpaceMember: true,
+        ownerPersonName: null,
+        personGroupId: null,
+        identityId: null,
+        assetOwnerId: 'bob',
+      });
+      mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
+
+      await expect(sut.attachFaceToSpacePerson(auth, 'space-1', 'space-person-1', 'face-1')).resolves.toBe(true);
+
+      expect(mocks.sharedSpace.logActivity).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('detachFaceFromSpacePerson', () => {
+    beforeEach(() => {
+      mocks.sharedSpace.getPersonById.mockResolvedValue(
+        factory.sharedSpacePerson({ id: 'space-person-1', spaceId: 'space-1', name: 'Bob' }),
+      );
+      mocks.facePersonVerdict.isFaceAssignableInSpace.mockResolvedValue(true);
+      mocks.facePersonVerdict.getFaceOwnerLink.mockResolvedValue({
+        ownerIsSpaceMember: true,
+        ownerPersonName: null,
+        personGroupId: null,
+        identityId: null,
+        assetOwnerId: 'bob',
+      });
+      mocks.sharedSpace.removePersonFace.mockResolvedValue(void 0);
+      mocks.sharedSpace.logActivity.mockResolvedValue(void 0);
+    });
+
+    // §6.3.1 (revised): the detach must reach the OWNER's layer, not just the space projection.
+    // Without this the asset-detail People row -- seeded from `asset_face.personGroupId` -- keeps
+    // rendering the person the editor just removed, and no amount of reloading fixes it, because
+    // the space-person link lookup is not scoped to the asset.
+    it('clears the owner personId when the owner person is the same human', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.sharedSpace.getPersonById.mockResolvedValue(
+        factory.sharedSpacePerson({ id: 'space-person-1', spaceId: 'space-1', name: 'Bob', identityId: 'identity-1' }),
+      );
+      mocks.facePersonVerdict.getFaceOwnerLink.mockResolvedValue({
+        ownerIsSpaceMember: true,
+        ownerPersonName: null,
+        personGroupId: 'owner-person-1',
+        identityId: 'identity-1',
+        assetOwnerId: 'bob',
+      });
+
+      await expect(sut.detachFaceFromSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1')).resolves.toBe(
+        true,
+      );
+
+      expect(mocks.galleryPerson.setFaceOwnerPerson).toHaveBeenCalledWith(
+        { assetFaceId: 'face-1', personGroupId: null, expectedPersonGroupId: 'owner-person-1' },
+        mocks.database,
+      );
+      // Both owner layers move together: the person grids read the identity link, not the tag.
+      expect(mocks.faceIdentity.unlinkFaceFromIdentity).toHaveBeenCalledWith(
+        { assetFaceId: 'face-1', identityId: 'identity-1' },
+        mocks.database,
+      );
+      expect(mocks.facePersonVerdict.markRejectedForSpacePerson).toHaveBeenCalledWith(
+        'space-person-1',
+        'face-1',
+        expect.objectContaining({ identityId: 'identity-1' }),
+        mocks.database,
+      );
+    });
+
+    // The guard on the propagation above. An editor detaching space person "Uncle Tom" must never
+    // null out the owner's UNRELATED "Dad" tag on the same face -- the identities differ, so the
+    // owner's tag was never a statement about this space person at all. This is the assertion that
+    // separates "propagate the edit" from "let an editor wipe arbitrary owner tags".
+    it('leaves the owner personId alone when the owner named a different human', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.sharedSpace.getPersonById.mockResolvedValue(
+        factory.sharedSpacePerson({ id: 'space-person-1', spaceId: 'space-1', name: 'Bob', identityId: 'identity-1' }),
+      );
+      mocks.facePersonVerdict.getFaceOwnerLink.mockResolvedValue({
+        ownerIsSpaceMember: true,
+        ownerPersonName: null,
+        personGroupId: 'owner-person-1',
+        identityId: 'a-different-identity',
+        assetOwnerId: 'bob',
+      });
+
+      await expect(sut.detachFaceFromSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1')).resolves.toBe(
+        true,
+      );
+
+      expect(mocks.galleryPerson.setFaceOwnerPerson).not.toHaveBeenCalled();
+    });
+
+    // §3: the detach twin of the attach test above. Even when the identities match, the tag on a
+    // non-member's own copy of the photo is hers, so only the space projection is removed.
+    it('leaves the owner personId alone when the asset owner is not a space member (§3)', async () => {
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+      mocks.sharedSpace.getPersonById.mockResolvedValue(
+        factory.sharedSpacePerson({ id: 'space-person-1', spaceId: 'space-1', name: 'Bob', identityId: 'identity-1' }),
+      );
+      mocks.facePersonVerdict.getFaceOwnerLink.mockResolvedValue({
+        ownerIsSpaceMember: false,
+        ownerPersonName: null,
+        personGroupId: 'carol-person-1',
+        identityId: 'identity-1',
+        assetOwnerId: 'carol',
+      });
+
+      await expect(sut.detachFaceFromSpacePerson(factory.auth(), 'space-1', 'space-person-1', 'face-1')).resolves.toBe(
+        true,
+      );
+
+      expect(mocks.sharedSpace.removePersonFace).toHaveBeenCalledWith('space-person-1', 'face-1', mocks.database);
+      expect(mocks.galleryPerson.setFaceOwnerPerson).not.toHaveBeenCalled();
+      expect(mocks.faceIdentity.unlinkFaceFromIdentity).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.markRejectedForSpacePerson).toHaveBeenCalledWith(
+        'space-person-1',
+        'face-1',
+        expect.objectContaining({ identityId: undefined }),
+        mocks.database,
+      );
+    });
+
+    // F-25 (spec §6.7): the detach twin of F-24. An editor un-naming a face on someone ELSE's
+    // asset is attributed too.
+    it('logs a person_face_detach activity attributed to the editor (F-25)', async () => {
+      const auth = factory.auth({ user: { id: 'anna' } });
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+
+      await expect(sut.detachFaceFromSpacePerson(auth, 'space-1', 'space-person-1', 'face-1')).resolves.toBe(true);
+
+      expect(mocks.sharedSpace.logActivity).toHaveBeenCalledWith(
+        {
+          spaceId: 'space-1',
+          userId: 'anna',
+          type: SharedSpaceActivityType.PersonFaceDetach,
+          data: { personId: 'space-person-1', personName: 'Bob', count: 1 },
+        },
+        mocks.database,
+      );
+    });
+
+    // Detach's own owner-self case, mirroring F-26 -- the attach implementation passing F-26
+    // does not by itself constrain detach, since each method must independently apply the check.
+    it('logs nothing when the actor owns the asset', async () => {
+      const auth = factory.auth({ user: { id: 'bob' } });
+      mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ role: SharedSpaceRole.Editor }));
+
+      await expect(sut.detachFaceFromSpacePerson(auth, 'space-1', 'space-person-1', 'face-1')).resolves.toBe(true);
+
+      expect(mocks.sharedSpace.logActivity).not.toHaveBeenCalled();
     });
   });
 
@@ -7585,7 +8767,7 @@ describe(SharedSpaceService.name, () => {
       expect(mocks.facePersonVerdict.markIgnoredForSpacePerson).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.ensureSpacePersonIdentity).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.replaceFaceIdentity).not.toHaveBeenCalled();
-      expect(mocks.facePersonVerdict.resolveAssignedFace).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.drainPendingForFaces).not.toHaveBeenCalled();
     });
 
     it('denies removed members with no state change', async () => {
@@ -7600,7 +8782,7 @@ describe(SharedSpaceService.name, () => {
       expect(mocks.facePersonVerdict.markIgnoredForSpacePerson).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.ensureSpacePersonIdentity).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.replaceFaceIdentity).not.toHaveBeenCalled();
-      expect(mocks.facePersonVerdict.resolveAssignedFace).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.drainPendingForFaces).not.toHaveBeenCalled();
     });
 
     it('rejects a person from another space before mutation', async () => {
@@ -7617,7 +8799,7 @@ describe(SharedSpaceService.name, () => {
       expect(mocks.facePersonVerdict.markIgnoredForSpacePerson).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.ensureSpacePersonIdentity).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.replaceFaceIdentity).not.toHaveBeenCalled();
-      expect(mocks.facePersonVerdict.resolveAssignedFace).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.drainPendingForFaces).not.toHaveBeenCalled();
     });
 
     it('no-ops a genuinely unreachable candidate (asset left the space) without touching identity links', async () => {
@@ -7633,7 +8815,7 @@ describe(SharedSpaceService.name, () => {
       expect(mocks.facePersonVerdict.markIgnoredForSpacePerson).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.ensureSpacePersonIdentity).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.replaceFaceIdentity).not.toHaveBeenCalled();
-      expect(mocks.facePersonVerdict.resolveAssignedFace).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.drainPendingForFaces).not.toHaveBeenCalled();
     });
 
     it('D9: reachable but drained (no pending row) still records the verdict', async () => {
@@ -7691,7 +8873,7 @@ describe(SharedSpaceService.name, () => {
       });
       expect(mocks.facePersonVerdict.markIgnoredForSpacePerson).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.replaceFaceIdentity).not.toHaveBeenCalled();
-      expect(mocks.facePersonVerdict.resolveAssignedFace).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.drainPendingForFaces).not.toHaveBeenCalled();
     });
 
     it('ignore marks only the target suggestion with identity + actor, without touching identity links or other suggestions', async () => {
@@ -7711,7 +8893,7 @@ describe(SharedSpaceService.name, () => {
       });
       expect(mocks.facePersonVerdict.markRejectedForSpacePerson).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.replaceFaceIdentity).not.toHaveBeenCalled();
-      expect(mocks.facePersonVerdict.resolveAssignedFace).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.drainPendingForFaces).not.toHaveBeenCalled();
     });
 
     it('dismiss wraps reject for compatibility', async () => {
@@ -7729,7 +8911,7 @@ describe(SharedSpaceService.name, () => {
       });
       expect(mocks.facePersonVerdict.markIgnoredForSpacePerson).not.toHaveBeenCalled();
       expect(mocks.faceIdentity.replaceFaceIdentity).not.toHaveBeenCalled();
-      expect(mocks.facePersonVerdict.resolveAssignedFace).not.toHaveBeenCalled();
+      expect(mocks.facePersonVerdict.drainPendingForFaces).not.toHaveBeenCalled();
     });
   });
 
@@ -9364,8 +10546,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMembers.mockResolvedValue([
         makeMemberResult({ spaceId, userId: auth.user.id, role: SharedSpaceRole.Owner, joinedAt: joinedDate }),
       ]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: null }));
 
       const result = await sut.getAll(auth);
@@ -9383,8 +10564,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMembers.mockResolvedValue([
         makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Owner }),
       ]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.getMember.mockResolvedValue(makeMemberResult({ lastViewedAt: null }));
 
       const result = await sut.getAll(auth);
@@ -9403,14 +10583,13 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(117_000);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 117_000, recentAssets: [] });
       mocks.sharedSpace.getNewAssetCount.mockResolvedValue(0);
 
       const result = await sut.get(auth, space.id);
 
       expect(result.assetCount).toBe(117_000);
-      expect(mocks.sharedSpace.getAssetCount).toHaveBeenCalledWith(space.id);
+      expect(mocks.sharedSpace.getAssetSummary).toHaveBeenCalledWith(space.id);
     });
   });
 
@@ -9861,6 +11040,8 @@ describe(SharedSpaceService.name, () => {
         spaceId: space.id,
         albumId,
         addedById: auth.user.id,
+        // No folder requested, so the link lands at the space root.
+        folderId: null,
       });
     });
 
@@ -9898,6 +11079,8 @@ describe(SharedSpaceService.name, () => {
         spaceId: space.id,
         albumId,
         addedById: auth.user.id,
+        // No folder requested, so the link lands at the space root.
+        folderId: null,
       });
     });
 
@@ -10341,6 +11524,242 @@ describe(SharedSpaceService.name, () => {
     });
   });
 
+  // #1041 slice 12 (§8.1) — the two read-only preview endpoints behind the confirm dialogs.
+  //
+  // Both are implemented as a REAL write inside a transaction that `previewInRolledBackTransaction`
+  // always rolls back (see the repository method's own comment for why an in-memory hypothetical
+  // scope can't safely stand in for the real predicate). These unit tests mock that repository
+  // method to just invoke `mutate` then `read` against a stub trx — proving the SERVICE wires the
+  // right mutation and the right before/after reads — and leave proving the actual COUNT arithmetic
+  // to the e2e specs (shared-space-timeline-hide-preview.e2e-spec.ts), which run against a real
+  // Postgres and a real rolled-back transaction.
+  const stubTrx = { __stub: 'trx' } as any;
+
+  const setUpRolledBackTransaction = () => {
+    vi.spyOn(sut, 'resolveViewerScope').mockResolvedValue({});
+    mocks.sharedSpace.previewInRolledBackTransaction.mockImplementation(async (mutate: any, read: any) => {
+      await mutate(stubTrx);
+      return read(stubTrx);
+    });
+  };
+
+  describe('getTimelineHidePreview', () => {
+    it('rejects a non-member with ForbiddenException', async () => {
+      const auth = factory.auth({ user: { isAdmin: false } });
+      mocks.sharedSpace.getMember.mockResolvedValue(void 0 as any);
+
+      await expect(sut.getTimelineHidePreview(auth, newUuid())).rejects.toThrow(ForbiddenException);
+      expect(mocks.sharedSpace.previewInRolledBackTransaction).not.toHaveBeenCalled();
+    });
+
+    it('writes the hypothetical member-timeline flip inside the rolled-back transaction and diffs the before/after counts', async () => {
+      const auth = factory.auth({ user: { isAdmin: false } });
+      const space = factory.sharedSpace();
+      mocks.sharedSpace.getMember.mockResolvedValue(
+        makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Viewer }),
+      );
+      mocks.sharedSpace.updateMember.mockResolvedValue(void 0 as any);
+      setUpRolledBackTransaction();
+      mocks.galleryAsset.getTimelineAssetCount
+        .mockResolvedValueOnce(100)
+        .mockResolvedValueOnce(63)
+        .mockResolvedValueOnce(12);
+
+      const result = await sut.getTimelineHidePreview(auth, space.id);
+
+      expect(result).toEqual({ hiddenAssetCount: 37, retainedAssetCount: 12 });
+      expect(mocks.sharedSpace.updateMember).toHaveBeenCalledWith(
+        space.id,
+        auth.user.id,
+        { showInTimeline: false },
+        stubTrx,
+      );
+      // The "after" read is the one bound to the transaction — proves it runs INSIDE the same trx
+      // as the write, not against a separate connection that wouldn't see the uncommitted flip.
+      expect(sut.resolveViewerScope).toHaveBeenCalledWith(
+        auth,
+        'timeline',
+        { userId: auth.user.id, withSharedSpaces: true },
+        stubTrx,
+      );
+
+      // #1041 follow-up: the third count is the one narrowed to THIS space — it is what makes
+      // "3 photos leave, 56,417 stay" explainable. Scoping it to the space is the whole point, so
+      // assert the option rather than just the returned number.
+      expect(mocks.galleryAsset.getTimelineAssetCount).toHaveBeenCalledTimes(3);
+      expect(mocks.galleryAsset.getTimelineAssetCount).toHaveBeenNthCalledWith(
+        3,
+        expect.objectContaining({ callerId: auth.user.id, spaceId: space.id }),
+        stubTrx,
+      );
+      // ...and the first two must NOT be space-scoped, or the diff would stop being the whole
+      // timeline and hiddenAssetCount would silently become a per-space number.
+      expect(mocks.galleryAsset.getTimelineAssetCount).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ spaceId: undefined }),
+        undefined,
+      );
+      expect(mocks.galleryAsset.getTimelineAssetCount).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ spaceId: undefined }),
+        stubTrx,
+      );
+    });
+
+    // Worth showing, not suppressing — tells a user with a "dump everything" space why nothing
+    // will change (#1041, the confusion behind the original report).
+    it('the zero case returns 0 rather than erroring', async () => {
+      const auth = factory.auth({ user: { isAdmin: false } });
+      const space = factory.sharedSpace();
+      mocks.sharedSpace.getMember.mockResolvedValue(
+        makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Viewer }),
+      );
+      mocks.sharedSpace.updateMember.mockResolvedValue(void 0 as any);
+      setUpRolledBackTransaction();
+      mocks.galleryAsset.getTimelineAssetCount
+        .mockResolvedValueOnce(50)
+        .mockResolvedValueOnce(50)
+        .mockResolvedValueOnce(50);
+
+      await expect(sut.getTimelineHidePreview(auth, space.id)).resolves.toEqual({
+        hiddenAssetCount: 0,
+        retainedAssetCount: 50,
+      });
+    });
+
+    // The exact shape behind the "why only 3 photos?" report: a 58,977-photo space where all but 3
+    // also sit in a second space the caller still shows. The pair of numbers is the explanation —
+    // hiddenAssetCount alone reads as broken.
+    it('reports the rescued photos separately when another visible path holds most of them', async () => {
+      const auth = factory.auth({ user: { isAdmin: false } });
+      const space = factory.sharedSpace();
+      mocks.sharedSpace.getMember.mockResolvedValue(
+        makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Viewer }),
+      );
+      mocks.sharedSpace.updateMember.mockResolvedValue(void 0 as any);
+      setUpRolledBackTransaction();
+      mocks.galleryAsset.getTimelineAssetCount
+        .mockResolvedValueOnce(66_413) // whole timeline before
+        .mockResolvedValueOnce(66_410) // whole timeline after — only 3 actually leave
+        .mockResolvedValueOnce(56_417); // of this space, still on the timeline via another space
+
+      await expect(sut.getTimelineHidePreview(auth, space.id)).resolves.toEqual({
+        hiddenAssetCount: 3,
+        retainedAssetCount: 56_417,
+      });
+    });
+
+    it('clamps at 0 rather than going negative', async () => {
+      const auth = factory.auth({ user: { isAdmin: false } });
+      const space = factory.sharedSpace();
+      mocks.sharedSpace.getMember.mockResolvedValue(
+        makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Viewer }),
+      );
+      mocks.sharedSpace.updateMember.mockResolvedValue(void 0 as any);
+      setUpRolledBackTransaction();
+      // Defensive only — "after" should never legitimately exceed "before".
+      mocks.galleryAsset.getTimelineAssetCount.mockResolvedValueOnce(10).mockResolvedValueOnce(12);
+
+      await expect(sut.getTimelineHidePreview(auth, space.id)).resolves.toEqual({ hiddenAssetCount: 0 });
+    });
+  });
+
+  describe('getAlbumTimelineHidePreview', () => {
+    it('rejects a non-member with ForbiddenException', async () => {
+      const auth = factory.auth({ user: { isAdmin: false } });
+      mocks.sharedSpace.getMember.mockResolvedValue(void 0 as any);
+
+      await expect(sut.getAlbumTimelineHidePreview(auth, newUuid(), newUuid())).rejects.toThrow(ForbiddenException);
+      expect(mocks.sharedSpace.previewInRolledBackTransaction).not.toHaveBeenCalled();
+    });
+
+    it('rejects an album not linked to the space with BadRequestException', async () => {
+      const auth = factory.auth({ user: { isAdmin: false } });
+      const space = factory.sharedSpace();
+      mocks.sharedSpace.getMember.mockResolvedValue(
+        makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Viewer }),
+      );
+      mocks.sharedSpace.hasAlbumLink.mockResolvedValue(false);
+
+      await expect(sut.getAlbumTimelineHidePreview(auth, space.id, newUuid())).rejects.toThrow(BadRequestException);
+      expect(mocks.sharedSpace.previewInRolledBackTransaction).not.toHaveBeenCalled();
+    });
+
+    it('writes the hypothetical shared_space_album_hidden row (own row only) inside the rolled-back transaction', async () => {
+      const auth = factory.auth({ user: { isAdmin: false } });
+      const space = factory.sharedSpace();
+      const albumId = newUuid();
+      mocks.sharedSpace.getMember.mockResolvedValue(
+        makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Viewer }),
+      );
+      mocks.sharedSpace.hasAlbumLink.mockResolvedValue(true);
+      mocks.sharedSpace.hideAlbumForUser.mockResolvedValue(void 0 as any);
+      setUpRolledBackTransaction();
+      mocks.galleryAsset.getTimelineAssetCount
+        .mockResolvedValueOnce(20)
+        .mockResolvedValueOnce(5)
+        .mockResolvedValueOnce(0);
+
+      const result = await sut.getAlbumTimelineHidePreview(auth, space.id, albumId);
+
+      expect(result).toEqual({ hiddenAssetCount: 15, retainedAssetCount: 0 });
+      expect(mocks.sharedSpace.hideAlbumForUser).toHaveBeenCalledWith(space.id, albumId, auth.user.id, stubTrx);
+    });
+
+    // #1041 follow-up: the album dialog said "This removes 0 photos" whenever the album's photos
+    // ALSO reach the space another way — a direct add, or a linked external library. That is §3
+    // working as designed, but with no explanation it reads as broken; it is the shape the #1041
+    // reporter actually hit. The space-level preview already answers this with retainedAssetCount.
+    it("reports how many of THIS ALBUM's photos stay on the timeline via another path", async () => {
+      const auth = factory.auth({ user: { isAdmin: false } });
+      const space = factory.sharedSpace();
+      const albumId = newUuid();
+      mocks.sharedSpace.getMember.mockResolvedValue(
+        makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Viewer }),
+      );
+      mocks.sharedSpace.hasAlbumLink.mockResolvedValue(true);
+      mocks.sharedSpace.hideAlbumForUser.mockResolvedValue(void 0 as any);
+      setUpRolledBackTransaction();
+      // before = 20, after = 20 (nothing actually leaves), retained-in-album = 3.
+      mocks.galleryAsset.getTimelineAssetCount
+        .mockResolvedValueOnce(20)
+        .mockResolvedValueOnce(20)
+        .mockResolvedValueOnce(3);
+
+      const result = await sut.getAlbumTimelineHidePreview(auth, space.id, albumId);
+
+      expect(result).toEqual({ hiddenAssetCount: 0, retainedAssetCount: 3 });
+      // Scoped to the ALBUM, not the whole space — otherwise it would count photos that were never
+      // in the album and the sentence would be wrong.
+      expect(mocks.galleryAsset.getTimelineAssetCount).toHaveBeenNthCalledWith(
+        3,
+        expect.objectContaining({ albumId, albumSpaceIds: [space.id] }),
+        stubTrx,
+      );
+    });
+
+    it('the zero case returns 0 rather than erroring', async () => {
+      const auth = factory.auth({ user: { isAdmin: false } });
+      const space = factory.sharedSpace();
+      const albumId = newUuid();
+      mocks.sharedSpace.getMember.mockResolvedValue(
+        makeMemberResult({ spaceId: space.id, userId: auth.user.id, role: SharedSpaceRole.Viewer }),
+      );
+      mocks.sharedSpace.hasAlbumLink.mockResolvedValue(true);
+      mocks.sharedSpace.hideAlbumForUser.mockResolvedValue(void 0 as any);
+      setUpRolledBackTransaction();
+      mocks.galleryAsset.getTimelineAssetCount
+        .mockResolvedValueOnce(8)
+        .mockResolvedValueOnce(8)
+        .mockResolvedValueOnce(0);
+
+      await expect(sut.getAlbumTimelineHidePreview(auth, space.id, albumId)).resolves.toEqual({
+        hiddenAssetCount: 0,
+        retainedAssetCount: 0,
+      });
+    });
+  });
+
   describe('getLinkedAlbums', () => {
     it('returns AlbumResponseDto-shaped data + space fields, with album createdAt distinct from linkedAt', async () => {
       const row = makeRichRow();
@@ -10470,6 +11889,32 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getMember.mockResolvedValue(void 0 as any);
       await expect(sut.getLinkedAlbums(auth, newUuid())).rejects.toThrow(ForbiddenException);
     });
+
+    // #1041 slice 11 — hiddenFromMyTimeline is the caller's OWN per-album hide, distinct from the
+    // shared showInTimeline flag: an album can be showInTimeline=true (visible on the space's own
+    // Photos tab for everyone) while still being hidden from THIS caller's personal timeline.
+    it('marks an album hiddenFromMyTimeline when the caller has a shared_space_album_hidden row for it', async () => {
+      const hiddenRow = makeRichRow();
+      const visibleRow = makeRichRow();
+      const { auth, space } = arrange(
+        mocks,
+        [hiddenRow, visibleRow],
+        [hiddenRow, visibleRow].map((r) => ({
+          albumId: r.id,
+          assetCount: 1,
+          startDate: null,
+          endDate: null,
+          lastModifiedAssetTimestamp: null,
+        })),
+      );
+      mocks.sharedSpace.getHiddenAlbumIdsForUser.mockResolvedValue([hiddenRow.id as string]);
+
+      const result = await sut.getLinkedAlbums(auth, space.id);
+
+      expect(result.find((a) => a.id === hiddenRow.id)?.hiddenFromMyTimeline).toBe(true);
+      expect(result.find((a) => a.id === visibleRow.id)?.hiddenFromMyTimeline).toBe(false);
+      expect(mocks.sharedSpace.getHiddenAlbumIdsForUser).toHaveBeenCalledWith(space.id, auth.user.id);
+    });
   });
 
   describe('get (linked libraries)', () => {
@@ -10489,8 +11934,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(100);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 100, recentAssets: [] });
       mocks.sharedSpace.getNewAssetCount.mockResolvedValue(0);
       mocks.sharedSpace.getLinkedLibraries.mockResolvedValue([linkedLibrary]);
       mocks.library.get.mockResolvedValue(factory.library({ id: linkedLibrary.libraryId, name: 'Family Photos' }));
@@ -10514,8 +11958,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.getNewAssetCount.mockResolvedValue(0);
 
       const result = await sut.get(auth, space.id);
@@ -10536,8 +11979,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getById.mockResolvedValue(space);
       mocks.sharedSpace.getMember.mockResolvedValue(member);
       mocks.sharedSpace.getMembers.mockResolvedValue([member]);
-      mocks.sharedSpace.getAssetCount.mockResolvedValue(0);
-      mocks.sharedSpace.getRecentAssets.mockResolvedValue([]);
+      mocks.sharedSpace.getAssetSummary.mockResolvedValue({ count: 0, recentAssets: [] });
       mocks.sharedSpace.getNewAssetCount.mockResolvedValue(0);
       mocks.sharedSpace.getLinkedLibraries.mockResolvedValue([]);
 
@@ -10556,7 +11998,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
       mocks.sharedSpace.hasLibraryLink.mockResolvedValue(true);
-      mocks.asset.getByLibraryIdWithFaces
+      mocks.galleryAsset.getByLibraryIdWithFaces
         .mockResolvedValueOnce([{ id: assetId1 }, { id: assetId2 }])
         .mockResolvedValueOnce([]);
       mocks.sharedSpace.getAssetFacesForMatching.mockResolvedValue([]);
@@ -10565,8 +12007,8 @@ describe(SharedSpaceService.name, () => {
       const result = await sut.handleSharedSpaceLibraryFaceSync({ spaceId, libraryId });
 
       expect(result).toBe(JobStatus.Success);
-      expect(mocks.asset.getByLibraryIdWithFaces).toHaveBeenCalledWith(libraryId, 1000, 0);
-      expect(mocks.asset.getByLibraryIdWithFaces).toHaveBeenCalledWith(libraryId, 1000, 2);
+      expect(mocks.galleryAsset.getByLibraryIdWithFaces).toHaveBeenCalledWith(libraryId, 1000, undefined);
+      expect(mocks.galleryAsset.getByLibraryIdWithFaces).toHaveBeenCalledWith(libraryId, 1000, assetId2);
       expect(mocks.job.queue).toHaveBeenCalledWith({
         name: JobName.SharedSpacePersonDedup,
         data: { spaceId },
@@ -10580,7 +12022,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
       mocks.sharedSpace.hasLibraryLink.mockResolvedValue(true);
-      mocks.asset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
+      mocks.galleryAsset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
       mocks.sharedSpace.isAssetInSpace.mockResolvedValue(true);
       mocks.sharedSpace.getAssetFacesForMatching.mockResolvedValue([]);
       mocks.sharedSpace.getPetFacesForAsset.mockResolvedValue([]);
@@ -10625,7 +12067,7 @@ describe(SharedSpaceService.name, () => {
       const libraryId = newUuid();
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
       mocks.sharedSpace.hasLibraryLink.mockResolvedValue(true);
-      mocks.asset.getByLibraryIdWithFaces.mockResolvedValue([]);
+      mocks.galleryAsset.getByLibraryIdWithFaces.mockResolvedValue([]);
       const result = await sut.handleSharedSpaceLibraryFaceSync({ spaceId, libraryId });
       expect(result).toBe(JobStatus.Success);
       expect(mocks.job.queue).toHaveBeenCalledTimes(1);
@@ -10649,7 +12091,7 @@ describe(SharedSpaceService.name, () => {
         .mockResolvedValueOnce(true) // initial check
         .mockResolvedValueOnce(true) // first batch check inside loop
         .mockResolvedValueOnce(false); // second batch check — unlinked
-      mocks.asset.getByLibraryIdWithFaces
+      mocks.galleryAsset.getByLibraryIdWithFaces
         .mockResolvedValueOnce([{ id: assetId1 }])
         .mockResolvedValueOnce([{ id: assetId2 }]);
       mocks.sharedSpace.getAssetFacesForMatching.mockResolvedValue([]);
@@ -10659,7 +12101,7 @@ describe(SharedSpaceService.name, () => {
 
       expect(result).toBe(JobStatus.Success);
       // Only first batch should be processed
-      expect(mocks.asset.getByLibraryIdWithFaces).toHaveBeenCalledTimes(1);
+      expect(mocks.galleryAsset.getByLibraryIdWithFaces).toHaveBeenCalledTimes(1);
       expect(mocks.sharedSpace.getAssetFacesForMatching).toHaveBeenCalledTimes(1);
     });
 
@@ -10672,7 +12114,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
       mocks.sharedSpace.hasLibraryLink.mockResolvedValue(true);
-      mocks.asset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
+      mocks.galleryAsset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
       mocks.sharedSpace.getAssetFacesForMatching.mockResolvedValue([
         { id: faceId, assetId, personId: personalPersonId, embedding: '[0.1,0.2]' },
       ]);
@@ -10681,7 +12123,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.findSpacePersonByLinkedPersonId.mockResolvedValue(void 0 as any);
       mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
       mocks.sharedSpace.createPerson.mockResolvedValue(factory.sharedSpacePerson({ spaceId }));
-      mocks.person.getById.mockResolvedValue(factory.person({ id: personalPersonId }));
+      mocks.person.getByGroupIdOnly.mockResolvedValue(factory.person({ personGroupId: personalPersonId }));
       mocks.sharedSpace.getPetFacesForAsset.mockResolvedValue([]);
 
       const result = await sut.handleSharedSpaceLibraryFaceSync({ spaceId, libraryId });
@@ -10702,7 +12144,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
       mocks.sharedSpace.hasLibraryLink.mockResolvedValue(true);
-      mocks.asset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
+      mocks.galleryAsset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
       mocks.sharedSpace.getAssetFacesForMatching.mockResolvedValue([
         { id: faceId, assetId, personId: personalPersonId, embedding: '[0.1,0.2]' },
       ]);
@@ -10711,7 +12153,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.findSpacePersonByLinkedPersonId.mockResolvedValue(void 0 as any);
       mocks.sharedSpace.createPerson.mockResolvedValue(factory.sharedSpacePerson({ spaceId }));
       mocks.sharedSpace.addPersonFaces.mockResolvedValue([]);
-      mocks.person.getById.mockResolvedValue(factory.person({ id: personalPersonId }));
+      mocks.person.getByGroupIdOnly.mockResolvedValue(factory.person({ personGroupId: personalPersonId }));
       mocks.sharedSpace.getPetFacesForAsset.mockResolvedValue([]);
 
       await sut.handleSharedSpaceLibraryFaceSync({ spaceId, libraryId });
@@ -10733,7 +12175,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
       mocks.sharedSpace.hasLibraryLink.mockResolvedValue(true);
-      mocks.asset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
+      mocks.galleryAsset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
       mocks.sharedSpace.getAssetFacesForMatching.mockResolvedValue([
         { id: faceId, assetId, personId: personalPersonId, embedding: '[0.1,0.2]' },
       ]);
@@ -10767,7 +12209,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
       mocks.sharedSpace.hasLibraryLink.mockResolvedValue(true);
-      mocks.asset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
+      mocks.galleryAsset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
       mocks.sharedSpace.getAssetFacesForMatching.mockResolvedValue([
         { id: faceId, assetId, personId: personalPersonId, embedding: '[0.1,0.2]' },
       ]);
@@ -10804,7 +12246,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
       mocks.sharedSpace.hasLibraryLink.mockResolvedValue(true);
-      mocks.asset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
+      mocks.galleryAsset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
       mocks.sharedSpace.getAssetFacesForMatching.mockResolvedValue([
         { id: faceId, assetId, personId: personalPersonId, embedding: '[0.1,0.2]' },
       ]);
@@ -10839,7 +12281,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
       mocks.sharedSpace.hasLibraryLink.mockResolvedValue(true);
-      mocks.asset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
+      mocks.galleryAsset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: assetId }]).mockResolvedValueOnce([]);
       mocks.sharedSpace.getAssetFacesForMatching.mockResolvedValue([
         { id: faceId, assetId, personId: personalPersonId, embedding: '[0.1,0.2]' },
       ]);
@@ -10862,7 +12304,7 @@ describe(SharedSpaceService.name, () => {
     it('should queue full-space identity reconciliation after linked library face sync changes space evidence', async () => {
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: 'space-1', faceRecognitionEnabled: true }));
       mocks.sharedSpace.hasLibraryLink.mockResolvedValue(true);
-      mocks.asset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: 'asset-1' }]).mockResolvedValueOnce([]);
+      mocks.galleryAsset.getByLibraryIdWithFaces.mockResolvedValueOnce([{ id: 'asset-1' }]).mockResolvedValueOnce([]);
       mockOneAffectedSpacePerson();
 
       await sut.handleSharedSpaceLibraryFaceSync({ spaceId: 'space-1', libraryId: 'library-1' });
@@ -10901,7 +12343,7 @@ describe(SharedSpaceService.name, () => {
       const albumId = newUuid();
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
       mocks.sharedSpace.hasAlbumLink.mockResolvedValue(true);
-      mocks.asset.getByAlbumIdWithFaces.mockResolvedValue([]);
+      mocks.galleryAsset.getByAlbumIdWithFaces.mockResolvedValue([]);
       const result = await sut.handleSharedSpaceAlbumFaceSync({ spaceId, albumId });
       expect(result).toBe(JobStatus.Success);
       expect(mocks.job.queue).toHaveBeenCalledTimes(1);
@@ -10922,7 +12364,7 @@ describe(SharedSpaceService.name, () => {
 
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
       mocks.sharedSpace.hasAlbumLink.mockResolvedValue(true);
-      mocks.asset.getByAlbumIdWithFaces
+      mocks.galleryAsset.getByAlbumIdWithFaces
         .mockResolvedValueOnce([{ id: assetId1 }, { id: assetId2 }])
         .mockResolvedValueOnce([]);
       mocks.sharedSpace.getAssetFacesForMatching.mockResolvedValue([]);
@@ -10931,8 +12373,8 @@ describe(SharedSpaceService.name, () => {
       const result = await sut.handleSharedSpaceAlbumFaceSync({ spaceId, albumId });
 
       expect(result).toBe(JobStatus.Success);
-      expect(mocks.asset.getByAlbumIdWithFaces).toHaveBeenCalledWith(albumId, spaceId, 1000, 0);
-      expect(mocks.asset.getByAlbumIdWithFaces).toHaveBeenCalledWith(albumId, spaceId, 1000, 2);
+      expect(mocks.galleryAsset.getByAlbumIdWithFaces).toHaveBeenCalledWith(albumId, spaceId, 1000, undefined);
+      expect(mocks.galleryAsset.getByAlbumIdWithFaces).toHaveBeenCalledWith(albumId, spaceId, 1000, assetId2);
       expect(mocks.job.queue).toHaveBeenCalledWith({
         name: JobName.SharedSpacePersonDedup,
         data: { spaceId },
@@ -10950,7 +12392,7 @@ describe(SharedSpaceService.name, () => {
         .mockResolvedValueOnce(true) // initial check
         .mockResolvedValueOnce(true) // first batch check inside loop
         .mockResolvedValueOnce(false); // second batch check — unlinked
-      mocks.asset.getByAlbumIdWithFaces
+      mocks.galleryAsset.getByAlbumIdWithFaces
         .mockResolvedValueOnce([{ id: assetId1 }])
         .mockResolvedValueOnce([{ id: assetId2 }]);
       mocks.sharedSpace.getAssetFacesForMatching.mockResolvedValue([]);
@@ -10960,13 +12402,18 @@ describe(SharedSpaceService.name, () => {
 
       expect(result).toBe(JobStatus.Success);
       // Only first batch should be processed
-      expect(mocks.asset.getByAlbumIdWithFaces).toHaveBeenCalledTimes(1);
+      expect(mocks.galleryAsset.getByAlbumIdWithFaces).toHaveBeenCalledTimes(1);
       expect(mocks.sharedSpace.getAssetFacesForMatching).toHaveBeenCalledTimes(1);
     });
   });
 
   describe('handleSharedSpacePersonDedup', () => {
     beforeEach(() => {
+      // No owner has both people. Two people of one space always count as a space conflict.
+      mocks.faceIdentity.getMergeConflicts.mockResolvedValue({
+        personalProfileConflictCount: 0,
+        spaceProfileConflictCount: 1,
+      });
       mocks.sharedSpace.recountPersons.mockResolvedValue(void 0 as any);
       mocks.sharedSpace.deleteOrphanedPersons.mockResolvedValue(void 0 as any);
       (mocks.sharedSpace as any).repairInvalidRepresentativeFaces = vi.fn().mockResolvedValue(void 0 as any);
@@ -10995,6 +12442,42 @@ describe(SharedSpaceService.name, () => {
 
       const result = await sut.handleSharedSpacePersonDedup({ spaceId });
       expect(result).toBe(JobStatus.Success);
+    });
+
+    it('moves nothing when one owner has both people, and queues no further pass (#1227)', async () => {
+      const spaceId = newUuid();
+      const [personA, personB] = ['identity-a', 'identity-b'].map((identityId) => ({
+        id: newUuid(),
+        name: identityId,
+        type: 'person',
+        isHidden: false,
+        faceCount: 1,
+        identityId,
+        representativeFaceId: null,
+        embedding: '[0.1,0.2]',
+      }));
+      mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
+      mocks.sharedSpace.getSpacePersonsWithEmbeddings.mockResolvedValue([personA, personB] as any);
+      mocks.sharedSpace.findClosestSpacePerson.mockImplementation(
+        (_spaceId: string, _embedding: string, options: { excludePersonIds?: string[] }) => {
+          const other = options.excludePersonIds?.includes(personA.id) ? personB : personA;
+          return Promise.resolve([{ personId: other.id, name: other.name, distance: 0.1 }]);
+        },
+      );
+      mocks.sharedSpace.deleteOrphanedPersons.mockResolvedValue(void 0 as any);
+      mocks.faceIdentity.getMergeConflicts.mockResolvedValue({
+        personalProfileConflictCount: 1,
+        spaceProfileConflictCount: 1,
+      });
+
+      const result = await sut.handleSharedSpacePersonDedup({ spaceId });
+
+      expect(result).toBe(JobStatus.Success);
+      expect(mocks.sharedSpace.reassignPersonFacesSafe).not.toHaveBeenCalled();
+      expect(mocks.sharedSpace.migrateAliases).not.toHaveBeenCalled();
+      expect(mocks.sharedSpace.deletePerson).not.toHaveBeenCalled();
+      expect(mocks.faceIdentity.mergeIdentities).not.toHaveBeenCalled();
+      expect(mocks.job.queue).not.toHaveBeenCalled();
     });
 
     it('should merge two people of the same type when embedding match found', async () => {
@@ -11055,7 +12538,7 @@ describe(SharedSpaceService.name, () => {
       const result = await sut.handleSharedSpacePersonDedup({ spaceId });
       expect(result).toBe(JobStatus.Success);
       expect(mocks.sharedSpace.reassignPersonFacesSafe).toHaveBeenCalledWith(personB, personA);
-      expect(mocks.facePersonVerdict.resolveAssignedFace).toHaveBeenCalledWith('moved-face');
+      expect(mocks.facePersonVerdict.drainPendingForFaces).toHaveBeenCalledWith(['moved-face']);
       expect(mocks.sharedSpace.deletePerson).toHaveBeenCalledWith(personB);
       expect(mocks.sharedSpace.recountPersons).toHaveBeenCalledWith([personA]);
       expect(mocks.sharedSpace.deleteOrphanedPersons).toHaveBeenCalledWith(spaceId);
@@ -11163,7 +12646,7 @@ describe(SharedSpaceService.name, () => {
       const spaceId = newUuid();
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
       mocks.sharedSpace.getSpacePersonsWithEmbeddings.mockResolvedValue([]);
-      mocks.job.hasInFlightDedupChain.mockResolvedValue(true);
+      mocks.queueMaintenance.hasInFlightDedupChain.mockResolvedValue(true);
 
       const result = await sut.handleSharedSpacePersonDedup({ spaceId });
 
@@ -11180,7 +12663,7 @@ describe(SharedSpaceService.name, () => {
       mocks.sharedSpace.getById.mockResolvedValue(factory.sharedSpace({ id: spaceId, faceRecognitionEnabled: true }));
       mocks.sharedSpace.getSpacePersonsWithEmbeddings.mockResolvedValue([]);
       // A follow-up IS the running chain; gating it would stall dedup forever.
-      mocks.job.hasInFlightDedupChain.mockResolvedValue(true);
+      mocks.queueMaintenance.hasInFlightDedupChain.mockResolvedValue(true);
 
       const result = await sut.handleSharedSpacePersonDedup({ spaceId, pass: 2 });
 
@@ -11228,9 +12711,18 @@ describe(SharedSpaceService.name, () => {
           embedding: '[1,2,3]',
         },
       ] as any);
-      mocks.sharedSpace.findClosestSpacePerson.mockResolvedValue([
-        { personId: 'source-space-person', name: '', distance: 0.2, identityId: 'source-identity', type: 'person' },
-      ]);
+      mocks.sharedSpace.findClosestSpacePerson.mockImplementation((_spaceId, _embedding, { excludePersonIds = [] }) =>
+        Promise.resolve(
+          [
+            { personId: 'target-space-person', name: '', distance: 0.2, identityId: 'target-identity', type: 'person' },
+            { personId: 'source-space-person', name: '', distance: 0.2, identityId: 'source-identity', type: 'person' },
+          ].filter(({ personId }) => !excludePersonIds.includes(personId)),
+        ),
+      );
+      mocks.faceIdentity.getSpaceMergeConflictPairs.mockResolvedValueOnce([
+        { spaceId, sourceId: 'source-space-person', targetId: 'target-space-person' },
+      ] as any);
+      mocks.faceIdentity.getSpaceMergeConflictPairs.mockResolvedValue([]);
       mocks.sharedSpace.getPersonById.mockResolvedValue({
         id: 'target-space-person',
         spaceId,
@@ -11257,6 +12749,10 @@ describe(SharedSpaceService.name, () => {
         sourceIdentityIds: ['source-identity'],
         source: 'shared-space-evidence',
       });
+      // While the source is still in the space, mergeIdentities refuses the pair (#1682).
+      expect(mocks.sharedSpace.deletePerson.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.faceIdentity.mergeIdentities.mock.invocationCallOrder[0],
+      );
     });
 
     it('should skip identity-backed dedup when more than one compatible space match exists', async () => {
@@ -12339,31 +13835,6 @@ describe(SharedSpaceService.name, () => {
       );
     });
 
-    // The DTO documents `rating` as "Minimum star rating" and every other surface sets
-    // ratingIsMinimum. Without it searchAssetBuilder falls to the `=` branch, so map markers
-    // silently did exact-rating matching while the map timeline did >=.
-    it('should request minimum-rating matching so markers agree with every other surface', async () => {
-      const auth = factory.auth();
-      mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
-
-      await sut.getFilteredMapMarkers(auth, { rating: 4 });
-
-      expect(mocks.sharedSpace.getFilteredMapMarkers).toHaveBeenCalledWith(
-        expect.objectContaining({ rating: 4, ratingIsMinimum: true }),
-      );
-    });
-
-    it('should not request minimum-rating matching when no rating filter is set', async () => {
-      const auth = factory.auth();
-      mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
-
-      await sut.getFilteredMapMarkers(auth, {});
-
-      expect(mocks.sharedSpace.getFilteredMapMarkers).toHaveBeenCalledWith(
-        expect.objectContaining({ rating: undefined, ratingIsMinimum: undefined }),
-      );
-    });
-
     it('should pass city and country to repository', async () => {
       const auth = factory.auth();
       mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
@@ -12473,190 +13944,45 @@ describe(SharedSpaceService.name, () => {
       expect(result[0].country).toBeNull();
     });
 
-    it('should resolve timelineSpaceIds when withSharedSpaces is true and no spaceId', async () => {
+    // Which spaces widen the query and how person tokens resolve is the `filtered-map` row of
+    // src/utils/viewer-scope.ts (table-tested there, including 00a7fd6bac's two-consumer split).
+    it('passes the viewer’s filtered-map scope through to the marker query', async () => {
       const auth = factory.auth();
-      const spaceId = newUuid();
-      mocks.sharedSpace.getSpaceIdsForTimeline.mockResolvedValue([{ spaceId }]);
+      const scope = {
+        timelineSpaceIds: [newUuid()],
+        personIds: ['person-1'],
+        identityIds: ['identity-1'],
+        spacePersonIds: ['space-person-1'],
+        forceEmptyResult: false,
+      };
+      vi.spyOn(sut, 'resolveViewerScope').mockResolvedValue(scope);
       mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
 
-      await sut.getFilteredMapMarkers(auth, { withSharedSpaces: true });
+      await sut.getFilteredMapMarkers(auth, { withSharedSpaces: true, personIds: ['space-person:x'] });
 
-      expect(mocks.sharedSpace.getSpaceIdsForTimeline).toHaveBeenCalledWith(auth.user.id);
+      expect(sut.resolveViewerScope).toHaveBeenCalledWith(
+        auth,
+        'filtered-map',
+        expect.objectContaining({ withSharedSpaces: true, personIds: ['space-person:x'], spacePersonIds: undefined }),
+      );
       expect(mocks.sharedSpace.getFilteredMapMarkers).toHaveBeenCalledWith(
-        expect.objectContaining({
-          userIds: [auth.user.id],
-          timelineSpaceIds: [spaceId],
-        }),
+        expect.objectContaining({ ...scope, userIds: [auth.user.id] }),
       );
     });
 
-    it('should NOT call getSpaceIdsForTimeline when spaceId is set (even with withSharedSpaces=true)', async () => {
+    it('treats person ids under a space scope as that space’s people', async () => {
       const auth = factory.auth();
       const spaceId = newUuid();
       mocks.access.sharedSpace.checkMemberAccess.mockResolvedValue(new Set([spaceId]));
+      vi.spyOn(sut, 'resolveViewerScope').mockResolvedValue({});
       mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
 
-      await sut.getFilteredMapMarkers(auth, { spaceId, withSharedSpaces: true });
+      await sut.getFilteredMapMarkers(auth, { spaceId, personIds: ['space-person-1'] });
 
-      expect(mocks.sharedSpace.getSpaceIdsForTimeline).not.toHaveBeenCalled();
-      expect(mocks.sharedSpace.getFilteredMapMarkers).toHaveBeenCalledWith(
-        expect.not.objectContaining({ timelineSpaceIds: expect.anything() }),
-      );
-    });
-
-    it('should not resolve timelineSpaceIds when isFavorite=true', async () => {
-      const auth = factory.auth();
-      mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
-
-      await sut.getFilteredMapMarkers(auth, { withSharedSpaces: true, isFavorite: true });
-
-      expect(mocks.sharedSpace.getSpaceIdsForTimeline).not.toHaveBeenCalled();
-    });
-
-    // Regression (Task 11 / D-silent-empty): the SAME bug 00a7fd6bac fixed on the albumId arm of
-    // needsTimelineSpaceIds, on its isFavorite arm. `?withSharedSpaces=true&isFavorite=true
-    // &personIds=space-person:<id>` returned an EMPTY map to a legitimate space member:
-    // needsTimelineSpaceIds excluded isFavorite === true, so timelineSpaceIds was undefined; the
-    // SECOND consumer (resolveScopedMapPersonFilters -> faceIdentityRepository
-    // .resolveScopedPersonTokens -> face-identity.repository.ts spaceMatchesScope) requires
-    // timelineSpaceIds.size > 0 whenever withSharedSpaces is truthy, so the scoped token read as
-    // inaccessible -> hasInaccessibleToken -> forceEmptyResult -> zero pins. The person chip and
-    // the favourite chip are one-click co-reachable on /photos, and its map icon carries both.
-    it('resolves timelineSpaceIds for shared-space person-token resolution on a favorites query', async () => {
-      const auth = factory.auth();
-      const spaceId = newUuid();
-      const token = `space-person:${newUuid()}`;
-      mocks.sharedSpace.getSpaceIdsForTimeline.mockResolvedValue([{ spaceId }]);
-      mocks.faceIdentity.resolveScopedPersonTokens.mockResolvedValue({
-        identityIds: [],
-        legacyPersonIds: [],
-        legacySpacePersonIds: ['space-person-1'],
-        hasInaccessibleToken: false,
-      });
-      mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
-
-      await sut.getFilteredMapMarkers(auth, {
-        withSharedSpaces: true,
-        isFavorite: true,
-        personIds: [token],
-      });
-
-      expect(mocks.sharedSpace.getSpaceIdsForTimeline).toHaveBeenCalledWith(auth.user.id);
-      expect(mocks.faceIdentity.resolveScopedPersonTokens).toHaveBeenCalledWith({
-        userId: auth.user.id,
-        tokens: [token],
-        scope: { withSharedSpaces: true, timelineSpaceIds: [spaceId], spaceId: undefined },
-      });
-      expect(mocks.sharedSpace.getFilteredMapMarkers).toHaveBeenCalledWith(
-        expect.objectContaining({
-          isFavorite: true,
-          spacePersonIds: ['space-person-1'],
-          forceEmptyResult: false,
-          // ...but the QUERY still must NOT widen to shared-space assets — see below.
-          timelineSpaceIds: undefined,
-        }),
-      );
-    });
-
-    // The other half of the same fix: a favourite is the ASSET OWNER'S flag, so widening a
-    // favorites query to shared-space assets would pin other members' favourites on the caller's
-    // favourites map (timeline.service.ts:158-168 rejects the same combination outright rather than
-    // answer it). timelineSpaceIds is therefore computed for the person-token consumer but NOT
-    // forwarded to the marker query, which stays owner-scoped (searchAssetBuilder database.ts:688
-    // only widens when timelineSpaceIds AND userIds are both set).
-    it('does not widen a favorites query to shared-space assets even when a scoped token forced timelineSpaceIds to be resolved', async () => {
-      const auth = factory.auth();
-      const spaceId = newUuid();
-      mocks.sharedSpace.getSpaceIdsForTimeline.mockResolvedValue([{ spaceId }]);
-      mocks.faceIdentity.resolveScopedPersonTokens.mockResolvedValue({
-        identityIds: [],
-        legacyPersonIds: [],
-        legacySpacePersonIds: ['space-person-1'],
-        hasInaccessibleToken: false,
-      });
-      mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
-
-      await sut.getFilteredMapMarkers(auth, {
-        withSharedSpaces: true,
-        isFavorite: true,
-        personIds: [`space-person:${newUuid()}`],
-      });
-
-      const args = mocks.sharedSpace.getFilteredMapMarkers.mock.calls[0][0];
-      expect(args.userIds).toEqual([auth.user.id]);
-      expect(args.timelineSpaceIds).toBeUndefined();
-    });
-
-    it('does not resolve timelineSpaceIds for a favorites query whose person filter carries no scoped token', async () => {
-      const auth = factory.auth();
-      mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
-
-      await sut.getFilteredMapMarkers(auth, {
-        withSharedSpaces: true,
-        isFavorite: true,
-        personIds: ['ffffffff-ffff-4fff-bfff-ffffffffffff'],
-      });
-
-      expect(mocks.sharedSpace.getSpaceIdsForTimeline).not.toHaveBeenCalled();
-      expect(mocks.faceIdentity.resolveScopedPersonTokens).not.toHaveBeenCalled();
-    });
-
-    it('should not resolve timelineSpaceIds when withSharedSpaces is omitted', async () => {
-      const auth = factory.auth();
-      mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
-
-      await sut.getFilteredMapMarkers(auth, {});
-
-      expect(mocks.sharedSpace.getSpaceIdsForTimeline).not.toHaveBeenCalled();
-    });
-
-    it('should pass personIds as global (not spacePersonIds) when no spaceId + withSharedSpaces=true', async () => {
-      const auth = factory.auth();
-      mocks.sharedSpace.getSpaceIdsForTimeline.mockResolvedValue([{ spaceId: newUuid() }]);
-      mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
-
-      await sut.getFilteredMapMarkers(auth, {
-        withSharedSpaces: true,
-        personIds: ['person-1'],
-      });
-
-      expect(mocks.sharedSpace.getFilteredMapMarkers).toHaveBeenCalledWith(
-        expect.objectContaining({
-          personIds: ['person-1'],
-          spacePersonIds: undefined,
-        }),
-      );
-    });
-
-    it('should resolve scoped person tokens for global shared-space map markers', async () => {
-      const auth = factory.auth();
-      const spaceId = newUuid();
-      const token = `space-person:${newUuid()}`;
-      mocks.sharedSpace.getSpaceIdsForTimeline.mockResolvedValue([{ spaceId }]);
-      mocks.faceIdentity.resolveScopedPersonTokens.mockResolvedValue({
-        identityIds: ['identity-1'],
-        legacyPersonIds: ['person-1'],
-        legacySpacePersonIds: ['space-person-1'],
-        hasInaccessibleToken: false,
-      });
-      mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
-
-      await sut.getFilteredMapMarkers(auth, {
-        withSharedSpaces: true,
-        personIds: [token],
-      });
-
-      expect(mocks.faceIdentity.resolveScopedPersonTokens).toHaveBeenCalledWith({
-        userId: auth.user.id,
-        tokens: [token],
-        scope: { withSharedSpaces: true, timelineSpaceIds: [spaceId], spaceId: undefined },
-      });
-      expect(mocks.sharedSpace.getFilteredMapMarkers).toHaveBeenCalledWith(
-        expect.objectContaining({
-          identityIds: ['identity-1'],
-          personIds: ['person-1'],
-          spacePersonIds: ['space-person-1'],
-        }),
+      expect(sut.resolveViewerScope).toHaveBeenCalledWith(
+        auth,
+        'filtered-map',
+        expect.objectContaining({ spaceId, personIds: undefined, spacePersonIds: ['space-person-1'] }),
       );
     });
 
@@ -12726,7 +14052,6 @@ describe(SharedSpaceService.name, () => {
       const auth = factory.auth();
       const albumId = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb';
       mocks.access.album.checkOwnerAccess.mockResolvedValue(new Set([albumId]));
-      mocks.sharedSpace.getSpaceIdsForTimeline.mockResolvedValue([]);
       mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
 
       await sut.getFilteredMapMarkers(auth, { albumId } as FilteredMapMarkerDto);
@@ -12759,7 +14084,7 @@ describe(SharedSpaceService.name, () => {
         expect.objectContaining({
           albumIds: [albumId],
           // The whole point: with userIds unset, searchAssetBuilder takes its album branch
-          // (`albumIds && !userIds` -> albumSharedSpaceScope, database.ts:713). Owner-scoping an album
+          // (`albumIds && !userIds` -> albumConfinedToViewer). Owner-scoping an album
           // query hides the album owner's pins from a viewer of a shared album — issue #656.
           userIds: undefined,
         }),
@@ -12769,7 +14094,7 @@ describe(SharedSpaceService.name, () => {
     // The album map matches the album grid (issue #656 follow-up): album ACCESS (AlbumRead) is the
     // whole boundary for an album query, so it must NOT be re-gated by the caller's shared-space
     // timeline preference. Before this fix, an album query computed timelineSpaceIds and
-    // searchAssetBuilder fed it into albumSharedSpaceScope, so a shared album asset lost its pin
+    // searchAssetBuilder fed it into albumConfinedToViewer, so a shared album asset lost its pin
     // whenever the caller wasn't a member of that space, or had simply toggled it out of their
     // timeline — even though the grid kept showing it. Now the album branch opts out entirely via
     // albumAccessIsBoundary, so getSpaceIdsForTimeline is never even called for an album query.
@@ -12795,54 +14120,6 @@ describe(SharedSpaceService.name, () => {
       );
     });
 
-    // Regression: timelineSpaceIds has a SECOND, unrelated consumer besides the space-scope gate
-    // above — shared-space person-token resolution (resolveScopedMapPersonFilters ->
-    // faceIdentityRepository.resolveScopedPersonTokens -> face-identity.repository.ts's
-    // spaceMatchesScope), which requires timelineSpaceIds.size > 0 whenever withSharedSpaces is
-    // truthy, regardless of albumId. A prior fix narrowed needsTimelineSpaceIds to exclude album
-    // queries entirely (so the album-map scope decision above wouldn't recompute it needlessly),
-    // but that starved this second consumer: an album query with withSharedSpaces=true and a
-    // space-person token got timelineSpaceIds: undefined -> resolveScopedPersonTokens saw an empty
-    // scope -> every space-person token looked inaccessible -> forceEmptyResult=true -> zero pins,
-    // even though the album access check already authorized the query and albumAccessIsBoundary
-    // makes timelineSpaceIds inert for the space-scope gate itself.
-    it('resolves timelineSpaceIds for shared-space person-token resolution on an albumId query', async () => {
-      const albumId = factory.uuid();
-      const spaceId = newUuid();
-      const token = `space-person:${newUuid()}`;
-      const auth = factory.auth();
-      mocks.access.album.checkOwnerAccess.mockResolvedValue(new Set([albumId]));
-      mocks.sharedSpace.getSpaceIdsForTimeline.mockResolvedValue([{ spaceId }]);
-      mocks.faceIdentity.resolveScopedPersonTokens.mockResolvedValue({
-        identityIds: [],
-        legacyPersonIds: [],
-        legacySpacePersonIds: ['space-person-1'],
-        hasInaccessibleToken: false,
-      });
-      mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
-
-      await sut.getFilteredMapMarkers(auth, {
-        albumId,
-        withSharedSpaces: true,
-        personIds: [token],
-      });
-
-      expect(mocks.sharedSpace.getSpaceIdsForTimeline).toHaveBeenCalledWith(auth.user.id);
-      expect(mocks.faceIdentity.resolveScopedPersonTokens).toHaveBeenCalledWith({
-        userId: auth.user.id,
-        tokens: [token],
-        scope: { withSharedSpaces: true, timelineSpaceIds: [spaceId], spaceId: undefined },
-      });
-      expect(mocks.sharedSpace.getFilteredMapMarkers).toHaveBeenCalledWith(
-        expect.objectContaining({
-          albumIds: [albumId],
-          albumAccessIsBoundary: true,
-          spacePersonIds: ['space-person-1'],
-          forceEmptyResult: false,
-        }),
-      );
-    });
-
     it('rejects an albumId the caller cannot read', async () => {
       const albumId = factory.uuid();
       const auth = factory.auth();
@@ -12854,7 +14131,7 @@ describe(SharedSpaceService.name, () => {
     });
 
     // spaceId ∩ albumId is unsatisfiable by construction (see the decision note above): the space scope
-    // demands membership in shared_space_asset, albumSharedSpaceScope (timelineSpaceIds unset under a
+    // demands membership in shared_space_asset, albumConfinedToViewer (timelineSpaceIds unset under a
     // spaceId query) demands the opposite. Fail loudly instead of returning a silently empty map.
     //
     // Both access checks are armed to SUCCEED here so that the guard under test is the only thing that
@@ -12867,7 +14144,6 @@ describe(SharedSpaceService.name, () => {
       const albumId = factory.uuid();
       mocks.access.sharedSpace.checkMemberAccess.mockResolvedValue(new Set([spaceId]));
       mocks.access.album.checkOwnerAccess.mockResolvedValue(new Set([albumId]));
-      mocks.sharedSpace.getSpaceIdsForTimeline.mockResolvedValue([]);
       mocks.sharedSpace.getFilteredMapMarkers.mockResolvedValue([]);
 
       await expect(sut.getFilteredMapMarkers(auth, { spaceId, albumId })).rejects.toThrow(BadRequestException);
@@ -12954,6 +14230,110 @@ describe(SharedSpaceService.name, () => {
     });
   });
 
+  describe('onLibraryAssetsCreate', () => {
+    it('should queue face match jobs for spaces linked to the library', async () => {
+      const libraryId = newUuid();
+      const spaceId = newUuid();
+      const assetId = newUuid();
+      mocks.sharedSpace.getSpacesLinkedToLibrary.mockResolvedValue([
+        {
+          spaceId,
+          libraryId,
+          addedById: null,
+          createdAt: newDate(),
+          updatedAt: newDate(),
+          createId: newUuid(),
+          updateId: newUuid(),
+          faceRecognitionEnabled: true,
+        },
+      ]);
+
+      await sut.onLibraryAssetsCreate({ libraryId, assetIds: [assetId] });
+
+      expect(mocks.sharedSpace.getSpacesLinkedToLibrary).toHaveBeenCalledWith(libraryId);
+      expect(mocks.job.queue).toHaveBeenCalledTimes(1);
+      expect(mocks.job.queue).toHaveBeenCalledWith({
+        name: JobName.SharedSpaceFaceMatch,
+        data: { spaceId, assetId },
+      });
+    });
+
+    it('should queue jobs for multiple spaces if library is linked to more than one', async () => {
+      const libraryId = newUuid();
+      const space1 = newUuid();
+      const space2 = newUuid();
+      const assetId = newUuid();
+      mocks.sharedSpace.getSpacesLinkedToLibrary.mockResolvedValue([
+        {
+          spaceId: space1,
+          libraryId,
+          addedById: null,
+          createdAt: newDate(),
+          updatedAt: newDate(),
+          createId: newUuid(),
+          updateId: newUuid(),
+          faceRecognitionEnabled: true,
+        },
+        {
+          spaceId: space2,
+          libraryId,
+          addedById: null,
+          createdAt: newDate(),
+          updatedAt: newDate(),
+          createId: newUuid(),
+          updateId: newUuid(),
+          faceRecognitionEnabled: true,
+        },
+      ]);
+
+      await sut.onLibraryAssetsCreate({ libraryId, assetIds: [assetId] });
+
+      expect(mocks.job.queue).toHaveBeenCalledWith({
+        name: JobName.SharedSpaceFaceMatch,
+        data: { spaceId: space1, assetId },
+      });
+      expect(mocks.job.queue).toHaveBeenCalledWith({
+        name: JobName.SharedSpaceFaceMatch,
+        data: { spaceId: space2, assetId },
+      });
+    });
+
+    it('should not queue face match jobs when library is not linked to any space', async () => {
+      mocks.sharedSpace.getSpacesLinkedToLibrary.mockResolvedValue([]);
+
+      await sut.onLibraryAssetsCreate({ libraryId: newUuid(), assetIds: [newUuid()] });
+
+      expect(mocks.job.queue).not.toHaveBeenCalled();
+    });
+
+    it('should not queue face match jobs when linked space has face recognition disabled', async () => {
+      const libraryId = newUuid();
+      mocks.sharedSpace.getSpacesLinkedToLibrary.mockResolvedValue([
+        {
+          spaceId: newUuid(),
+          libraryId,
+          addedById: null,
+          createdAt: newDate(),
+          updatedAt: newDate(),
+          createId: newUuid(),
+          updateId: newUuid(),
+          faceRecognitionEnabled: false,
+        },
+      ]);
+
+      await sut.onLibraryAssetsCreate({ libraryId, assetIds: [newUuid()] });
+
+      expect(mocks.job.queue).not.toHaveBeenCalled();
+    });
+
+    it('should do nothing when the import has no new assets', async () => {
+      await sut.onLibraryAssetsCreate({ libraryId: newUuid(), assetIds: [] });
+
+      expect(mocks.sharedSpace.getSpacesLinkedToLibrary).not.toHaveBeenCalled();
+      expect(mocks.job.queue).not.toHaveBeenCalled();
+    });
+  });
+
   describe('onAlbumAssetsRemove', () => {
     it('removes orphaned faces + persons and queues metadata backfill', async () => {
       const albumId = newUuid();
@@ -13011,6 +14391,30 @@ describe(SharedSpaceService.name, () => {
     it('does nothing for an empty asset list', async () => {
       await sut.onAlbumAssetsRemove({ albumId: newUuid(), assetIds: [] });
       expect(mocks.sharedSpace.getSpacesLinkedToAlbum).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('handleSharedSpaceIdentityReconciliationSweep', () => {
+    it('queues each space reconciliation, then the cross-owner repair when some person needs it (#1317)', async () => {
+      mocks.sharedSpace.getFaceRecognitionEnabledSpaceIds.mockResolvedValue(['space-1']);
+      mocks.faceIdentity.hasCrossOwnerRepairWork.mockResolvedValue(true);
+
+      await expect(sut.handleSharedSpaceIdentityReconciliationSweep()).resolves.toBe(JobStatus.Success);
+
+      const names = mocks.job.queue.mock.calls.map(([job]) => job.name);
+      expect(names.at(-1)).toBe(JobName.FaceIdentityCrossOwnerRepair);
+      expect(names).toContain(JobName.SharedSpaceIdentityReconciliation);
+    });
+
+    it('does not queue the cross-owner repair when no person needs it', async () => {
+      mocks.sharedSpace.getFaceRecognitionEnabledSpaceIds.mockResolvedValue(['space-1']);
+      mocks.faceIdentity.hasCrossOwnerRepairWork.mockResolvedValue(false);
+
+      await sut.handleSharedSpaceIdentityReconciliationSweep();
+
+      expect(mocks.job.queue).not.toHaveBeenCalledWith(
+        expect.objectContaining({ name: JobName.FaceIdentityCrossOwnerRepair }),
+      );
     });
   });
 
@@ -13201,6 +14605,948 @@ describe(SharedSpaceService.name, () => {
       expect(mocks.sharedSpace.logActivity).not.toHaveBeenCalledWith(
         expect.objectContaining({ type: SharedSpaceActivityType.PersonMerge }),
       );
+    });
+  });
+
+  describe('album folders', () => {
+    beforeEach(() => {
+      mocks.sharedSpace.hasSiblingAlbumFolderName.mockResolvedValue(false);
+      mocks.sharedSpace.getAlbumFolderAncestors.mockResolvedValue([]);
+    });
+
+    // The mobile client has no error codes to work with: `_folderErrorKey`
+    // (mobile/lib/pages/library/spaces/space_albums.page.dart) substring-matches these messages
+    // against the fragments in space_album_folder_errors.dart to pick a specific toast over a
+    // generic "something went wrong". Nothing in either language enforces that coupling, so it
+    // is asserted here — reword a message past its fragment and this fails, instead of mobile
+    // silently degrading. Keep these fragments in step with SpaceAlbumFolderErrors.
+    describe('error messages the mobile client substring-matches', () => {
+      it.each([
+        ['name conflict', SHARED_SPACE_ALBUM_FOLDER_NAME_CONFLICT_MESSAGE, 'already exists here'],
+        ['folder cap', SHARED_SPACE_ALBUM_FOLDER_CAP_MESSAGE, 'is limited to'],
+        ['folder cap', SHARED_SPACE_ALBUM_FOLDER_CAP_MESSAGE, 'folders'],
+        ['depth cap', sharedSpaceAlbumFolderDepthMessage(11), 'nesting is limited to'],
+      ])('the %s message still contains %p', (_label, message, fragment) => {
+        expect(message).toContain(fragment);
+      });
+
+      // The cap fragment ('is limited to') is a SUBSTRING of the depth fragment's message, so
+      // mobile tests depth first. If the depth message ever stopped containing 'folders', the
+      // ordering would stop mattering — pin the property that makes the ordering necessary, so
+      // a future reword cannot silently make the two messages ambiguous in the other direction.
+      it('the depth message is not also matched by the folder-cap fragments', () => {
+        const depthMessage = sharedSpaceAlbumFolderDepthMessage(11);
+
+        expect(depthMessage.includes('is limited to') && depthMessage.includes('folders')).toBe(false);
+      });
+    });
+
+    describe('getAlbumFolders', () => {
+      it('returns the space folders for a member', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks, SharedSpaceRole.Viewer);
+        const row = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFoldersBySpace.mockResolvedValue([row]);
+
+        const result = await sut.getAlbumFolders(auth, space.id);
+
+        expect(result).toEqual([
+          expect.objectContaining({ id: row.id, spaceId: space.id, parentId: null, name: 'Trips' }),
+        ]);
+      });
+
+      // R-06: a folder name is itself information ("Divorce", "Medical"), so a non-member must be
+      // refused outright rather than handed an empty list that confirms the space exists.
+      it('R-06: throws for a non-member instead of returning an empty list', async () => {
+        const auth = factory.auth({ user: { isAdmin: false } });
+        const space = factory.sharedSpace({ faceRecognitionEnabled: false });
+        mocks.sharedSpace.getMember.mockResolvedValue(void 0 as any);
+
+        await expect(sut.getAlbumFolders(auth, space.id)).rejects.toBeInstanceOf(ForbiddenException);
+        expect(mocks.sharedSpace.getAlbumFoldersBySpace).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('createAlbumFolder', () => {
+      // F-01
+      it('F-01: creates a root folder', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const created = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.createAlbumFolder.mockResolvedValue({ outcome: 'ok', folder: created });
+
+        const result = await sut.createAlbumFolder(auth, space.id, { name: 'Trips' } as any);
+
+        expect(mocks.sharedSpace.createAlbumFolder).toHaveBeenCalledWith(
+          {
+            spaceId: space.id,
+            parentId: null,
+            name: 'Trips',
+            createdById: auth.user.id,
+          },
+          SHARED_SPACE_ALBUM_FOLDER_MAX_PER_SPACE,
+        );
+        expect(result).toEqual(expect.objectContaining({ id: created.id, parentId: null }));
+      });
+
+      // F-02
+      it('F-02: creates a nested folder under an existing parent', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const parent = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(parent);
+        mocks.sharedSpace.getAlbumFolderAncestors.mockResolvedValue([{ id: parent.id, parentId: null, name: 'Trips' }]);
+        mocks.sharedSpace.createAlbumFolder.mockResolvedValue({
+          outcome: 'ok',
+          folder: albumFolderRow({ spaceId: space.id, parentId: parent.id, name: '2026' }),
+        });
+
+        await sut.createAlbumFolder(auth, space.id, { name: '2026', parentId: parent.id } as any);
+
+        expect(mocks.sharedSpace.createAlbumFolder).toHaveBeenCalledWith(
+          expect.objectContaining({ parentId: parent.id, name: '2026' }),
+          SHARED_SPACE_ALBUM_FOLDER_MAX_PER_SPACE,
+        );
+      });
+
+      // F-03 — 400, not 409. shared-space.service.ts never throws ConflictException; that is
+      // reserved codebase-wide for merge-policy's structured cross-owner conflict.
+      it('F-03: rejects a case-insensitive sibling collision', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.hasSiblingAlbumFolderName.mockResolvedValue(true);
+
+        await expect(sut.createAlbumFolder(auth, space.id, { name: 'trips' } as any)).rejects.toBeInstanceOf(
+          BadRequestException,
+        );
+        expect(mocks.sharedSpace.createAlbumFolder).not.toHaveBeenCalled();
+      });
+
+      // F-04: the collision check is scoped to the destination parent, so the same name may
+      // legitimately exist elsewhere in the tree.
+      it('F-04: scopes the collision check to the target parent', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.createAlbumFolder.mockResolvedValue({
+          outcome: 'ok',
+          folder: albumFolderRow({ spaceId: space.id, name: '2026' }),
+        });
+
+        await sut.createAlbumFolder(auth, space.id, { name: '2026' } as any);
+
+        expect(mocks.sharedSpace.hasSiblingAlbumFolderName).toHaveBeenCalledWith(space.id, null, '2026', null);
+      });
+
+      // F-05
+      it('F-05: trims the stored name', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.createAlbumFolder.mockResolvedValue({
+          outcome: 'ok',
+          folder: albumFolderRow({ spaceId: space.id }),
+        });
+
+        await sut.createAlbumFolder(auth, space.id, { name: '  Trips  ' } as any);
+
+        expect(mocks.sharedSpace.createAlbumFolder).toHaveBeenCalledWith(
+          expect.objectContaining({ name: 'Trips' }),
+          SHARED_SPACE_ALBUM_FOLDER_MAX_PER_SPACE,
+        );
+      });
+
+      // F-06 / F-07 — the service re-validates rather than trusting zod, so these hold for any
+      // caller and are provable at this layer.
+      it.each([
+        ['F-06', ' '.repeat(3)],
+        ['F-06', ''],
+        ['F-07', 'x'.repeat(129)],
+      ])('%s: rejects an invalid name', async (_id, name) => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+
+        await expect(sut.createAlbumFolder(auth, space.id, { name } as any)).rejects.toBeInstanceOf(
+          BadRequestException,
+        );
+        expect(mocks.sharedSpace.createAlbumFolder).not.toHaveBeenCalled();
+      });
+
+      it('F-07: accepts a name of exactly the maximum length', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.createAlbumFolder.mockResolvedValue({
+          outcome: 'ok',
+          folder: albumFolderRow({ spaceId: space.id }),
+        });
+
+        await sut.createAlbumFolder(auth, space.id, { name: 'x'.repeat(128) } as any);
+
+        expect(mocks.sharedSpace.createAlbumFolder).toHaveBeenCalled();
+      });
+
+      // F-08 / F-10 — getAlbumFolderById is space-scoped, so a parent from another space and a
+      // parent that does not exist are DELIBERATELY indistinguishable: neither response confirms
+      // the other space's contents. One behaviour, one test.
+      it('F-08/F-10: rejects a parent that is missing or belongs to another space', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(void 0 as any);
+
+        await expect(
+          sut.createAlbumFolder(auth, space.id, { name: '2026', parentId: newUuid() } as any),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(mocks.sharedSpace.createAlbumFolder).not.toHaveBeenCalled();
+      });
+
+      // F-09: root is depth 1, so a parent with a 10-element ancestor chain is at depth 10 and
+      // cannot take a child.
+      it('F-09: rejects a create that would exceed the depth cap', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const parent = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(parent);
+        mocks.sharedSpace.getAlbumFolderAncestors.mockResolvedValue(
+          Array.from({ length: 10 }, () => ({ id: newUuid(), parentId: null, name: 'x' })),
+        );
+
+        await expect(
+          sut.createAlbumFolder(auth, space.id, { name: 'too deep', parentId: parent.id } as any),
+        ).rejects.toThrow(/11/);
+        expect(mocks.sharedSpace.createAlbumFolder).not.toHaveBeenCalled();
+      });
+
+      // F-11: the cap is inclusive — depth 10 itself is allowed.
+      it('F-11: allows a create that lands exactly at the depth cap', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const parent = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(parent);
+        mocks.sharedSpace.getAlbumFolderAncestors.mockResolvedValue(
+          Array.from({ length: 9 }, () => ({ id: newUuid(), parentId: null, name: 'x' })),
+        );
+        mocks.sharedSpace.createAlbumFolder.mockResolvedValue({
+          outcome: 'ok',
+          folder: albumFolderRow({ spaceId: space.id, parentId: parent.id }),
+        });
+
+        await sut.createAlbumFolder(auth, space.id, { name: 'depth ten', parentId: parent.id } as any);
+
+        expect(mocks.sharedSpace.createAlbumFolder).toHaveBeenCalled();
+      });
+
+      // F-12: the cap is what makes the web client's whole-space folder fetch safe. It is
+      // enforced inside the repository's locked transaction (the service counting first and
+      // inserting after was a TOCTOU), so at this layer the contract is: pass the cap down, and
+      // turn a 'cap' outcome into the 400.
+      it('F-12: passes the per-space cap down to the repository', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.createAlbumFolder.mockResolvedValue({
+          outcome: 'ok',
+          folder: albumFolderRow({ spaceId: space.id }),
+        });
+
+        await sut.createAlbumFolder(auth, space.id, { name: 'Trips' } as any);
+
+        expect(mocks.sharedSpace.createAlbumFolder).toHaveBeenCalledWith(
+          expect.anything(),
+          SHARED_SPACE_ALBUM_FOLDER_MAX_PER_SPACE,
+        );
+      });
+
+      it('F-12: rejects a create the repository refused for the cap', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.createAlbumFolder.mockResolvedValue({ outcome: 'cap' });
+
+        await expect(sut.createAlbumFolder(auth, space.id, { name: 'one too many' } as any)).rejects.toThrow(
+          new BadRequestException(SHARED_SPACE_ALBUM_FOLDER_CAP_MESSAGE),
+        );
+      });
+
+      // R-03 / R-09: the role gate runs FIRST, so an unauthorised actor learns nothing about
+      // whether their payload was otherwise valid.
+      it('R-09: refuses a viewer before validating the payload', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks, SharedSpaceRole.Viewer);
+
+        await expect(
+          sut.createAlbumFolder(auth, space.id, { name: '', parentId: newUuid() } as any),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+        expect(mocks.sharedSpace.getAlbumFolderById).not.toHaveBeenCalled();
+        expect(mocks.sharedSpace.createAlbumFolder).not.toHaveBeenCalled();
+      });
+
+      // Task 3 review, Part A (path 1/3): the name pre-check (F-03) is optimistic — a concurrent
+      // create can still race past it and hit the partial unique index, which Postgres reports as
+      // error 23505. That must map to the same 400 the pre-check throws, not escape as a raw 500.
+      it('maps a raced unique-violation (23505) on the insert to a 400 with the pre-check message', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.createAlbumFolder.mockRejectedValue(
+          Object.assign(
+            new Error('duplicate key value violates unique constraint "shared_space_album_folder_root_name_key"'),
+            { code: '23505' },
+          ),
+        );
+
+        const promise = sut.createAlbumFolder(auth, space.id, { name: 'Trips' } as any);
+
+        await expect(promise).rejects.toBeInstanceOf(BadRequestException);
+        await expect(promise).rejects.toThrow(SHARED_SPACE_ALBUM_FOLDER_NAME_CONFLICT_MESSAGE);
+      });
+
+      // Task 3 review, Part A: only code 23505 is mapped — any other repository error (a
+      // different constraint, a connection failure, …) must propagate unchanged, same error
+      // object, not rewrapped.
+      it('propagates a non-23505 repository error unchanged', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const error = Object.assign(new Error('violates foreign key constraint'), { code: '23503' });
+        mocks.sharedSpace.createAlbumFolder.mockRejectedValue(error);
+
+        await expect(sut.createAlbumFolder(auth, space.id, { name: 'Trips' } as any)).rejects.toBe(error);
+      });
+    });
+
+    describe('updateAlbumFolder (rename)', () => {
+      // N-01
+      it('N-01: renames a folder', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        mocks.sharedSpace.updateAlbumFolder.mockResolvedValue(true);
+
+        await sut.updateAlbumFolder(auth, space.id, folder.id, { name: 'Travel' } as any);
+
+        expect(mocks.sharedSpace.updateAlbumFolder).toHaveBeenCalledWith(space.id, folder.id, { name: 'Travel' });
+      });
+
+      // N-02
+      it('N-02: rejects renaming onto a sibling name', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const folder = albumFolderRow({ spaceId: space.id, name: 'Family' });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        mocks.sharedSpace.hasSiblingAlbumFolderName.mockResolvedValue(true);
+
+        const promise = sut.updateAlbumFolder(auth, space.id, folder.id, { name: 'trips' } as any);
+
+        // Asserts the shared const, not just the exception type: the pre-check
+        // (assertNoAlbumFolderNameConflict) and the raced-23505 mapper
+        // (withAlbumFolderNameConflictMapped) both throw SHARED_SPACE_ALBUM_FOLDER_NAME_CONFLICT_MESSAGE,
+        // and mobile substring-matches that exact text to choose its specific toast — a reword of one
+        // throw site alone must fail this test, not just leave it green on the exception class.
+        await expect(promise).rejects.toBeInstanceOf(BadRequestException);
+        await expect(promise).rejects.toThrow(SHARED_SPACE_ALBUM_FOLDER_NAME_CONFLICT_MESSAGE);
+        expect(mocks.sharedSpace.updateAlbumFolder).not.toHaveBeenCalled();
+      });
+
+      // N-03: the collision pre-check must exclude the row being renamed, or renaming a folder
+      // to its own name would find itself and 400.
+      it('N-03: renaming to the same name is a no-op, not a collision', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const folder = albumFolderRow({ spaceId: space.id, name: 'Trips' });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        mocks.sharedSpace.updateAlbumFolder.mockResolvedValue(true);
+
+        await sut.updateAlbumFolder(auth, space.id, folder.id, { name: 'Trips' } as any);
+
+        expect(mocks.sharedSpace.hasSiblingAlbumFolderName).toHaveBeenCalledWith(
+          space.id,
+          folder.parentId,
+          'Trips',
+          folder.id,
+        );
+        expect(mocks.sharedSpace.updateAlbumFolder).toHaveBeenCalled();
+      });
+
+      // N-04
+      it('N-04: trims the new name', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        mocks.sharedSpace.updateAlbumFolder.mockResolvedValue(true);
+
+        await sut.updateAlbumFolder(auth, space.id, folder.id, { name: '  Travel  ' } as any);
+
+        expect(mocks.sharedSpace.updateAlbumFolder).toHaveBeenCalledWith(space.id, folder.id, { name: 'Travel' });
+      });
+
+      it('rejects renaming a folder that does not exist in this space', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(void 0 as any);
+
+        await expect(
+          sut.updateAlbumFolder(auth, space.id, newUuid(), { name: 'Travel' } as any),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      });
+
+      it('rejects an empty update payload', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+
+        await expect(sut.updateAlbumFolder(auth, space.id, folder.id, {} as any)).rejects.toBeInstanceOf(
+          BadRequestException,
+        );
+      });
+
+      // Task 3 review, Part A (path 2/3): the rename pre-check (N-02) is optimistic — a
+      // concurrent rename to the same target name can still race past it, and the UPDATE itself
+      // raises Postgres 23505. Map it to the same 400 the pre-check throws.
+      it('maps a raced unique-violation (23505) on the rename UPDATE to a 400', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        mocks.sharedSpace.updateAlbumFolder.mockRejectedValue(
+          Object.assign(new Error('duplicate key value violates unique constraint'), { code: '23505' }),
+        );
+
+        const promise = sut.updateAlbumFolder(auth, space.id, folder.id, { name: 'Travel' } as any);
+
+        await expect(promise).rejects.toBeInstanceOf(BadRequestException);
+        await expect(promise).rejects.toThrow(SHARED_SPACE_ALBUM_FOLDER_NAME_CONFLICT_MESSAGE);
+      });
+
+      // The rename is check-then-write like every other folder path: another editor can delete the
+      // folder between getAlbumFolderById and the UPDATE. A rename touches no foreign key, so the
+      // 23503 arm never fires — the UPDATE simply matches zero rows. Without this the caller gets
+      // 204 for a rename that did not happen. setAlbumFolder and the move branch both already 400.
+      it('rejects a rename whose folder vanished before the UPDATE', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        mocks.sharedSpace.updateAlbumFolder.mockResolvedValue(false);
+
+        await expect(sut.updateAlbumFolder(auth, space.id, folder.id, { name: 'Travel' } as any)).rejects.toThrow(
+          BadRequestException,
+        );
+      });
+    });
+
+    describe('updateAlbumFolder (move)', () => {
+      // M-01: move-only — no rename, so the 4th (name) arg to moveAlbumFolderChecked is undefined.
+      it('M-01: moves a folder under another folder', async () => {
+        const { auth, space, folder, target } = setupAlbumFolderMove(mocks);
+
+        await sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: target.id } as any);
+
+        expect(mocks.sharedSpace.moveAlbumFolderChecked).toHaveBeenCalledWith(
+          space.id,
+          folder.id,
+          target.id,
+          undefined,
+        );
+      });
+
+      // M-02
+      it('M-02: moves a folder back to the space root', async () => {
+        const { auth, space, folder } = setupAlbumFolderMove(mocks, { parentId: newUuid() });
+
+        await sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: null } as any);
+
+        expect(mocks.sharedSpace.moveAlbumFolderChecked).toHaveBeenCalledWith(space.id, folder.id, null, undefined);
+      });
+
+      // M-03: caught before any query — a folder is trivially its own descendant.
+      it('M-03: rejects moving a folder into itself', async () => {
+        const { auth, space, folder } = setupAlbumFolderMove(mocks);
+
+        await expect(
+          sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: folder.id } as any),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(mocks.sharedSpace.moveAlbumFolderChecked).not.toHaveBeenCalled();
+      });
+
+      // M-04: the target's ancestor chain contains the moved folder ONE level up — the target is
+      // folder's direct child.
+      it('M-04: rejects moving a folder into a direct child', async () => {
+        const { auth, space, folder, target } = setupAlbumFolderMove(mocks);
+        mocks.sharedSpace.getAlbumFolderAncestors.mockResolvedValue([
+          { id: target.id, parentId: folder.id, name: 'Archive' },
+          { id: folder.id, parentId: null, name: 'Trips' },
+        ]);
+
+        await expect(
+          sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: target.id } as any),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(mocks.sharedSpace.moveAlbumFolderChecked).not.toHaveBeenCalled();
+      });
+
+      // M-05: same guard, but several levels down — folder is a distant ancestor of the target,
+      // not its immediate parent, so the check has to walk the WHOLE chain, not just the first
+      // link. A 2-element chain (as M-04 uses) can't distinguish "walks the chain" from "checks
+      // only the immediate parent"; this one is 4 elements deep with folder at the far end.
+      it('M-05: rejects moving a folder into a deep descendant', async () => {
+        const { auth, space, folder, target } = setupAlbumFolderMove(mocks);
+        const mid1 = newUuid();
+        const mid2 = newUuid();
+        mocks.sharedSpace.getAlbumFolderAncestors.mockResolvedValue([
+          { id: target.id, parentId: mid2, name: 'Archive' },
+          { id: mid2, parentId: mid1, name: 'Mid2' },
+          { id: mid1, parentId: folder.id, name: 'Mid1' },
+          { id: folder.id, parentId: null, name: 'Trips' },
+        ]);
+
+        await expect(
+          sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: target.id } as any),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(mocks.sharedSpace.moveAlbumFolderChecked).not.toHaveBeenCalled();
+      });
+
+      // M-06: depth(target) + 1 + height(subtree) = 7 + 1 + 3 = 11 > 10. Pinned to land EXACTLY
+      // one over the cap (11), not merely "over" (the previous fixture computed 12): a mutation
+      // that widens the guard from `> MAX_DEPTH` to `> MAX_DEPTH + 1` (i.e. effectively `> 11`)
+      // would still reject 12, leaving that mutation undetected. 11 is the only value that
+      // distinguishes the two.
+      it('M-06: rejects a move whose combined depth exceeds the cap', async () => {
+        const { auth, space, folder, target } = setupAlbumFolderMove(mocks);
+        mocks.sharedSpace.getAlbumFolderAncestors.mockResolvedValue(
+          Array.from({ length: 7 }, () => ({ id: newUuid(), parentId: null, name: 'x' })),
+        );
+        mocks.sharedSpace.getAlbumFolderSubtree.mockResolvedValue([
+          { id: folder.id, depth: 0 },
+          { id: newUuid(), depth: 1 },
+          { id: newUuid(), depth: 2 },
+          { id: newUuid(), depth: 3 },
+        ]);
+
+        await expect(sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: target.id } as any)).rejects.toThrow(
+          /11/,
+        );
+        expect(mocks.sharedSpace.moveAlbumFolderChecked).not.toHaveBeenCalled();
+      });
+
+      it('M-06: allows a move that lands exactly at the depth cap', async () => {
+        const { auth, space, folder, target } = setupAlbumFolderMove(mocks);
+        mocks.sharedSpace.getAlbumFolderAncestors.mockResolvedValue(
+          Array.from({ length: 7 }, () => ({ id: newUuid(), parentId: null, name: 'x' })),
+        );
+        mocks.sharedSpace.getAlbumFolderSubtree.mockResolvedValue([
+          { id: folder.id, depth: 0 },
+          { id: newUuid(), depth: 1 },
+          { id: newUuid(), depth: 2 },
+        ]);
+
+        await sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: target.id } as any);
+
+        expect(mocks.sharedSpace.moveAlbumFolderChecked).toHaveBeenCalled();
+      });
+
+      // M-07: the collision check runs against the DESTINATION parent, not the current one.
+      it('M-07: rejects a move that collides with a name at the destination', async () => {
+        const { auth, space, folder, target } = setupAlbumFolderMove(mocks);
+        mocks.sharedSpace.hasSiblingAlbumFolderName.mockResolvedValue(true);
+
+        await expect(
+          sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: target.id } as any),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(mocks.sharedSpace.hasSiblingAlbumFolderName).toHaveBeenCalledWith(
+          space.id,
+          target.id,
+          folder.name,
+          folder.id,
+        );
+      });
+
+      // M-08: getAlbumFolderById is space-scoped, so a target in another space reads as absent.
+      it('M-08: rejects a move to a folder in another space', async () => {
+        const { auth, space, folder } = setupAlbumFolderMove(mocks);
+        mocks.sharedSpace.getAlbumFolderById.mockImplementation((_s: string, id: string) =>
+          Promise.resolve(id === folder.id ? folder : undefined),
+        );
+
+        await expect(
+          sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: newUuid() } as any),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(mocks.sharedSpace.moveAlbumFolderChecked).not.toHaveBeenCalled();
+      });
+
+      // M-09: moving into the parent it already has must be a no-op, which only works because
+      // the name pre-check excludes the row itself.
+      it('M-09: moving into the current parent is idempotent', async () => {
+        const { auth, space, target } = setupAlbumFolderMove(mocks);
+        const folder = albumFolderRow({ spaceId: space.id, name: 'Trips', parentId: target.id });
+        mocks.sharedSpace.getAlbumFolderById.mockImplementation((_s: string, id: string) =>
+          Promise.resolve(id === folder.id ? folder : id === target.id ? target : undefined),
+        );
+        mocks.sharedSpace.getAlbumFolderSubtree.mockResolvedValue([{ id: folder.id, depth: 0 }]);
+
+        await sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: target.id } as any);
+
+        expect(mocks.sharedSpace.hasSiblingAlbumFolderName).toHaveBeenCalledWith(
+          space.id,
+          target.id,
+          folder.name,
+          folder.id,
+        );
+        expect(mocks.sharedSpace.moveAlbumFolderChecked).toHaveBeenCalled();
+      });
+
+      // C-01, service half: the repository re-checks under lock and can still report a cycle
+      // that the optimistic pre-check missed. That verdict must surface as a 400.
+      it('C-01: surfaces a cycle detected inside the repository transaction', async () => {
+        const { auth, space, folder, target } = setupAlbumFolderMove(mocks);
+        mocks.sharedSpace.moveAlbumFolderChecked.mockResolvedValue('cycle');
+
+        await expect(
+          sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: target.id } as any),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      });
+
+      // B-1: the rename must travel through the SAME repository call as the reparent — not a
+      // separate updateAlbumFolder statement afterwards — or the row is briefly persisted at the
+      // destination under its OLD name, which can collide there even when the new name is fine.
+      it('renames and moves in a single call', async () => {
+        const { auth, space, folder, target } = setupAlbumFolderMove(mocks);
+
+        await sut.updateAlbumFolder(auth, space.id, folder.id, { name: 'Travel', parentId: target.id } as any);
+
+        expect(mocks.sharedSpace.moveAlbumFolderChecked).toHaveBeenCalledWith(space.id, folder.id, target.id, 'Travel');
+        expect(mocks.sharedSpace.updateAlbumFolder).not.toHaveBeenCalled();
+      });
+
+      // The depth cap is re-checked under the advisory lock, because the pre-check above runs
+      // outside it: two moves that each pass their own pre-check against a still-shallow tree can
+      // serialise on the lock and compose past the cap. When the locked re-check refuses, the
+      // service must report the depth the REPOSITORY computed — the pre-check's number is stale by
+      // definition in that race.
+      it('maps a locked-in depth refusal to a 400 quoting the repository’s depth', async () => {
+        const { auth, space, folder, target } = setupAlbumFolderMove(mocks);
+        mocks.sharedSpace.moveAlbumFolderChecked.mockResolvedValue({ depth: 12 });
+
+        const promise = sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: target.id } as any);
+
+        await expect(promise).rejects.toBeInstanceOf(BadRequestException);
+        await expect(promise).rejects.toThrow(/this would be 12/);
+      });
+
+      // Task 3 review, Part A (path 3/3): same race, but through the move path's final UPDATE
+      // inside moveAlbumFolderChecked's own transaction — the rejection propagates out of
+      // db.transaction().execute and must still map to the same 400, not escape as a raw 500.
+      it('maps a raced unique-violation (23505) on the move to a 400', async () => {
+        const { auth, space, folder, target } = setupAlbumFolderMove(mocks);
+        mocks.sharedSpace.moveAlbumFolderChecked.mockRejectedValue(
+          Object.assign(new Error('duplicate key value violates unique constraint'), { code: '23505' }),
+        );
+
+        const promise = sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: target.id } as any);
+
+        await expect(promise).rejects.toBeInstanceOf(BadRequestException);
+        await expect(promise).rejects.toThrow(SHARED_SPACE_ALBUM_FOLDER_NAME_CONFLICT_MESSAGE);
+      });
+
+      // The destination can be deleted between this service's own target lookup and the reparent
+      // UPDATE inside moveAlbumFolderChecked's transaction. Its own message names the
+      // destination, so a raced delete reads the same as a destination that was already gone.
+      it('maps a raced foreign-key violation (23503) on the move to a 400', async () => {
+        const { auth, space, folder, target } = setupAlbumFolderMove(mocks);
+        mocks.sharedSpace.moveAlbumFolderChecked.mockRejectedValue(
+          Object.assign(new Error('violates foreign key constraint'), {
+            code: '23503',
+            constraint: 'shared_space_album_folder_parentId_fkey',
+          }),
+        );
+
+        await expect(sut.updateAlbumFolder(auth, space.id, folder.id, { parentId: target.id } as any)).rejects.toThrow(
+          new BadRequestException('Destination folder not found'),
+        );
+      });
+    });
+
+    describe('deleteAlbumFolder', () => {
+      // D-01–D-05 are PROMOTION SEMANTICS, owned by Task 2's P-05 medium tests, which prove
+      // them against a real database — including the load-bearing D-03 case that grandchildren
+      // keep their parents. At this layer the delete is a single delegation, so the only thing
+      // worth asserting is that it delegates with the right arguments. Five identical it.each
+      // cases would assert nothing five times over.
+      it('delegates to the promoting repository call (D-01–D-05 semantics live in P-05)', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.deleteAlbumFolderPromotingChildren.mockResolvedValue({ outcome: 'ok' });
+
+        await sut.deleteAlbumFolder(auth, space.id, folder.id);
+
+        expect(mocks.sharedSpace.deleteAlbumFolderPromotingChildren).toHaveBeenCalledWith(space.id, folder.id);
+      });
+
+      // D-06
+      it('D-06: rejects deleting a folder that is already gone', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.deleteAlbumFolderPromotingChildren.mockResolvedValue({ outcome: 'notfound' });
+
+        await expect(sut.deleteAlbumFolder(auth, space.id, newUuid())).rejects.toBeInstanceOf(BadRequestException);
+      });
+
+      // CRITICAL fix: a promote whose destination already has a same-named folder must 400, not
+      // 500. The repository detects this and reports 'conflict' rather than throwing.
+      it('maps a promote name collision to a 400 naming the colliding folder', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.deleteAlbumFolderPromotingChildren.mockResolvedValue({
+          outcome: 'conflict',
+          name: '2026',
+          reason: 'sibling',
+        });
+
+        await expect(sut.deleteAlbumFolder(auth, space.id, newUuid())).rejects.toBeInstanceOf(BadRequestException);
+        await expect(sut.deleteAlbumFolder(auth, space.id, newUuid())).rejects.toThrow(/2026/);
+      });
+
+      // The other way a promote collides: the child is named like the folder being DELETED, which
+      // is still alive when the promote UPDATE runs (it is dropped a few statements later). Spec
+      // F-04 permits that name pair, so this is reachable. Reporting it as a collision "at the
+      // destination" sends the user to look at a parent where nothing is wrong — the fix is to
+      // rename the child, and the message has to say so.
+      it('maps a collision with the deleted folder itself to a 400 that names the real cause', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.deleteAlbumFolderPromotingChildren.mockResolvedValue({
+          outcome: 'conflict',
+          name: 'Trips',
+          reason: 'parent',
+        });
+
+        const promise = sut.deleteAlbumFolder(auth, space.id, newUuid());
+
+        await expect(promise).rejects.toBeInstanceOf(BadRequestException);
+        await expect(promise).rejects.toThrow(/same name as the folder you are deleting/);
+        await expect(promise).rejects.not.toThrow(/at the destination/);
+      });
+
+      // The raced 23505 backstop has no name to report. It must still not claim the collision is
+      // "at the destination" — it has no idea where it was.
+      it('does not blame the destination when the raced backstop reports no name', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.deleteAlbumFolderPromotingChildren.mockResolvedValue({
+          outcome: 'conflict',
+          name: '',
+          reason: 'unknown',
+        });
+
+        await expect(sut.deleteAlbumFolder(auth, space.id, newUuid())).rejects.not.toThrow(/at the destination/);
+      });
+
+      it('R-03: refuses a viewer', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks, SharedSpaceRole.Viewer);
+
+        await expect(sut.deleteAlbumFolder(auth, space.id, newUuid())).rejects.toBeInstanceOf(ForbiddenException);
+        expect(mocks.sharedSpace.deleteAlbumFolderPromotingChildren).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('setAlbumFolder', () => {
+      // A-01
+      it('A-01: moves an album into a folder', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        const albumId = newUuid();
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        mocks.sharedSpace.setAlbumLinkFolder.mockResolvedValue(true);
+
+        await sut.setAlbumFolder(auth, space.id, albumId, { folderId: folder.id } as any);
+
+        expect(mocks.sharedSpace.setAlbumLinkFolder).toHaveBeenCalledWith(space.id, albumId, folder.id);
+      });
+
+      // A-02 — moving to the root needs no folder lookup at all.
+      it('A-02: moves an album to the space root', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const albumId = newUuid();
+        mocks.sharedSpace.setAlbumLinkFolder.mockResolvedValue(true);
+
+        await sut.setAlbumFolder(auth, space.id, albumId, { folderId: null } as any);
+
+        expect(mocks.sharedSpace.setAlbumLinkFolder).toHaveBeenCalledWith(space.id, albumId, null);
+        expect(mocks.sharedSpace.getAlbumFolderById).not.toHaveBeenCalled();
+      });
+
+      // A-03 / A-04 / C-02: the write is an unconditional UPDATE, so repeating it or racing it is
+      // last-write-wins with no conflict detection — deliberate for placement metadata. These were
+      // previously pinned by mocked unit tests that could not fail (Task 3 review): A-03 asserted
+      // only that setAlbumLinkFolder was CALLED twice, true of any non-throwing implementation, and
+      // A-04 was byte-identical to A-01's arrange/act/assert above. The real idempotency and
+      // per-space-scoping properties now live as medium tests against a real database in
+      // shared-space-album-folder.repository.spec.ts (A-03, A-04).
+
+      // A-05: the cross-space invariant that PG14 cannot express as a composite FK. This test
+      // and the medium test P-07 are the only things enforcing it.
+      it('A-05: rejects a folder belonging to another space', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(void 0 as any);
+
+        await expect(
+          sut.setAlbumFolder(auth, space.id, newUuid(), { folderId: newUuid() } as any),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(mocks.sharedSpace.setAlbumLinkFolder).not.toHaveBeenCalled();
+      });
+
+      // A-06: no link row means nothing to place. The repository returning false is what makes
+      // this a 400 rather than a silent success.
+      it('A-06: rejects an album that is not linked to the space', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        mocks.sharedSpace.setAlbumLinkFolder.mockResolvedValue(false);
+
+        await expect(
+          sut.setAlbumFolder(auth, space.id, newUuid(), { folderId: folder.id } as any),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      });
+
+      // A-08
+      it('A-08: rejects a folder id that does not exist', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(void 0 as any);
+
+        await expect(
+          sut.setAlbumFolder(auth, space.id, newUuid(), { folderId: newUuid() } as any),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      });
+
+      // R-07: space Editor alone is sufficient — album ownership is deliberately NOT required,
+      // matching updateAlbumLink. Folders are space-scoped metadata.
+      it('R-07: allows an editor to move an album they do not own', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        mocks.sharedSpace.setAlbumLinkFolder.mockResolvedValue(true);
+
+        await sut.setAlbumFolder(auth, space.id, newUuid(), { folderId: folder.id } as any);
+
+        expect(mocks.access.album.checkOwnerAccess).not.toHaveBeenCalled();
+        expect(mocks.sharedSpace.setAlbumLinkFolder).toHaveBeenCalled();
+      });
+
+      it('R-03: refuses a viewer', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks, SharedSpaceRole.Viewer);
+
+        await expect(sut.setAlbumFolder(auth, space.id, newUuid(), { folderId: null } as any)).rejects.toBeInstanceOf(
+          ForbiddenException,
+        );
+        expect(mocks.sharedSpace.setAlbumLinkFolder).not.toHaveBeenCalled();
+      });
+
+      // C-03: another editor deletes the folder between the existence check and the write. The
+      // repository surfaces Postgres's raw foreign-key violation — pinned by the medium test
+      // C-03b — and the design promises the move 400s, not 500s.
+      it('C-03: maps a raced foreign-key violation to a 400 rather than letting a 500 escape', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        mocks.sharedSpace.setAlbumLinkFolder.mockRejectedValue(
+          // `constraint_name`, the spelling Kysely's postgres.js dialect actually produces and
+          // which the medium test C-03b pins — node-postgres's `constraint` is covered by the
+          // linkAlbum insert test below. Both are read, because reading only the wrong one makes
+          // the mapping a no-op in production while every hand-rolled unit test still passes.
+          Object.assign(new Error('violates foreign key constraint'), {
+            code: '23503',
+            constraint_name: 'shared_space_album_folderId_fkey',
+          }),
+        );
+
+        await expect(sut.setAlbumFolder(auth, space.id, newUuid(), { folderId: folder.id } as any)).rejects.toThrow(
+          new BadRequestException('Folder not found'),
+        );
+      });
+
+      it('propagates a non-constraint repository error unchanged', async () => {
+        const { auth, space } = setupAlbumFolderEditor(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        const error = new Error('connection terminated');
+        mocks.sharedSpace.setAlbumLinkFolder.mockRejectedValue(error);
+
+        await expect(sut.setAlbumFolder(auth, space.id, newUuid(), { folderId: folder.id } as any)).rejects.toBe(error);
+      });
+    });
+
+    describe('linkAlbum with a folder', () => {
+      // A-10: one request, not link-then-move — otherwise a bulk link doubles its round-trips
+      // and every album visibly flashes at the root first.
+      it('A-10: links and places the album in a single INSERT, with no follow-up write', async () => {
+        const { auth, space, albumId } = setupAlbumLink(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+
+        await sut.linkAlbum(auth, space.id, albumId, folder.id);
+
+        expect(mocks.sharedSpace.addAlbum).toHaveBeenCalledWith(
+          expect.objectContaining({ spaceId: space.id, albumId, folderId: folder.id }),
+        );
+        // The placement rides on the insert, so a first-time link never briefly exists at the
+        // root and can never half-succeed. A second write here would reopen both.
+        expect(mocks.sharedSpace.setAlbumLinkFolder).not.toHaveBeenCalled();
+      });
+
+      // A-09: the folder is validated BEFORE the link is created, so a bad folderId never
+      // leaves a half-finished link behind.
+      it('A-09: rejects an invalid folderId without creating the link', async () => {
+        const { auth, space, albumId } = setupAlbumLink(mocks);
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(void 0 as any);
+
+        await expect(sut.linkAlbum(auth, space.id, albumId, newUuid())).rejects.toBeInstanceOf(BadRequestException);
+        expect(mocks.sharedSpace.addAlbum).not.toHaveBeenCalled();
+      });
+
+      it('links to the space root when no folder is given, exactly as before', async () => {
+        const { auth, space, albumId } = setupAlbumLink(mocks);
+
+        await sut.linkAlbum(auth, space.id, albumId);
+
+        expect(mocks.sharedSpace.addAlbum).toHaveBeenCalledWith(expect.objectContaining({ folderId: null }));
+        expect(mocks.sharedSpace.getAlbumFolderById).not.toHaveBeenCalled();
+        expect(mocks.sharedSpace.setAlbumLinkFolder).not.toHaveBeenCalled();
+      });
+
+      // Regression guard for A-10's placement: addAlbum is `onConflict doNothing`, so on an
+      // idempotent re-link (addAlbum resolves falsy because the row already exists) the folderId
+      // it carried was discarded along with the insert. That is the one case that still needs
+      // the follow-up UPDATE — drop it and re-linking silently leaves the album where it was.
+      it('re-links an already-linked album and still places it, via the follow-up UPDATE', async () => {
+        const { auth, space, albumId } = setupAlbumLink(mocks);
+        mocks.sharedSpace.addAlbum.mockResolvedValue(void 0 as any);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        mocks.sharedSpace.setAlbumLinkFolder.mockResolvedValue(true);
+
+        await sut.linkAlbum(auth, space.id, albumId, folder.id);
+
+        expect(mocks.sharedSpace.setAlbumLinkFolder).toHaveBeenCalledWith(space.id, albumId, folder.id);
+      });
+
+      // C-03: the folder can be deleted between the getAlbumFolderById check above and the
+      // insert. Postgres refuses the write with a foreign-key violation; that must read as the
+      // same 400 the check itself produces, not as a 500.
+      it('maps a raced foreign-key violation on the insert to a 400', async () => {
+        const { auth, space, albumId } = setupAlbumLink(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        mocks.sharedSpace.addAlbum.mockRejectedValue(
+          Object.assign(new Error('violates foreign key constraint'), {
+            code: '23503',
+            constraint: 'shared_space_album_folderId_fkey',
+          }),
+        );
+
+        await expect(sut.linkAlbum(auth, space.id, albumId, folder.id)).rejects.toThrow(
+          new BadRequestException('Folder not found'),
+        );
+      });
+
+      // The same insert also references the album and the space. A foreign-key violation on one
+      // of THOSE must not be reported as a missing folder — it propagates untouched.
+      it('propagates a foreign-key violation on an unrelated constraint unchanged', async () => {
+        const { auth, space, albumId } = setupAlbumLink(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        const error = Object.assign(new Error('violates foreign key constraint'), {
+          code: '23503',
+          constraint: 'shared_space_album_albumId_fkey',
+        });
+        mocks.sharedSpace.addAlbum.mockRejectedValue(error);
+
+        await expect(sut.linkAlbum(auth, space.id, albumId, folder.id)).rejects.toBe(error);
+      });
+
+      // The 23505 arm needs the SAME narrowing as the 23503 arm directly above, for the same
+      // reason: this insert's transaction touches more than the folder's two name indexes, so a
+      // unique violation from anywhere else in it must not be reported as a folder-name clash.
+      // Without the narrowing, re-linking an album reads as "A folder with that name already
+      // exists here" — a message about a folder the caller never named.
+      it('propagates a unique violation on an unrelated constraint unchanged', async () => {
+        const { auth, space, albumId } = setupAlbumLink(mocks);
+        const folder = albumFolderRow({ spaceId: space.id });
+        mocks.sharedSpace.getAlbumFolderById.mockResolvedValue(folder);
+        const error = Object.assign(new Error('duplicate key value violates unique constraint'), {
+          code: '23505',
+          constraint: 'shared_space_album_pkey',
+        });
+        mocks.sharedSpace.addAlbum.mockRejectedValue(error);
+
+        await expect(sut.linkAlbum(auth, space.id, albumId, folder.id)).rejects.toBe(error);
+      });
     });
   });
 });

@@ -4,7 +4,7 @@
   import StorageSpace from './StorageSpace.svelte';
 </script>
 
-<div class="mt-auto">
+<div class="ms-4 mt-auto overflow-hidden rounded-lg">
   <StorageSpace />
 </div>
 

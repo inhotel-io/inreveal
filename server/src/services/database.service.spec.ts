@@ -1,9 +1,9 @@
-import { EXTENSION_NAMES } from 'src/constants';
-import { DatabaseExtension, VectorIndex } from 'src/enum';
-import { DatabaseService } from 'src/services/database.service';
-import { VectorExtension } from 'src/types';
-import { envData, mockEnvData } from 'test/repositories/config.repository.mock';
-import { newTestService, ServiceMocks } from 'test/utils';
+import { EXTENSION_NAMES } from 'src/constants.js';
+import { DatabaseExtension, VectorIndex } from 'src/enum.js';
+import { DatabaseService } from 'src/services/database.service.js';
+import type { VectorExtension } from 'src/types.js';
+import { envData, mockEnvData } from 'test/repositories/config.repository.mock.js';
+import { ServiceMocks, newTestService } from 'test/utils.js';
 
 describe(DatabaseService.name, () => {
   let sut: DatabaseService;
@@ -269,6 +269,7 @@ describe(DatabaseService.name, () => {
         expect(mocks.database.reindexVectorsIfNeeded).toHaveBeenCalledExactlyOnceWith([
           VectorIndex.Clip,
           VectorIndex.Face,
+          VectorIndex.Pet,
         ]);
         expect(mocks.database.reindexVectorsIfNeeded).toHaveBeenCalledTimes(1);
         expect(mocks.database.runMigrations).toHaveBeenCalledTimes(1);
@@ -283,12 +284,23 @@ describe(DatabaseService.name, () => {
         expect(mocks.database.reindexVectorsIfNeeded).toHaveBeenCalledExactlyOnceWith([
           VectorIndex.Clip,
           VectorIndex.Face,
+          VectorIndex.Pet,
         ]);
         expect(mocks.database.runMigrations).not.toHaveBeenCalled();
         expect(mocks.logger.fatal).not.toHaveBeenCalled();
         expect(mocks.logger.warn).toHaveBeenCalledWith(
           expect.stringContaining('Could not run vector reindexing checks.'),
         );
+      });
+
+      it('should prewarm every vector index on boot, including pet (regression guard: a future index cannot be added without maintenance coverage)', async () => {
+        await expect(sut.onBootstrap()).resolves.toBeUndefined();
+
+        const prewarmedIndexes = mocks.database.prewarm.mock.calls.map(([index]) => index);
+        expect(prewarmedIndexes).toEqual(expect.arrayContaining(Object.values(VectorIndex)));
+
+        const reindexedIndexes = mocks.database.reindexVectorsIfNeeded.mock.calls[0][0];
+        expect(reindexedIndexes).toEqual(expect.arrayContaining(Object.values(VectorIndex)));
       });
     });
 

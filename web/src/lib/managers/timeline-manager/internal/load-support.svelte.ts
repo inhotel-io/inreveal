@@ -1,11 +1,14 @@
-import { TimeBucketSize, getTimeBucket } from '@immich/sdk';
-import { authManager } from '$lib/managers/auth-manager.svelte';
-import { toISOYearMonthUTC } from '$lib/utils/timeline-util';
+import { getTimelineAlbumQueryOptions, mergeTimeBucketAssets } from '#lib/gallery/timeline/album-picker-support.ts';
+import { takeEarly } from '#lib/gallery/timeline/early-months.ts';
+import { toTimeBucketRequest } from '#lib/gallery/timeline/request-options.ts';
+import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+import { queryClient } from '#lib/queries/client.ts';
+import { getTimeBucketQuery } from '#lib/queries/timeline.query.ts';
+import { toISOYearMonthUTC } from '#lib/utils/timeline-util.ts';
+import { TimeBucketSize } from '@immich/sdk';
 import { TimelineManager } from '../timeline-manager.svelte';
 import type { TimelineMonth } from '../timeline-month.svelte';
 import type { TimelineManagerOptions } from '../types';
-import { getTimelineAlbumQueryOptions, mergeTimeBucketAssets } from './album-picker-support';
-import { toTimeBucketRequest } from './request-options';
 
 export async function loadFromTimeBuckets(
   timelineManager: TimelineManager,
@@ -19,12 +22,9 @@ export async function loadFromTimeBuckets(
 
   const timeBucket = toISOYearMonthUTC(timelineMonth.yearMonth);
   const albumQueryOptions = getTimelineAlbumQueryOptions(options, TimeBucketSize.Month);
-  const bucketResponse = await getTimeBucket(
-    {
-      ...authManager.params,
-      ...toTimeBucketRequest(options, timeBucket, TimeBucketSize.Month),
-    },
-    { signal },
+  const bucketResponse = await queryTimeBucket(
+    { ...authManager.params, ...toTimeBucketRequest(options, timeBucket, TimeBucketSize.Month) },
+    signal,
   );
 
   if (!bucketResponse || signal.aborted) {
@@ -35,13 +35,13 @@ export async function loadFromTimeBuckets(
   let isMergedBucket = false;
 
   if (albumQueryOptions) {
-    const albumAssets = await getTimeBucket(
+    const albumAssets = await queryTimeBucket(
       {
         ...authManager.params,
         ...albumQueryOptions,
         timeBucket,
       },
-      { signal },
+      signal,
     );
     if (!albumAssets || signal.aborted) {
       return;
@@ -56,7 +56,7 @@ export async function loadFromTimeBuckets(
   }
 
   if (options.timelineSpaceId) {
-    const spaceAssets = await getTimeBucket(
+    const spaceAssets = await queryTimeBucket(
       {
         ...authManager.params,
         ...toTimeBucketRequest(
@@ -68,7 +68,7 @@ export async function loadFromTimeBuckets(
           TimeBucketSize.Month,
         ),
       },
-      { signal },
+      signal,
     );
     if (!spaceAssets) {
       return;
@@ -88,5 +88,16 @@ export async function loadFromTimeBuckets(
         })),
       )}`,
     );
+  }
+}
+
+async function queryTimeBucket(params: Parameters<typeof getTimeBucketQuery>[0], signal: AbortSignal) {
+  const query = getTimeBucketQuery(params);
+  const cancel = () => void queryClient.cancelQueries({ queryKey: query.queryKey, exact: true });
+  signal.addEventListener('abort', cancel);
+  try {
+    return (await takeEarly(params)) ?? (await queryClient.query(query));
+  } finally {
+    signal.removeEventListener('abort', cancel);
   }
 }

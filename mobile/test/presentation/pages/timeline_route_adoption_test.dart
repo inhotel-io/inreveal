@@ -3,6 +3,7 @@ import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/settings_key.dart';
 import 'package:immich_mobile/domain/models/timeline.model.dart';
@@ -12,28 +13,14 @@ import 'package:immich_mobile/domain/models/timeline_zoom_anchor.model.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/domain/services/timeline.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
-import 'package:immich_mobile/pages/library/spaces/space_detail.page.dart';
 import 'package:immich_mobile/presentation/pages/dev/main_timeline.page.dart';
-import 'package:immich_mobile/presentation/pages/drift_archive.page.dart';
-import 'package:immich_mobile/presentation/pages/drift_favorite.page.dart';
-import 'package:immich_mobile/presentation/pages/drift_locked_folder.page.dart';
-import 'package:immich_mobile/presentation/pages/drift_partner_detail.page.dart';
-import 'package:immich_mobile/presentation/pages/drift_person.page.dart';
-import 'package:immich_mobile/presentation/pages/drift_place_detail.page.dart';
-import 'package:immich_mobile/presentation/pages/drift_recently_taken.page.dart';
-import 'package:immich_mobile/presentation/pages/drift_remote_album.page.dart';
-import 'package:immich_mobile/presentation/pages/drift_trash.page.dart';
-import 'package:immich_mobile/presentation/pages/drift_video.page.dart';
-import 'package:immich_mobile/presentation/pages/local_timeline.page.dart';
 import 'package:immich_mobile/presentation/widgets/timeline/timeline_grouping_selector.widget.dart';
 import 'package:immich_mobile/presentation/widgets/timeline/timeline_route_scope.dart';
 import 'package:immich_mobile/providers/infrastructure/timeline.provider.dart';
 import 'package:immich_mobile/providers/timeline/overview_drilldown.provider.dart';
 import 'package:immich_mobile/providers/timeline/zoom_anchor.provider.dart';
-import 'package:immich_mobile/widgets/spaces/sync_status_banner.dart';
 
 TimelineService _emptyService(TimelineOrigin origin) {
   return TimelineService((
@@ -82,7 +69,7 @@ void main() {
   setUpAll(() async {
     db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
     await SettingsRepository.ensureInitialized(db);
-    await StoreService.init(storeRepository: DriftStoreRepository(db), listenUpdates: false);
+    await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
   });
 
   setUp(() async {
@@ -138,36 +125,8 @@ void main() {
   });
 
   group('adopted timeline route contracts', () {
-    test('Main Photos keeps app bar selector and route-local controls contract', () {
-      expect(MainTimelinePage.timelineOverviewControlsEnabled, isTrue);
-      // The Photos app bar leads with the grouping selector (#625); it also carries
-      // the live-search sort and filter actions (#654), so it is no longer a single action.
-      expect(PhotosTimelineAppBar.actions.first, isA<TimelineGroupingSelector>());
-    });
-
-    test('all pill-adopting routes expose controls flag; composed pages expose extra-sliver heights', () {
-      // Simple pages: header sliver replaced by withGroupingPill; no extra top sliver.
-      expect(DriftPersonPage.timelineOverviewControlsEnabled, isTrue);
-      expect(RemoteAlbumPage.timelineOverviewControlsEnabled, isTrue);
-      expect(LocalTimelinePage.timelineOverviewControlsEnabled, isTrue);
-      expect(DriftFavoritePage.timelineOverviewControlsEnabled, isTrue);
-      expect(DriftArchivePage.timelineOverviewControlsEnabled, isTrue);
-      expect(DriftLockedFolderPage.timelineOverviewControlsEnabled, isTrue);
-      expect(DriftVideoPage.timelineOverviewControlsEnabled, isTrue);
-      expect(DriftRecentlyTakenPage.timelineOverviewControlsEnabled, isTrue);
-      expect(DriftPlaceDetailPage.timelineOverviewControlsEnabled, isTrue);
-
-      // Composed pages: keep a non-header extra sliver; the const now measures only that sliver.
-      expect(DriftTrashPage.timelineOverviewControlsEnabled, isTrue);
-      expect(DriftTrashPage.trashInfoBannerTopSliverHeight, 24.0);
-
-      expect(DriftPartnerDetailPage.timelineOverviewControlsEnabled, isTrue);
-      expect(DriftPartnerDetailPage.partnerInfoBoxTopSliverHeight, 110.0);
-
-      // Space detail: sync-banner height is dynamic; its contract is unchanged.
-      expect(SpaceDetailPage.timelineOverviewControlsEnabled, isTrue);
-      expect(SpaceDetailPage.syncBannerTopSliverHeight(isRemoteSyncing: false), 0.0);
-      expect(SpaceDetailPage.syncBannerTopSliverHeight(isRemoteSyncing: true), kSyncStatusBannerSliverHeight);
+    test('Main Photos adds no app-bar actions: grouping (#625) and the library view (#1038) are in the dock', () {
+      expect(PhotosTimelineAppBar.actions, isEmpty);
     });
 
     for (final route in _adoptedRouteCases) {

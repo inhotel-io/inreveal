@@ -1,6 +1,6 @@
+import { createFilterState, type FilterState } from '#lib/components/filter-panel/filter-panel.ts';
+import { clearFilterParams, decodeFilterParams, encodeFilterParams } from '#lib/utils/filter-url.ts';
 import { describe, expect, it } from 'vitest';
-import { createFilterState, type FilterState } from '$lib/components/filter-panel/filter-panel';
-import { clearFilterParams, decodeFilterParams, encodeFilterParams } from '$lib/utils/filter-url';
 
 const encode = (filters: Partial<FilterState>): URLSearchParams => {
   const params = new URLSearchParams();
@@ -258,5 +258,20 @@ describe('filter-url codec', () => {
 
       expect(decoded).toEqual({ selectedYear: 2023 });
     });
+  });
+
+  it('round-trips the Shared favorites value as favorite=shared', () => {
+    const params = new URLSearchParams();
+    encodeFilterParams(params, { ...createFilterState(), isFavorite: true, sharedFavorites: true });
+    expect(params.get('favorite')).toBe('shared');
+    const decoded = decodeFilterParams(new URL(`https://gallery.test/photos?${params.toString()}`));
+    expect(decoded.isFavorite).toBe(true);
+    expect(decoded.sharedFavorites).toBe(true);
+  });
+
+  it('keeps favorite=true as my favorites only', () => {
+    const decoded = decodeFilterParams(new URL('https://gallery.test/photos?favorite=true'));
+    expect(decoded.isFavorite).toBe(true);
+    expect(decoded.sharedFavorites).toBeUndefined();
   });
 });

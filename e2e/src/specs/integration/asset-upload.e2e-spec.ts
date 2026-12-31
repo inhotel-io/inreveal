@@ -1,7 +1,7 @@
 import { LoginResponseDto } from '@immich/sdk';
 import { expect, test } from '@playwright/test';
 import type { Socket } from 'socket.io-client';
-import { utils } from 'src/utils';
+import { utils } from 'src/utils.js';
 
 test.describe('Asset Upload Integration', () => {
   let admin: LoginResponseDto;
@@ -38,7 +38,7 @@ test.describe('Asset Upload Integration', () => {
     await page.waitForSelector('#immich-asset-viewer');
 
     await page.getByRole('button', { name: 'Info' }).click();
-    await expect(page.locator('#detail-panel')).toBeVisible();
+    await expect(page.locator('[data-testid="detail-panel"]')).toBeVisible();
   });
 
   test('asset can be deleted and disappears from timeline', async ({ context, page }) => {

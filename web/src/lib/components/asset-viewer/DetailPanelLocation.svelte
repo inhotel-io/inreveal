@@ -1,19 +1,21 @@
 <script lang="ts">
-  import { page } from '$app/state';
-  import GeolocationPointPickerModal from '$lib/modals/GeolocationPointPickerModal.svelte';
-  import { applyContextualFilter, buildContextualMapUrl } from '$lib/utils/filter-target';
-  import { handleError } from '$lib/utils/handle-error';
-  import { updateAsset, type AssetResponseDto } from '@immich/sdk';
+  import { localizeCountry } from '#lib/gallery/utils/country-names.ts';
+  import GeolocationPointPickerModal from '#lib/modals/GeolocationPointPickerModal.svelte';
+  import { updateAssetMutation } from '#lib/queries/asset.query.ts';
+  import { executeMutation } from '#lib/queries/client.ts';
+  import { applyContextualFilter, buildContextualMapUrl } from '#lib/utils/filter-target.ts';
+  import type { AssetResponseDto } from '@immich/sdk';
   import { Icon, IconButton, modalManager } from '@immich/ui';
   import { mdiMapMarkerOutline, mdiMapOutline, mdiPencil } from '@mdi/js';
-  import { t } from 'svelte-i18n';
+  import { locale, t } from 'svelte-i18n';
+  import { page } from '$app/state';
 
   type Props = {
     isOwner: boolean;
     /**
-     * R4/E2 — false on a shared link, where there is no timeline to filter. Threaded from
-     * DetailPanel exactly like `isOwner`.
-     */
+    R4/E2 — false on a shared link, where there is no timeline to filter. Threaded from
+    DetailPanel exactly like `isOwner`.
+    */
     canFilter?: boolean;
     asset: AssetResponseDto;
   };
@@ -25,12 +27,13 @@
   const city = $derived(asset.exifInfo?.city?.trim() ?? '');
   const state = $derived(asset.exifInfo?.state?.trim() ?? '');
   const country = $derived(asset.exifInfo?.country?.trim() ?? '');
+  const countryLabel = $derived(localizeCountry(country, $locale));
 
   // E10 — the pin carries the current context (Space scope + active filters) to the full map, and
   // centers it on this asset. Null on an album, which has no map URL (see buildContextualMapUrl).
   const mapUrl = $derived(
     buildContextualMapUrl(
-      page.url,
+      new URL(page.url.href),
       asset.exifInfo?.latitude && asset.exifInfo.longitude
         ? { lat: asset.exifInfo.latitude, lng: asset.exifInfo.longitude, zoom: 12.5 }
         : undefined,
@@ -43,14 +46,11 @@
       return;
     }
 
-    try {
-      asset = await updateAsset({
-        id: asset.id,
-        updateAssetDto: { latitude: point.lat, longitude: point.lng },
-      });
-    } catch (error) {
-      handleError(error, $t('errors.unable_to_change_location'));
-    }
+    await executeMutation(
+      () => updateAssetMutation({ error: { toast: 'errors.unable_to_change_location' } }),
+      [{ id: asset.id, updateAssetDto: { latitude: point.lat, longitude: point.lng } }],
+      { onSuccess: (response) => (asset = response) },
+    );
   };
 </script>
 
@@ -106,13 +106,13 @@
                 <button
                   type="button"
                   class="text-left hover:text-primary"
-                  aria-label="{$t('filter_by_location')}: {country}"
+                  aria-label="{$t('filter_by_location')}: {countryLabel}"
                   onclick={() => applyContextualFilter({ city: undefined, state: undefined, country })}
                 >
-                  {asset.exifInfo.country}
+                  {countryLabel}
                 </button>
               {:else}
-                <span>{asset.exifInfo.country}</span>
+                <span>{countryLabel}</span>
               {/if}
             </p>
           </div>

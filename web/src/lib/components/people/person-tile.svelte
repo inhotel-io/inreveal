@@ -1,9 +1,11 @@
 <script lang="ts">
-  import { focusOutside } from '$lib/actions/focus-outside';
-  import DeferredPersonThumbnail from '$lib/components/people/deferred-person-thumbnail.svelte';
-  import ImageThumbnail from '$lib/components/assets/thumbnail/ImageThumbnail.svelte';
-  import type { ManagedPerson } from '$lib/components/people/people-types';
-  import type { ThumbnailLoadQueue } from '$lib/components/people/thumbnail-load-queue.svelte';
+  import { focusOutside } from '#lib/actions/focus-outside.ts';
+  import ImageThumbnail from '#lib/components/assets/thumbnail/ImageThumbnail.svelte';
+  import DeferredPersonThumbnail from '#lib/components/people/deferred-person-thumbnail.svelte';
+  import type { ManagedPerson } from '#lib/components/people/people-types.ts';
+  import type { ThumbnailLoadQueue } from '#lib/components/people/thumbnail-load-queue.svelte.ts';
+  import { mediaQueryManager } from '#lib/stores/media-query-manager.svelte.ts';
+  import { getPetBadgeLabel } from '#lib/utils/pet-species.ts';
   import { Icon } from '@immich/ui';
   import { mdiHeart, mdiPaw } from '@mdi/js';
   import type { Snippet } from 'svelte';
@@ -33,12 +35,13 @@
   bind:this={groupElement}
   class="relative"
   role="group"
-  onmouseenter={() => (showActions = true)}
+  data-motion-lift-group
+  onmouseenter={() => (showActions = !mediaQueryManager.pointerCoarse)}
   onmouseleave={hideActionsUnlessFocused}
-  use:focusOutside={{ onFocusOut: () => (showActions = false) }}
+  {@attach focusOutside({ onFocusOut: () => (showActions = false) })}
 >
   <a href={person.href} draggable="false" aria-label={person.displayName} onfocus={() => (showActions = true)}>
-    <div class="size-full rounded-xl brightness-95 filter">
+    <div class="size-full rounded-xl brightness-95 filter" data-motion-lift="flat">
       {#if deferThumbnail && thumbnailQueue}
         <DeferredPersonThumbnail
           queue={thumbnailQueue}
@@ -66,9 +69,12 @@
         </div>
       {/if}
       {#if person.type === 'pet'}
+        {const petBadgeLabel = $derived(getPetBadgeLabel(person.species, $t))}
         <div
           class="absolute right-1 bottom-1 rounded-full bg-immich-primary p-1 text-white"
-          title={person.species ?? undefined}
+          role="img"
+          aria-label={petBadgeLabel}
+          title={petBadgeLabel}
         >
           <Icon icon={mdiPaw} size="16" class="text-white" />
         </div>

@@ -1,8 +1,8 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { serverVersion } from 'src/constants';
-import { StorageCore } from 'src/cores/storage.core';
-import { OnEvent } from 'src/decorators';
-import { LicenseKeyDto, LicenseResponseDto } from 'src/dtos/license.dto';
+import { serverVersion } from 'src/constants.js';
+import { StorageCore } from 'src/cores/storage.core.js';
+import { OnEvent } from 'src/decorators.js';
+import { LicenseKeyDto, LicenseResponseDto } from 'src/dtos/license.dto.js';
 import {
   ServerAboutResponseDto,
   ServerApkLinksDto,
@@ -14,20 +14,25 @@ import {
   ServerStatsResponseDto,
   ServerStorageResponseDto,
   UsageByUserDto,
-} from 'src/dtos/server.dto';
-import { StorageFolder, SyncRequestType, SystemMetadataKey } from 'src/enum';
-import { isActiveDistanceThreshold } from 'src/repositories/search.repository';
-import { UserStatsQueryResponse } from 'src/repositories/user.repository';
-import { BaseService } from 'src/services/base.service';
-import { getAdminAvailableMemoryTypeKeys, MEMORY_TYPE_KEYS } from 'src/services/memory-rules/memory-type.metadata';
-import { asHumanReadable } from 'src/utils/bytes';
-import { mimeTypes } from 'src/utils/mime-types';
+} from 'src/dtos/server.dto.js';
+import { StorageFolder, SyncRequestType, SystemMetadataKey } from 'src/enum.js';
+import {
+  MEMORY_TYPE_KEYS,
+  getAdminAvailableMemoryTypeKeys,
+} from 'src/gallery/services/memory-rules/memory-type.metadata.js';
+import { isActiveDistanceThreshold } from 'src/gallery/utils/smart-search.js';
+import { spatialSceneServerFeatures } from 'src/gallery/utils/spatial-scene.js';
+import { UserStatsQueryResponse } from 'src/repositories/user.repository.js';
+import { Resource } from 'src/resource-paths.js';
+import { BaseService } from 'src/services/base.service.js';
+import { asHumanReadable } from 'src/utils/bytes.js';
+import { mimeTypes } from 'src/utils/mime-types.js';
 import {
   isDuplicateDetectionEnabled,
   isFacialRecognitionEnabled,
   isOcrEnabled,
   isSmartSearchEnabled,
-} from 'src/utils/misc';
+} from 'src/utils/misc.js';
 
 @Injectable()
 export class ServerService extends BaseService {
@@ -42,7 +47,8 @@ export class ServerService extends BaseService {
         isOnboarded: true,
       });
     }
-    this.logger.log(`Feature Flags: ${JSON.stringify(await this.getFeatures(), null, 2)}`);
+    this.logger.log(`Feature Flags: ${JSON.stringify(await this.getFeatures())}`);
+    this.logger.log(`Native Core: v${this.serverInfoRepository.getNativeCoreVersion()}`);
   }
 
   async getMlHealth(): Promise<ServerMlHealthResponseDto> {
@@ -55,7 +61,7 @@ export class ServerService extends BaseService {
     }
     this.mlHealthInFlight = (async () => {
       try {
-        const { ok } = await this.machineLearningRepository.ping();
+        const { ok } = await this.galleryMachineLearningRepository.ping();
         const value: ServerMlHealthResponseDto = { smartSearchHealthy: ok };
         this.mlHealthCache = { value, expiresAt: Date.now() + 30_000 };
         return value;
@@ -122,7 +128,7 @@ export class ServerService extends BaseService {
     // slower CPUs. Cache invalidates on ConfigUpdate.
     const { reverseGeocoding, metadata, map, machineLearning, trash, oauth, passwordLogin, notifications, ffmpeg } =
       await this.getConfig({ withCache: true });
-    const { configFile, peopleStatistics } = this.configRepository.getEnv();
+    const { configFile, peopleStatistics, storage } = this.configRepository.getEnv();
 
     return {
       smartSearch: isSmartSearchEnabled(machineLearning),
@@ -144,10 +150,20 @@ export class ServerService extends BaseService {
       email: notifications.smtp.enabled,
       realtimeTranscoding: ffmpeg.realtime.enabled,
       peopleStatistics,
+      s3Storage: storage.backend === 's3',
       // Capability signal for mobile sync gating: /sync/stream 400s the whole request on any
       // type outside this enum, so clients must know the accepted set before asking. Version
       // numbers can't carry this (RC builds report the bare base version).
       syncRequestTypes: Object.values(SyncRequestType),
+      // Capability signal for mobile date filters: this server reads takenAfter/takenBefore as a
+      // wall-clock range (src/utils/asset-filter.ts). A client sends that shape only when this is set,
+      // and keeps sending device-local instants to an older server that compares fileCreatedAt.
+      localTakenRange: true,
+      searchOptions: true,
+      searchFavoritesAcrossSpaces: true,
+      ...spatialSceneServerFeatures(machineLearning),
+      dataSaverVideo: ffmpeg.dataSaver.enabled,
+      rawUpload: true,
     };
   }
 
@@ -157,9 +173,8 @@ export class ServerService extends BaseService {
   }
 
   async getSystemConfig(): Promise<ServerConfigDto> {
-    const { setup } = this.configRepository.getEnv();
     const config = await this.getConfig({ withCache: true });
-    const isInitialized = !setup.allow || (await this.userRepository.hasAdmin());
+    const isInitialized = !(await this.isSetupAvailable());
     const onboarding = await this.systemMetadataRepository.get(SystemMetadataKey.AdminOnboarding);
 
     return {
@@ -167,6 +182,7 @@ export class ServerService extends BaseService {
       trashDays: config.trash.days,
       userDeleteDelay: config.user.deleteDelay,
       oauthButtonText: config.oauth.buttonText,
+      oauthAccountManagementUrl: config.oauth.accountManagementUrl,
       isInitialized,
       isOnboarded: onboarding?.isOnboarded || false,
       externalDomain: config.server.externalDomain,
@@ -222,6 +238,10 @@ export class ServerService extends BaseService {
 
   async deleteLicense(): Promise<void> {
     await this.systemMetadataRepository.delete(SystemMetadataKey.License);
+    this.resourceRepository.send({
+      userIds: await this.userRepository.getAdminIds(),
+      changed: [Resource.serverLicense(), Resource.serverAbout()],
+    });
   }
 
   async getLicense(): Promise<LicenseResponseDto> {
@@ -249,6 +269,10 @@ export class ServerService extends BaseService {
     const licenseData = { ...dto, activatedAt: new Date() };
 
     await this.systemMetadataRepository.set(SystemMetadataKey.License, licenseData);
+    this.resourceRepository.send({
+      userIds: await this.userRepository.getAdminIds(),
+      changed: [Resource.serverLicense(), Resource.serverAbout()],
+    });
 
     return licenseData;
   }

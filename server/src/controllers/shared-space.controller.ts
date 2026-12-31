@@ -14,10 +14,10 @@ import {
   Res,
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
-import { NextFunction, Response } from 'express';
-import { Endpoint, HistoryBuilder } from 'src/decorators';
-import { AuthDto } from 'src/dtos/auth.dto';
-import { MapMarkerResponseDto } from 'src/dtos/map.dto';
+import type { NextFunction, Response } from 'express';
+import { Endpoint, HistoryBuilder } from 'src/decorators.js';
+import type { AuthDto } from 'src/dtos/auth.dto.js';
+import { MapMarkerResponseDto } from 'src/dtos/map.dto.js';
 import {
   FaceSuggestionActionResponseDto,
   PeopleFaceStatisticsResponseDto,
@@ -26,22 +26,35 @@ import {
   PersonFaceSuggestionPageQueryDto,
   PersonFaceSuggestionPageResponseDto,
   PersonStatisticsResponseDto,
-} from 'src/dtos/person.dto';
+} from 'src/dtos/person.dto.js';
 import {
   SharedSpacePeopleStatisticsResponseDto,
   SharedSpacePersonAliasDto,
+  SharedSpacePersonCreateDto,
   SharedSpacePersonMergeDto,
   SharedSpacePersonResponseDto,
   SharedSpacePersonUpdateDto,
+  SpaceAssetFaceCreateDto,
+  SpaceAssetFaceResponseDto,
+  SpaceAssetFacesParamsDto,
+  SpaceFaceParamsDto,
   SpacePeopleQueryDto,
+  SpacePersonFaceParamsDto,
   SpacePersonFaceSuggestionParamsDto,
   SpacePersonParamsDto,
   SpaceRepresentativeFaceUpdateDto,
-} from 'src/dtos/shared-space-person.dto';
+} from 'src/dtos/shared-space-person.dto.js';
 import {
   SharedSpaceActivityQueryDto,
   SharedSpaceActivityResponseDto,
+  SharedSpaceAlbumFolderCreateDto,
+  SharedSpaceAlbumFolderDto,
+  SharedSpaceAlbumFolderMoveAlbumDto,
+  SharedSpaceAlbumFolderParamDto,
+  SharedSpaceAlbumFolderUpdateDto,
+  SharedSpaceAlbumLinkQueryDto,
   SharedSpaceAlbumLinkUpdateDto,
+  SharedSpaceAlbumMemberTimelineDto,
   SharedSpaceAlbumParamDto,
   SharedSpaceAssetAddDto,
   SharedSpaceAssetLinkedAlbumDto,
@@ -60,14 +73,15 @@ import {
   SharedSpacePersonFaceParamDto,
   SharedSpacePersonParamDto,
   SharedSpaceResponseDto,
+  SharedSpaceTimelineHidePreviewDto,
   SharedSpaceUpdateDto,
-} from 'src/dtos/shared-space.dto';
-import { ApiTag, Permission } from 'src/enum';
-import { Auth, Authenticated, FileResponse } from 'src/middleware/auth.guard';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { SharedSpaceService } from 'src/services/shared-space.service';
-import { sendFile } from 'src/utils/file';
-import { UUIDParamDto } from 'src/validation';
+} from 'src/dtos/shared-space.dto.js';
+import { ApiTag, Permission } from 'src/enum.js';
+import { Auth, Authenticated, FileResponse } from 'src/middleware/auth.guard.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { SharedSpaceService } from 'src/services/shared-space.service.js';
+import { sendFile } from 'src/utils/file.js';
+import { UUIDParamDto } from 'src/validation.js';
 
 @ApiTags(ApiTag.SharedSpaces)
 @Controller('shared-spaces')
@@ -178,6 +192,20 @@ export class SharedSpaceController {
     @Body() dto: SharedSpaceMemberTimelineDto,
   ): Promise<SharedSpaceMemberResponseDto> {
     return this.service.updateMemberTimeline(auth, id, dto);
+  }
+
+  @Get(':id/timeline-hide-preview')
+  @Authenticated({ permission: Permission.SharedSpaceRead })
+  @Endpoint({
+    summary: "Preview how many of the caller's own photos hiding this space would remove",
+    description: "Read-only. Always the caller's own count, scoped to their own photos — never a cross-member number.",
+    history: new HistoryBuilder().added('v1').beta('v1'),
+  })
+  getTimelineHidePreview(
+    @Auth() auth: AuthDto,
+    @Param() { id }: UUIDParamDto,
+  ): Promise<SharedSpaceTimelineHidePreviewDto> {
+    return this.service.getTimelineHidePreview(auth, id);
   }
 
   @Patch(':id/members/me/preferences')
@@ -330,6 +358,25 @@ export class SharedSpaceController {
     @Query() query: SharedSpaceActivityQueryDto,
   ): Promise<SharedSpaceActivityResponseDto[]> {
     return this.service.getActivities(auth, id, query);
+  }
+
+  // Spec §6.2 (Slice 4, Task 2): create-and-attach is one transaction when assetFaceId is
+  // present; the real authority (Editor role) is enforced in the service.
+  @Post(':id/people')
+  @Authenticated({ permission: Permission.SharedSpaceUpdate })
+  @Endpoint({
+    summary: 'Create a person in a shared space',
+    description:
+      'Create a new space person, optionally attaching a seed face. When the seed face already ' +
+      'carries an identity shared by an existing space person, the existing person is returned instead.',
+    history: new HistoryBuilder().added('v2').stable('v2'),
+  })
+  createSpacePerson(
+    @Auth() auth: AuthDto,
+    @Param() { id }: UUIDParamDto,
+    @Body() dto: SharedSpacePersonCreateDto,
+  ): Promise<SharedSpacePersonResponseDto> {
+    return this.service.createSpacePerson(auth, id, dto);
   }
 
   @Get(':id/people')
@@ -532,6 +579,97 @@ export class SharedSpaceController {
     return { acted: await this.service.dismissSpacePersonFaceSuggestion(auth, id, personId, assetFaceId) };
   }
 
+  // Spec §6.3. The decorator carries the API-key SCOPE, matching the sibling writes; the real
+  // authority (Editor role + face reachability) is enforced in the service.
+  @Put(':id/people/:personId/faces/:assetFaceId')
+  @Authenticated({ permission: Permission.SharedSpaceUpdate })
+  @HttpCode(HttpStatus.OK)
+  @Endpoint({
+    summary: 'Assign a face to a person in a shared space',
+    description: 'Attach the face to the space person. Idempotent — the response reports whether it acted.',
+    history: new HistoryBuilder().added('v2').stable('v2'),
+  })
+  async attachSpacePersonFace(
+    @Auth() auth: AuthDto,
+    @Param() { id, personId, assetFaceId }: SpacePersonFaceParamsDto,
+  ): Promise<FaceSuggestionActionResponseDto> {
+    return { acted: await this.service.attachFaceToSpacePerson(auth, id, personId, assetFaceId) };
+  }
+
+  // Spec §6.4. Same API-key scope as the attach route; the real authority (Editor role +
+  // isFaceAssignableInSpace, re-checked at write time) is enforced in the service.
+  @Delete(':id/people/:personId/faces/:assetFaceId')
+  @Authenticated({ permission: Permission.SharedSpaceUpdate })
+  @HttpCode(HttpStatus.OK)
+  @Endpoint({
+    summary: 'Detach a face from a person in a shared space',
+    description:
+      "Remove the face from the space person. The face's link to that person's identity goes too, unless " +
+      'the photo belongs to a non-member who named the face. Response reports whether it acted.',
+    history: new HistoryBuilder().added('v2').stable('v2'),
+  })
+  async detachSpacePersonFace(
+    @Auth() auth: AuthDto,
+    @Param() { id, personId, assetFaceId }: SpacePersonFaceParamsDto,
+  ): Promise<FaceSuggestionActionResponseDto> {
+    return { acted: await this.service.detachFaceFromSpacePerson(auth, id, personId, assetFaceId) };
+  }
+
+  // Spec §6.1. The decorator carries the API-key SCOPE, matching the sibling read
+  // (GET :id/people/:personId/faces above) — the real authority (Editor role, since this exposes
+  // unnamed faces) is enforced in the service via requireRole.
+  @Get(':id/assets/:assetId/faces')
+  @Authenticated({ permission: Permission.SharedSpaceRead })
+  @Endpoint({
+    summary: 'Get the faces on an asset, space-scoped',
+    description:
+      'Retrieve the face boxes on an asset for a shared space, joined to the space person holding each one, if any.',
+    history: new HistoryBuilder().added('v2').stable('v2'),
+  })
+  getSpaceAssetFaces(
+    @Auth() auth: AuthDto,
+    @Param() { id, assetId }: SpaceAssetFacesParamsDto,
+  ): Promise<SpaceAssetFaceResponseDto[]> {
+    return this.service.getSpaceAssetFaces(auth, id, assetId);
+  }
+
+  // Spec §6.5 (Slice 6, Task 2). The decorator carries the API-key SCOPE, matching the sibling
+  // writes (e.g. the attach route above) — the real authority (Editor role + asset/person
+  // reachability) is enforced in the service.
+  @Post(':id/assets/:assetId/faces')
+  @Authenticated({ permission: Permission.SharedSpaceUpdate })
+  @Endpoint({
+    summary: 'Draw a face box on an asset, space-scoped',
+    description:
+      'Create a face box on an asset for a shared space and attach it to a space person. Coordinates are given ' +
+      'in the (possibly edited) preview image the client rendered and are converted to original-image space.',
+    history: new HistoryBuilder().added('v2').stable('v2'),
+  })
+  createSpaceAssetFace(
+    @Auth() auth: AuthDto,
+    @Param() { id, assetId }: SpaceAssetFacesParamsDto,
+    @Body() dto: SpaceAssetFaceCreateDto,
+  ): Promise<SpaceAssetFaceResponseDto> {
+    return this.service.createSpaceAssetFace(auth, id, assetId, dto);
+  }
+
+  // Spec §6.6 (Slice 6, Task 3). Same API-key scope as the sibling writes -- the real authority
+  // (Editor role + reachability + an asset_face_creator row, never sourceType) is enforced in the
+  // service. Detected faces stay refused; FaceDelete remains owner-only for those.
+  @Delete(':id/faces/:assetFaceId')
+  @Authenticated({ permission: Permission.SharedSpaceUpdate })
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Endpoint({
+    summary: 'Delete a face box an editor drew in a shared space',
+    description:
+      'Permanently delete a face box drawn by a space Owner/Editor. Refused for a detected face -- FaceDelete ' +
+      'stays owner-only for those.',
+    history: new HistoryBuilder().added('v2').stable('v2'),
+  })
+  deleteSpaceAssetFace(@Auth() auth: AuthDto, @Param() { id, assetFaceId }: SpaceFaceParamsDto): Promise<void> {
+    return this.service.deleteSpaceAssetFace(auth, id, assetFaceId);
+  }
+
   @Get(':id/people/:personId')
   @Authenticated({ permission: Permission.SharedSpaceRead })
   @Endpoint({
@@ -685,11 +823,17 @@ export class SharedSpaceController {
   @HttpCode(HttpStatus.NO_CONTENT)
   @Endpoint({
     summary: 'Link an album to a shared space',
-    description: 'Link an album so its photos appear in the space. Requires space editor/owner and album owner/editor.',
+    description:
+      'Link an album so its photos appear in the space. Requires space editor/owner and album owner/editor. ' +
+      'Pass folderId to place the album directly in a folder in the same request.',
     history: new HistoryBuilder().added('v1').beta('v1'),
   })
-  linkAlbum(@Auth() auth: AuthDto, @Param() { id, albumId }: SharedSpaceAlbumParamDto): Promise<void> {
-    return this.service.linkAlbum(auth, id, albumId);
+  linkAlbum(
+    @Auth() auth: AuthDto,
+    @Param() { id, albumId }: SharedSpaceAlbumParamDto,
+    @Query() { folderId }: SharedSpaceAlbumLinkQueryDto,
+  ): Promise<void> {
+    return this.service.linkAlbum(auth, id, albumId, folderId ?? null);
   }
 
   @Patch(':id/albums/:albumId')
@@ -707,6 +851,37 @@ export class SharedSpaceController {
     return this.service.updateAlbumLink(auth, id, albumId, dto);
   }
 
+  @Patch(':id/albums/:albumId/me/timeline')
+  @Authenticated({ permission: Permission.SharedSpaceRead })
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Endpoint({
+    summary: "Hide or show a linked album in the caller's own timeline",
+    description:
+      "Per-member preference. Does not change what other members see, and does not change whether the album appears in the space's own photos.",
+    history: new HistoryBuilder().added('v1').beta('v1'),
+  })
+  updateAlbumTimelineForMember(
+    @Auth() auth: AuthDto,
+    @Param() { id, albumId }: SharedSpaceAlbumParamDto,
+    @Body() dto: SharedSpaceAlbumMemberTimelineDto,
+  ): Promise<void> {
+    return this.service.updateAlbumTimelineForMember(auth, id, albumId, dto);
+  }
+
+  @Get(':id/albums/:albumId/timeline-hide-preview')
+  @Authenticated({ permission: Permission.SharedSpaceRead })
+  @Endpoint({
+    summary: "Preview how many of the caller's own photos hiding this album would remove",
+    description: "Read-only. Always the caller's own count, scoped to their own photos — never a cross-member number.",
+    history: new HistoryBuilder().added('v1').beta('v1'),
+  })
+  getAlbumTimelineHidePreview(
+    @Auth() auth: AuthDto,
+    @Param() { id, albumId }: SharedSpaceAlbumParamDto,
+  ): Promise<SharedSpaceTimelineHidePreviewDto> {
+    return this.service.getAlbumTimelineHidePreview(auth, id, albumId);
+  }
+
   @Delete(':id/albums/:albumId')
   @Authenticated({ permission: Permission.SharedSpaceAlbumDelete })
   @HttpCode(HttpStatus.NO_CONTENT)
@@ -717,5 +892,83 @@ export class SharedSpaceController {
   })
   unlinkAlbum(@Auth() auth: AuthDto, @Param() { id, albumId }: SharedSpaceAlbumParamDto): Promise<void> {
     return this.service.unlinkAlbum(auth, id, albumId);
+  }
+
+  @Get(':id/album-folders')
+  @Authenticated({ permission: Permission.SharedSpaceRead })
+  @Endpoint({
+    summary: 'List the album folders of a shared space',
+    description:
+      'Returns every folder in the space as a flat list; the client builds the tree. Folder names are member-only information, so non-members are refused rather than given an empty list.',
+    history: new HistoryBuilder().added('v1').beta('v1'),
+  })
+  getSharedSpaceAlbumFolders(
+    @Auth() auth: AuthDto,
+    @Param() { id }: UUIDParamDto,
+  ): Promise<SharedSpaceAlbumFolderDto[]> {
+    return this.service.getAlbumFolders(auth, id);
+  }
+
+  @Post(':id/album-folders')
+  @Authenticated({ permission: Permission.SharedSpaceAlbumFolderCreate })
+  @Endpoint({
+    summary: 'Create an album folder in a shared space',
+    history: new HistoryBuilder().added('v1').beta('v1'),
+  })
+  createSharedSpaceAlbumFolder(
+    @Auth() auth: AuthDto,
+    @Param() { id }: UUIDParamDto,
+    @Body() dto: SharedSpaceAlbumFolderCreateDto,
+  ): Promise<SharedSpaceAlbumFolderDto> {
+    return this.service.createAlbumFolder(auth, id, dto);
+  }
+
+  @Patch(':id/album-folders/:folderId')
+  @Authenticated({ permission: Permission.SharedSpaceAlbumFolderUpdate })
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Endpoint({
+    summary: 'Rename or move an album folder',
+    description: 'Pass parentId: null to move the folder to the space root.',
+    history: new HistoryBuilder().added('v1').beta('v1'),
+  })
+  updateSharedSpaceAlbumFolder(
+    @Auth() auth: AuthDto,
+    @Param() { id, folderId }: SharedSpaceAlbumFolderParamDto,
+    @Body() dto: SharedSpaceAlbumFolderUpdateDto,
+  ): Promise<void> {
+    return this.service.updateAlbumFolder(auth, id, folderId, dto);
+  }
+
+  @Delete(':id/album-folders/:folderId')
+  @Authenticated({ permission: Permission.SharedSpaceAlbumFolderDelete })
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Endpoint({
+    summary: 'Delete an album folder',
+    description:
+      'Direct children are promoted one level up. Albums are never unlinked, and structure below the deleted folder is preserved.',
+    history: new HistoryBuilder().added('v1').beta('v1'),
+  })
+  deleteSharedSpaceAlbumFolder(
+    @Auth() auth: AuthDto,
+    @Param() { id, folderId }: SharedSpaceAlbumFolderParamDto,
+  ): Promise<void> {
+    return this.service.deleteAlbumFolder(auth, id, folderId);
+  }
+
+  @Put(':id/albums/:albumId/folder')
+  @Authenticated({ permission: Permission.SharedSpaceAlbumUpdate })
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Endpoint({
+    summary: 'Move a linked album into a folder',
+    description:
+      "Separate from PATCH :id/albums/:albumId so that endpoint's required showInTimeline stays required — making it optional would regenerate the Dart client into three-state territory.",
+    history: new HistoryBuilder().added('v1').beta('v1'),
+  })
+  setSharedSpaceAlbumFolder(
+    @Auth() auth: AuthDto,
+    @Param() { id, albumId }: SharedSpaceAlbumParamDto,
+    @Body() dto: SharedSpaceAlbumFolderMoveAlbumDto,
+  ): Promise<void> {
+    return this.service.setAlbumFolder(auth, id, albumId, dto);
   }
 }

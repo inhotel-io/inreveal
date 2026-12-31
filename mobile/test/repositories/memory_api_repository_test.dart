@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
-import 'package:immich_mobile/constants/errors.dart';
+import 'package:immich_mobile/data/server/errors.dart';
 import 'package:immich_mobile/domain/models/memory.model.dart';
 import 'package:immich_mobile/repositories/memory_api.repository.dart';
 import 'package:immich_mobile/services/api.service.dart';
@@ -101,6 +101,7 @@ void main() {
     apiClient = api.ApiClient(basePath: 'http://gallery.test/api');
     final apiService = MockApiService();
     when(() => apiService.apiClient).thenReturn(apiClient);
+    when(() => apiService.memoriesApi).thenReturn(api.MemoriesApi(apiClient));
     sut = MemoryApiRepository(apiService);
   });
 
@@ -171,6 +172,21 @@ void main() {
       expect(result.single.isSaved, false);
     });
 
+    test('maps a birthday memory without throwing', () async {
+      stubMemories([
+        memoryDto(
+          'birthday-memory',
+          type: api.MemoryType.birthday,
+          data: const {'personId': 'person-1', 'personName': 'Alice', 'year': 1990},
+          assets: [assetDto('a')],
+        ),
+      ]);
+
+      final result = await sut.getMemoryLane();
+
+      expect(result.single.type, MemoryTypeEnum.birthday);
+    });
+
     // The server orders by memoryAt desc; the lane renders the list as-is, so any reordering
     // in the mapping would silently shuffle the carousel.
     test('preserves the order the server returned', () async {
@@ -235,6 +251,146 @@ void main() {
       stubResponse(() => jsonResponse(''));
 
       await expectLater(sut.getMemoryLane(), throwsA(isA<NoResponseDtoError>()));
+    });
+  });
+
+  group('getAllMemories', () {
+    // stubMemories replies with one fixed body, so pagination needs stubResponse: the stub runs
+    // per request and requestedUris is appended before it is called, so the closure can read the
+    // request it is answering.
+
+    /// Serves `/memories/statistics` with [total] (404 when it is null) and `/memories` with
+    /// whatever [page] yields for the requested page number.
+    void stubPagedMemories({required int? total, required List<api.MemoryResponseDto> Function(int page) page}) {
+      stubResponse(() {
+        final uri = requestedUris.last;
+        if (uri.path.endsWith('/memories/statistics')) {
+          return total == null
+              ? jsonResponse('{"message":"not found"}', status: 404)
+              : jsonResponse(jsonEncode({'total': total}));
+        }
+        final pageNumber = int.parse(uri.queryParameters['page']!);
+        return jsonResponse(jsonEncode(page(pageNumber).map((memory) => memory.toJson()).toList()));
+      });
+    }
+
+    /// The `page` values of the `/memories` requests only — statistics has no `page`.
+    List<String> requestedPages() => requestedUris
+        .where((uri) => !uri.path.endsWith('/memories/statistics'))
+        .map((uri) => uri.queryParameters['page']!)
+        .toList();
+
+    // The regression this group exists for. The server LIMITs in SQL and only THEN drops
+    // memories of a type the viewer disabled (`memory.service.ts` search), so page 1 arrives
+    // short with 147 rows still behind it. Stopping on `batch.length < pageSize` swallowed all
+    // of them; the statistics total is the signal that survives the filtering.
+    test('keeps paging past a page the server filtered short', () async {
+      stubPagedMemories(
+        total: 150,
+        page: (page) => switch (page) {
+          1 => List.generate(3, (i) => memoryDto('page1-$i', assets: [assetDto('a$i')])),
+          2 => List.generate(50, (i) => memoryDto('page2-$i', assets: [assetDto('b$i')])),
+          _ => const [],
+        },
+      );
+
+      final result = await sut.getAllMemories();
+
+      expect(result, hasLength(53));
+      expect(requestedPages(), ['1', '2']);
+    });
+
+    test('pages until the statistics total is covered and returns every memory', () async {
+      stubPagedMemories(
+        total: 101,
+        page: (page) => page == 1
+            ? List.generate(100, (i) => memoryDto('page1-$i', assets: [assetDto('a$i')]))
+            : [
+                memoryDto('page2-0', assets: [assetDto('b0')]),
+              ],
+      );
+
+      final result = await sut.getAllMemories();
+
+      expect(result, hasLength(101));
+      expect(requestedPages(), ['1', '2']);
+    });
+
+    test('stops as soon as the total is covered, without a probing extra page', () async {
+      stubPagedMemories(
+        total: 100,
+        page: (page) => List.generate(100, (i) => memoryDto('page$page-$i', assets: [assetDto('a$page-$i')])),
+      );
+
+      await sut.getAllMemories();
+
+      expect(requestedPages(), ['1']);
+    });
+
+    test('falls back to an empty page when statistics are unavailable', () async {
+      // No total (old server / transient failure) must still not resurrect the short-page stop:
+      // page 1 is short for the same filtering reason and page 2 still has rows.
+      stubPagedMemories(
+        total: null,
+        page: (page) => switch (page) {
+          1 => List.generate(3, (i) => memoryDto('page1-$i', assets: [assetDto('a$i')])),
+          2 => List.generate(50, (i) => memoryDto('page2-$i', assets: [assetDto('b$i')])),
+          _ => const [],
+        },
+      );
+
+      final result = await sut.getAllMemories();
+
+      expect(result, hasLength(53));
+      expect(requestedPages(), ['1', '2', '3']);
+    });
+
+    test('sends isSaved only when onlyFavorites is set, on both the count and the pages', () async {
+      stubPagedMemories(total: 0, page: (_) => const []);
+      await sut.getAllMemories(onlyFavorites: true);
+      for (final uri in requestedUris) {
+        expect(uri.queryParameters, containsPair('isSaved', 'true'), reason: '$uri');
+      }
+
+      requestedUris.clear();
+      stubPagedMemories(total: 0, page: (_) => const []);
+      await sut.getAllMemories();
+      for (final uri in requestedUris) {
+        expect(uri.queryParameters.containsKey('isSaved'), isFalse, reason: '$uri');
+      }
+    });
+
+    test('omits `for` but pins isUpcoming=false, so the list is neither day-scoped nor upcoming', () async {
+      stubPagedMemories(total: 0, page: (_) => const []);
+      await sut.getAllMemories();
+
+      expect(requestedUris, isNotEmpty);
+      for (final uri in requestedUris) {
+        expect(uri.queryParameters.containsKey('for'), isFalse, reason: '$uri');
+        // Task 2 moved the fork's #486 hide-unshown default off this endpoint, so omitting the
+        // flag would now pull in not-yet-shown memories. The mobile list has no upcoming section.
+        expect(uri.queryParameters['isUpcoming'], 'false', reason: '$uri');
+      }
+    });
+
+    test('drops memories the viewer can see no assets in', () async {
+      // The list renders assets[0], exactly as the lane card does, so it needs the same
+      // guarantee: memoryDto defaults assets to const [].
+      stubPagedMemories(total: 1, page: (_) => [memoryDto('assetless')]);
+
+      expect(await sut.getAllMemories(), isEmpty);
+    });
+
+    test('stops at the page cap when the server ignores `page`', () async {
+      // A server that returns a full page forever would otherwise spin here indefinitely.
+      stubPagedMemories(
+        total: 1000000,
+        page: (page) => List.generate(100, (i) => memoryDto('m$page-$i', assets: [assetDto('a$page-$i')])),
+      );
+
+      await sut.getAllMemories();
+
+      expect(requestedPages(), hasLength(50));
     });
   });
 }

@@ -61,31 +61,21 @@ select
         where
           "shared_link"."albumId" = "album"."id"
       ) as agg
-  ) as "sharedLinks",
-  (
-    select
-      json_agg("asset") as "assets"
-    from
-      (
-        select
-          "asset".*,
-          "asset_exif" as "exifInfo"
-        from
-          "asset"
-          left join "asset_exif" on "asset"."id" = "asset_exif"."assetId"
-          inner join "album_asset" on "album_asset"."assetId" = "asset"."id"
-        where
-          "album_asset"."albumId" = "album"."id"
-          and "asset"."deletedAt" is null
-          and "asset"."visibility" in ('archive', 'timeline')
-        order by
-          "asset"."fileCreatedAt" desc
-      ) as "asset"
-  ) as "assets"
+  ) as "sharedLinks"
 from
   "album"
 where
   "album"."id" = $3
+  and "album"."deletedAt" is null
+
+-- AlbumRepository.getUserIds
+select
+  "album_user"."userId"
+from
+  "album_user"
+  inner join "album" on "album"."id" = "album_user"."albumId"
+where
+  "album_user"."albumId" = $1
   and "album"."deletedAt" is null
 
 -- AlbumRepository.getByAssetId
@@ -130,16 +120,47 @@ select
   ) as "albumUsers"
 from
   "album"
-  inner join "album_asset" on "album_asset"."albumId" = "album"."id"
 where
-  (
+  exists (
+    select
+      1 as "exists"
+    from
+      (
+        select
+          "album_asset"."albumId" as "albumId",
+          "album_asset"."assetId" as "assetId"
+        from
+          "album_asset"
+        where
+          "album_asset"."albumId" = "album"."id"
+        union
+        select
+          "album_space_asset"."albumId" as "albumId",
+          "album_space_asset"."assetId" as "assetId"
+        from
+          "shared_space_album"
+          inner join "album_space_asset" on "album_space_asset"."albumId" = "shared_space_album"."albumId"
+          and "album_space_asset"."spaceId" = "shared_space_album"."spaceId"
+          inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+          and "linked_album"."deletedAt" is null
+          inner join "shared_space_member" on "shared_space_member"."spaceId" = "shared_space_album"."spaceId"
+          inner join "asset" on "asset"."id" = "album_space_asset"."assetId"
+        where
+          "shared_space_member"."userId" = $2::uuid
+          and "asset"."visibility" in ($3, $4)
+          and "album_space_asset"."albumId" = "album"."id"
+      ) as "album_members"
+    where
+      "album_members"."assetId" = $5::uuid
+  )
+  and (
     exists (
       select
       from
         "album_user"
       where
         "album_user"."albumId" = "album"."id"
-        and "album_user"."userId" = $2
+        and "album_user"."userId" = $6
     )
     or (
       "album"."id" in (
@@ -156,14 +177,14 @@ where
             from
               "shared_space"
             where
-              "shared_space"."createdById" = $3
+              "shared_space"."createdById" = $7
             union
             select
               "shared_space_member"."spaceId" as "id"
             from
               "shared_space_member"
             where
-              "shared_space_member"."userId" = $4
+              "shared_space_member"."userId" = $8
           )
       )
       and exists (
@@ -172,12 +193,11 @@ where
         from
           "asset"
         where
-          "asset"."id" = "album_asset"."assetId"
-          and "asset"."visibility" in ($5, $6)
+          "asset"."id" = $9::uuid
+          and "asset"."visibility" in ($10, $11)
       )
     )
   )
-  and "album_asset"."assetId" = $7
   and "album"."deletedAt" is null
 order by
   "album"."createdAt" desc
@@ -221,7 +241,7 @@ from
     from
       "album_asset"
     where
-      "album_asset"."albumId" in ($1)
+      "album_asset"."albumId" = any ($1::uuid[])
   ) as "album_members" on "album_members"."assetId" = "asset"."id"
 where
   "asset"."visibility" in ('archive', 'timeline')
@@ -249,21 +269,23 @@ from
     from
       "album_asset"
     where
-      "album_asset"."albumId" in ($1)
+      "album_asset"."albumId" = any ($1::uuid[])
     union
     select
       "album_space_asset"."albumId" as "albumId",
       "album_space_asset"."assetId" as "assetId"
     from
-      "album_space_asset"
-      inner join "shared_space_album" on "shared_space_album"."albumId" = "album_space_asset"."albumId"
-      and "shared_space_album"."spaceId" = "album_space_asset"."spaceId"
-      inner join "album" on "album"."id" = "album_space_asset"."albumId"
-      and "album"."deletedAt" is null
+      "shared_space_album"
+      inner join "album_space_asset" on "album_space_asset"."albumId" = "shared_space_album"."albumId"
+      and "album_space_asset"."spaceId" = "shared_space_album"."spaceId"
+      inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+      and "linked_album"."deletedAt" is null
       inner join "shared_space_member" on "shared_space_member"."spaceId" = "shared_space_album"."spaceId"
-      and "shared_space_member"."userId" = $2::uuid
+      inner join "asset" on "asset"."id" = "album_space_asset"."assetId"
     where
-      "album_space_asset"."albumId" in ($3)
+      "shared_space_member"."userId" = $2::uuid
+      and "asset"."visibility" in ($3, $4)
+      and "album_space_asset"."albumId" = any ($5::uuid[])
   ) as "album_members" on "album_members"."assetId" = "asset"."id"
 where
   "asset"."visibility" in ('archive', 'timeline')
@@ -351,117 +373,6 @@ where
 order by
   "album"."createdAt" desc
 
--- AlbumRepository.getOwnedNames
-select
-  "album"."id",
-  "album"."albumName",
-  "album"."albumThumbnailAssetId",
-  coalesce("metadata"."assetCount", 0)::int as "assetCount",
-  "metadata"."startDate" as "startDate",
-  "metadata"."endDate" as "endDate"
-from
-  "album"
-  left join (
-    select
-      "album_asset"."albumId" as "albumId",
-      count("album_asset"."assetId")::int as "assetCount",
-      min(
-        ("asset"."localDateTime" AT TIME ZONE 'UTC'::text)::date
-      ) as "startDate",
-      max(
-        ("asset"."localDateTime" AT TIME ZONE 'UTC'::text)::date
-      ) as "endDate"
-    from
-      "album_asset"
-      inner join "asset" on "asset"."id" = "album_asset"."assetId"
-    where
-      "asset"."deletedAt" is null
-    group by
-      "album_asset"."albumId"
-  ) as "metadata" on "metadata"."albumId" = "album"."id"
-where
-  exists (
-    select
-    from
-      "album_user"
-    where
-      "album_user"."albumId" = "album"."id"
-      and "album_user"."userId" = $1
-      and "album_user"."role" = $2
-  )
-  and "album"."deletedAt" is null
-
--- AlbumRepository.getOwnedAlbumIdsForAssets
-select
-  "album_asset"."assetId" as "assetId",
-  array_agg("album_asset"."albumId") as "albumIds"
-from
-  "album_asset"
-  inner join "album" on "album"."id" = "album_asset"."albumId"
-where
-  exists (
-    select
-    from
-      "album_user"
-    where
-      "album_user"."albumId" = "album"."id"
-      and "album_user"."role" = $1
-      and "album_user"."userId" = $2
-  )
-  and "album"."deletedAt" is null
-  and "album_asset"."assetId" in ($3)
-group by
-  "album_asset"."assetId"
-
--- AlbumRepository.getSharedNames
-select
-  "album"."id",
-  "album"."albumName",
-  "album"."albumThumbnailAssetId",
-  coalesce("metadata"."assetCount", 0)::int as "assetCount",
-  "metadata"."startDate" as "startDate",
-  "metadata"."endDate" as "endDate"
-from
-  "album"
-  left join (
-    select
-      "album_asset"."albumId" as "albumId",
-      count("album_asset"."assetId")::int as "assetCount",
-      min(
-        ("asset"."localDateTime" AT TIME ZONE 'UTC'::text)::date
-      ) as "startDate",
-      max(
-        ("asset"."localDateTime" AT TIME ZONE 'UTC'::text)::date
-      ) as "endDate"
-    from
-      "album_asset"
-      inner join "asset" on "asset"."id" = "album_asset"."assetId"
-    where
-      "asset"."deletedAt" is null
-    group by
-      "album_asset"."albumId"
-  ) as "metadata" on "metadata"."albumId" = "album"."id"
-where
-  (
-    exists (
-      select
-      from
-        "album_user"
-      where
-        "album_user"."albumId" = "album"."id"
-        and "album_user"."userId" = $1
-    )
-    or exists (
-      select
-      from
-        "shared_link"
-      where
-        "shared_link"."albumId" = "album"."id"
-        and "shared_link"."userId" = $2
-    )
-  )
-  and "album"."deletedAt" is null
-
 -- AlbumRepository.getAllIds
 select
   "album"."id"
@@ -523,22 +434,6 @@ from
   ) as "dummy"
 on conflict do nothing
 rollback
-
--- AlbumRepository.getContributedAssetIds
-select
-  "album_space_asset"."assetId"
-from
-  "album_space_asset"
-where
-  "album_space_asset"."albumId" = $1
-  and "album_space_asset"."assetId" in ($2)
-
--- AlbumRepository.addContributedAssets
-insert into
-  "album_space_asset" ("albumId", "assetId", "spaceId", "addedById")
-values
-  ($1, $2, $3, $4)
-on conflict do nothing
 
 -- AlbumRepository.create
 with
@@ -614,27 +509,7 @@ select
           "album_user"."role",
           "user"."name" asc
       ) as agg
-  ) as "albumUsers",
-  (
-    select
-      json_agg("asset") as "assets"
-    from
-      (
-        select
-          "asset".*,
-          "asset_exif" as "exifInfo"
-        from
-          "asset"
-          left join "asset_exif" on "asset"."id" = "asset_exif"."assetId"
-          inner join "album_asset" on "album_asset"."assetId" = "asset"."id"
-        where
-          "album_asset"."albumId" = "album"."id"
-          and "asset"."deletedAt" is null
-          and "asset"."visibility" in ('archive', 'timeline')
-        order by
-          "asset"."fileCreatedAt" desc
-      ) as "asset"
-  ) as "assets"
+  ) as "albumUsers"
 from
   "album"
 

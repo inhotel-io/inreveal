@@ -1,10 +1,15 @@
 <script lang="ts">
-  import { initInput } from '$lib/actions/focus';
-  import { maximumLengthSearchPeople, timeBeforeShowLoadingSpinner } from '$lib/constants';
-  import SearchBar from '$lib/elements/SearchBar.svelte';
-  import { handleError } from '$lib/utils/handle-error';
-  import { searchNameLocal } from '$lib/utils/person';
-  import { searchPerson, type PersonResponseDto } from '@immich/sdk';
+  import { initInput } from '#lib/actions/focus.ts';
+  import { maximumLengthSearchPeople, timeBeforeShowLoadingSpinner } from '#lib/constants.ts';
+  import SearchBar from '#lib/elements/SearchBar.svelte';
+  import { isPeopleSearchComplete, searchPersonAfterPause } from '#lib/gallery/people/people-search-request.ts';
+  import { queryClient } from '#lib/queries/client.ts';
+  import { QueryKeys } from '#lib/queries/query-keys.ts';
+  import { handleError } from '#lib/utils/handle-error.ts';
+  import { searchNameLocal } from '#lib/utils/person.ts';
+  import { type PersonResponseDto } from '@immich/sdk';
+  import { isCancelledError } from '@tanstack/svelte-query';
+  import { onDestroy } from 'svelte';
   import { t } from 'svelte-i18n';
 
   let searchedPeople: PersonResponseDto[] = [];
@@ -23,15 +28,16 @@
   };
 
   const cancelPreviousRequest = () => {
-    if (abortController) {
-      abortController.abort();
-      abortController = null;
-    }
+    abortController?.abort();
+    abortController = null;
+    void queryClient.cancelQueries({ queryKey: QueryKeys.searchPerson() });
     if (timeout) {
       clearTimeout(timeout);
       timeout = null;
     }
+    showLoadingSpinner = false;
   };
+  onDestroy(cancelPreviousRequest);
 
   interface Props {
     searchName: string;
@@ -48,7 +54,7 @@
 
   let {
     searchName = $bindable(),
-    // eslint-disable-next-line no-useless-assignment
+
     searchedPeopleLocal = $bindable(),
     type,
     numberPeopleToSearch = maximumLengthSearchPeople,
@@ -75,7 +81,7 @@
     if (
       !force &&
       searchedPeople.length > 0 &&
-      searchedPeople.length < maximumLengthSearchPeople &&
+      isPeopleSearchComplete(searchedPeople.length, withSharedSpaces) &&
       searchName.startsWith(searchWord)
     ) {
       search();
@@ -85,18 +91,18 @@
     abortController = new AbortController();
     timeout = setTimeout(() => (showLoadingSpinner = true), timeBeforeShowLoadingSpinner);
     try {
-      const data = await searchPerson(
-        { name: searchName, ...(withSharedSpaces && { withSharedSpaces }) },
-        { signal: abortController?.signal },
+      searchedPeople = await searchPersonAfterPause(
+        { name: searchName, withSharedSpaces },
+        { signal: abortController.signal, immediate: force },
       );
-      searchedPeople = data;
       searchWord = searchName;
     } catch (error) {
-      handleError(error, $t('errors.cant_search_people'));
+      if (!isCancelledError(error)) {
+        handleError(error, $t('errors.cant_search_people'));
+      }
     } finally {
       clearTimeout(timeout);
       timeout = null;
-      abortController = null;
       showLoadingSpinner = false;
       search();
     }
@@ -109,7 +115,7 @@
     {showLoadingSpinner}
     {placeholder}
     onReset={handleReset}
-    onSearch={({ force }) => searchPeople(force ?? false)}
+    onSearch={({ force = false }) => searchPeople(force)}
   />
 {:else}
   <input
@@ -118,6 +124,6 @@
     {placeholder}
     bind:value={searchName}
     oninput={() => searchPeople(false)}
-    use:initInput
+    {@attach initInput}
   />
 {/if}

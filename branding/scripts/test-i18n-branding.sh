@@ -53,8 +53,12 @@ done < <(jq -r '.upstream.author_names[]' "$CONFIG")
 # Mirror the whole i18n/ tree into a temp REPO_ROOT and patch the mirror.
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/i18n"
+mkdir -p "$TMP/i18n/gallery"
 cp "$REPO"/i18n/*.json "$TMP/i18n/"
+cp "$REPO"/i18n/gallery/*.json "$REPO"/i18n/gallery/overrides.txt "$REPO"/i18n/gallery/merge.mjs "$TMP/i18n/gallery/"
+# The unbranded bundle (upstream plus the Gallery overlay), for the assertions about source text.
+SRC="$TMP/source"
+node "$REPO/i18n/gallery/merge.mjs" --out "$SRC"
 
 REPO_ROOT="$TMP" patch_i18n >/dev/null
 
@@ -81,10 +85,10 @@ branded_at() { # <lang> <dotpath> <description>  — present, carries $NAME, no 
   if [[ -z "$got" ]]; then
     echo "  FAIL: $3 — ${1}.json[$2] is ABSENT (expected branded value)"
     fails=$((fails + 1))
-  elif echo "$got" | grep -q "$UPSTREAM_NAME"; then
+  elif grep -q "$UPSTREAM_NAME" <<<"$got"; then
     echo "  FAIL: $3 — ${1}.json[$2] still contains '$UPSTREAM_NAME': '$got'"
     fails=$((fails + 1))
-  elif ! echo "$got" | grep -qF "$NAME"; then
+  elif ! grep -qF "$NAME" <<<"$got"; then
     echo "  FAIL: $3 — ${1}.json[$2] is not branded with '$NAME': '$got'"
     fails=$((fails + 1))
   else
@@ -122,13 +126,13 @@ d844=$(val_at de delete_dialog_alert_local_non_backed_up)
 if [[ -z "$d844" ]]; then
   echo "  FAIL: de delete_dialog_alert_local_non_backed_up is ABSENT (regressed to en fallback)"
   fails=$((fails + 1))
-elif echo "$d844" | grep -q "$UPSTREAM_NAME"; then
+elif grep -q "$UPSTREAM_NAME" <<<"$d844"; then
   echo "  FAIL: de delete_dialog_alert_local_non_backed_up still names '$UPSTREAM_NAME': '$d844'"
   fails=$((fails + 1))
-elif ! echo "$d844" | grep -qF "$NAME"; then
+elif ! grep -qF "$NAME" <<<"$d844"; then
   echo "  FAIL: de delete_dialog_alert_local_non_backed_up is not branded '$NAME': '$d844'"
   fails=$((fails + 1))
-elif ! echo "$d844" | grep -q "gesichert"; then
+elif ! grep -q "gesichert" <<<"$d844"; then
   echo "  FAIL: de delete_dialog_alert_local_non_backed_up is no longer German: '$d844'"
   fails=$((fails + 1))
 else
@@ -165,10 +169,10 @@ branded_at fr admin.maintenance_settings_description 'fr keeps admin.maintenance
 echo "asset_offline_description branded at BOTH nesting levels (issue #743):"
 branded_at en admin.asset_offline_description 'en admin.asset_offline_description branded under .admin'
 top_offline=$(val_at en asset_offline_description)
-if echo "$top_offline" | grep -q "$UPSTREAM_NAME"; then
+if grep -q "$UPSTREAM_NAME" <<<"$top_offline"; then
   echo "  FAIL: en top-level asset_offline_description still contains '$UPSTREAM_NAME': '$top_offline'"
   fails=$((fails + 1))
-elif ! echo "$top_offline" | grep -q "administrator"; then
+elif ! grep -q "administrator" <<<"$top_offline"; then
   echo "  FAIL: en top-level asset_offline_description lost its user-facing text (got the admin text?): '$top_offline'"
   fails=$((fails + 1))
 else
@@ -233,7 +237,7 @@ fi
 # One per substitution class, so a failure says which kind broke.
 eq ru version_announcement_closing "Твой друг Pierre"      'ru sign-off: Cyrillic transliteration swapped, sentence intact'
 eq ko version_announcement_closing "당신의 친구, Pierre"     'ko sign-off: subject particle consumed with the name (Alex가)'
-eq lv version_announcement_closing "Tavs draugs, Pierre"   'lv sign-off: declined Latin form swapped (Alekss)'
+eq lv version_announcement_closing "Jūsu draugs Pierre"    'lv sign-off: declined Latin form swapped (Alekss)'
 eq th version_announcement_closing "เพื่อนของคุณ Pierre"      'th sign-off: Thai transliteration swapped'
 eq ja version_announcement_closing "あなたの友人、Pierre"     'ja sign-off: bare Latin name in a CJK sentence'
 eq af version_announcement_closing "Jou vriend, Pierre"    'af sign-off: override fixes upstream half-English "Jou friend"'
@@ -250,7 +254,7 @@ for locale_file in "$TMP"/i18n/*.json; do
   sign=$(val_at "$lang" version_announcement_closing)
   [[ -z "$sign" ]] && continue
   signoff_seen=$((signoff_seen + 1))
-  if ! printf '%s' "$sign" | grep -qF "$AUTHOR_NAME"; then
+  if ! grep -qF "$AUTHOR_NAME" <<<"$sign"; then
     echo "  FAIL: ${lang} sign-off does not name '$AUTHOR_NAME': '$sign' — add its spelling to .upstream.author_names"
     signoff_gaps=$((signoff_gaps + 1))
   fi
@@ -356,7 +360,7 @@ FORK_VOICE_KEYS=(
 # exception — the fork edited i18n/en.json in place (commit 4adfd17eafb) so source
 # and override already agree, and no derivation can see it.
 echo "FORK_VOICE_KEYS covers every override that changed the meaning:"
-derived=$(jq -n --slurpfile s "$REPO/i18n/en.json" --slurpfile o "$REPO/branding/i18n/overrides-en.json" -r '
+derived=$(jq -n --slurpfile s "$SRC/en.json" --slurpfile o "$REPO/branding/i18n/overrides-en.json" -r '
   [$o[0] | paths(scalars)] as $ps
   | [ $ps[] | . as $p | ($s[0] | getpath($p)) as $u | ($o[0] | getpath($p)) as $f
       | select($u != null and ($u | type) == "string")
@@ -365,7 +369,7 @@ derived=$(jq -n --slurpfile s "$REPO/i18n/en.json" --slurpfile o "$REPO/branding
 missing_from_list=0
 while IFS= read -r d; do
   [[ -z "$d" ]] && continue
-  if ! printf '%s\n' "${FORK_VOICE_KEYS[@]}" | grep -qxF "$d"; then
+  if ! grep -qxF "$d" < <(printf '%s\n' "${FORK_VOICE_KEYS[@]}"); then
     echo "  FAIL: '$d' changes meaning vs i18n/en.json but is not in FORK_VOICE_KEYS — add it, and translate it in ${SHIPPED_LOCALES[*]}"
     missing_from_list=$((missing_from_list + 1))
   fi
@@ -398,7 +402,7 @@ echo "The reported strings, in every shipped locale:"
 for lang in "${SHIPPED_LOCALES[@]}"; do
   cta=$(val_at "$lang" "$KEY")
   sign=$(val_at "$lang" version_announcement_closing)
-  if echo "$sign" | grep -qiE 'alex|aleks'; then
+  if grep -qiE 'alex|aleks' <<<"$sign"; then
     echo "  FAIL: ${lang} release sign-off still names upstream's author: '$sign'"
     fails=$((fails + 1))
   elif [[ "$cta" == "$(jq -r --arg k "$KEY" '.[$k] // ""' "$REPO/branding/i18n/overrides-${lang}.json")" && -n "$cta" ]]; then
@@ -419,7 +423,7 @@ echo "No locale offers to sell the fork (CTA keys, all locales):"
 CTA_KEYS=(buy purchase_button_buy_immich)
 cta_gaps=0
 cta_checked=0
-for locale_src in "$REPO"/i18n/*.json; do
+for locale_src in "$SRC"/*.json; do
   lang=$(basename "$locale_src" .json)
   [[ "$lang" == "en" ]] && continue
   for cta_key in "${CTA_KEYS[@]}"; do
@@ -478,6 +482,39 @@ if [[ $lower_leaks -eq 0 ]]; then
   echo "  ok:   0 lowercase leaks across ${#lower_locales[@]} locales"
 else
   fails=$((fails + lower_leaks))
+fi
+
+# Hungarian has two forms of "the", chosen by the next sound ("az Immich", but "a Noodle Gallery"), and endings that
+# depend on the word they follow ("Immich-et", but "Noodle Galleryt"). Swapping the name alone gets both wrong.
+echo "Hungarian grammar follows the new name:"
+hungarian() { # <translation with the new name put in> <expected>
+  local file got
+  file="$TMP/hungarian.json"
+  jq -n --arg text "$1" '{ nested: { text: $text } }' > "$file"
+  fix_hungarian_grammar "$file"
+  got=$(jq -r '.nested.text' "$file")
+  if [[ "$got" == "$2" ]]; then
+    echo "  ok:   $got"
+  else
+    echo "  FAIL: '$1' became '$got' (expected '$2')"
+    fails=$((fails + 1))
+  fi
+}
+hungarian "Az $NAME új, az $NAME régi" "A $NAME új, a $NAME régi"
+hungarian "Indítsd újra az $NAME-et az $NAME-ben" "Indítsd újra a ${NAME}t a ${NAME}ben"
+hungarian "már az $NAME-en kívül, az $NAME-csel" "már a ${NAME}n kívül, a ${NAME}vel"
+hungarian "Az $NAME-ről, $NAME-nek, $NAME-be" "A ${NAME}ről, ${NAME}nek, ${NAME}be"
+# A compound keeps its hyphen, and an "az" that belongs to another word stays.
+hungarian "az $NAME-szerveren, $NAME-beállítások" "a $NAME-szerveren, $NAME-beállítások"
+hungarian "az új $NAME, igaz $NAME" "az új $NAME, igaz $NAME"
+eq hu about "A ${NAME}ről" 'hu about page is titled with the right article and ending'
+wrong_hungarian=$(jq -r --arg name "$NAME" '.. | strings | select(test("(?<![[:alpha:]])[Aa]z \\Q\($name)\\E|\\Q\($name)\\E-(et|en|csel|be|ben|ből|re|ről|nek)(?![[:alpha:]])"))' "$TMP/i18n/hu.json")
+if [[ -z "$wrong_hungarian" ]]; then
+  echo "  ok:   no Hungarian string has the old name's article or ending"
+else
+  echo "  FAIL: Hungarian strings with the old name's article or ending:"
+  while IFS= read -r text; do echo "        $text"; done <<<"$wrong_hungarian"
+  fails=$((fails + 1))
 fi
 
 echo "Unrelated localized strings are preserved (no collateral damage):"

@@ -5,7 +5,7 @@ import 'package:immich_mobile/domain/models/album/album.model.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/collection_target.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
-import 'package:immich_mobile/extensions/translate_extensions.dart';
+import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/presentation/widgets/album/album_selector.widget.dart';
 import 'package:immich_mobile/presentation/widgets/collection/space_collection_section.widget.dart';
 import 'package:immich_mobile/providers/infrastructure/action.provider.dart';
@@ -55,10 +55,14 @@ class _CollectionPickerState extends ConsumerState<CollectionPicker> {
   String _searchQuery = '';
 
   Future<void> _addToAlbum(RemoteAlbum album) async {
-    if (_isBusy) return;
+    if (_isBusy) {
+      return;
+    }
     setState(() => _isBusy = true);
     final result = await ref.read(actionProvider.notifier).addToAlbum(widget.source, album);
-    if (!mounted) return;
+    if (!mounted) {
+      return;
+    }
     setState(() => _isBusy = false);
 
     if (!result.success) {
@@ -69,7 +73,7 @@ class _CollectionPickerState extends ConsumerState<CollectionPicker> {
       // Nothing landed and the server said why — "already in this album" would be a lie.
       ImmichToast.show(
         context: context,
-        msg: 'assets_cannot_be_added_to_album_count'.t(context: context, args: {'count': result.failedCount}),
+        msg: context.t.assets_cannot_be_added_to_album_count(count: result.failedCount),
         toastType: ToastType.error,
       );
       return;
@@ -77,19 +81,21 @@ class _CollectionPickerState extends ConsumerState<CollectionPicker> {
     ImmichToast.show(
       context: context,
       msg: result.count == 0
-          ? 'add_to_album_bottom_sheet_already_exists'.t(context: context, args: {'album': album.name})
-          : 'add_to_album_bottom_sheet_added'.t(context: context, args: {'album': album.name}),
+          ? context.t.add_to_album_bottom_sheet_already_exists(album: album.name)
+          : context.t.add_to_album_bottom_sheet_added(album: album.name),
     );
     widget.onCompleted?.call();
   }
 
   Future<void> _addToTarget(CollectionTarget target) async {
-    if (_isBusy) return;
+    if (_isBusy) {
+      return;
+    }
     setState(() => _isBusy = true);
 
     final notifier = ref.read(actionProvider.notifier);
     final ActionResult result;
-    final String? successMessage;
+    final _PickerSuccess? successMessage;
     switch (target) {
       case AlbumTarget(:final album):
         result = await notifier.addToAlbum(widget.source, album);
@@ -97,14 +103,16 @@ class _CollectionPickerState extends ConsumerState<CollectionPicker> {
       case SpacePoolTarget(:final space):
         result = await notifier.addToSpace(widget.source, space);
         // The pool endpoint is 204 with no body, so this count is the request length.
-        successMessage = 'added_to_space_count';
+        successMessage = _PickerSuccess.addedToSpace;
       case SpaceAlbumTarget(:final spaceId, :final album):
         result = await notifier.addToSpaceAlbum(widget.source, spaceId, album);
         // This one IS the server's count, so duplicates are already excluded.
-        successMessage = 'space_album_add_photos_success';
+        successMessage = _PickerSuccess.addedToSpaceAlbum;
     }
 
-    if (!mounted) return;
+    if (!mounted) {
+      return;
+    }
     setState(() => _isBusy = false);
 
     if (!result.success) {
@@ -112,21 +120,22 @@ class _CollectionPickerState extends ConsumerState<CollectionPicker> {
       return;
     }
     if (successMessage != null) {
-      ImmichToast.show(
-        context: context,
-        msg: successMessage.t(context: context, args: {'count': result.count.toString()}),
-        toastType: ToastType.success,
-      );
+      // Resolve through the generated accessors, NOT `'key'.tr(namedArgs:)`. Both keys are ICU
+      // plurals, and easy_localization's `tr` only does a literal `{count}` replaceAll — it neither
+      // selects a plural form nor substitutes anything inside `{count, plural, ...}`, so the raw ICU
+      // source string was being shown to the user. The fork's own `.t(...)` helper ran MessageFormat;
+      // the accessors do the same.
+      final message = switch (successMessage) {
+        _PickerSuccess.addedToSpace => context.t.added_to_space_count(count: result.count),
+        _PickerSuccess.addedToSpaceAlbum => context.t.space_album_add_photos_success(count: result.count),
+      };
+      ImmichToast.show(context: context, msg: message, toastType: ToastType.success);
     }
     widget.onCompleted?.call();
   }
 
   void _toastError() {
-    ImmichToast.show(
-      context: context,
-      msg: 'scaffold_body_error_occurred'.t(context: context),
-      toastType: ToastType.error,
-    );
+    ImmichToast.show(context: context, msg: context.t.scaffold_body_error_occurred, toastType: ToastType.error);
   }
 
   @override
@@ -137,7 +146,7 @@ class _CollectionPickerState extends ConsumerState<CollectionPicker> {
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
           sliver: SliverToBoxAdapter(
             child: Text(
-              'add_to_album_or_space'.t(context: context),
+              context.t.add_to_album_or_space,
               key: const Key('collection-picker-header'),
               style: context.textTheme.titleSmall,
             ),
@@ -147,7 +156,7 @@ class _CollectionPickerState extends ConsumerState<CollectionPicker> {
           onAlbumSelected: _addToAlbum,
           onKeyboardExpanded: widget.onKeyboardExpanded,
           onSearchChanged: (query) => setState(() => _searchQuery = query),
-          searchHint: 'search_albums_and_spaces'.t(context: context),
+          searchHint: context.t.search_albums_and_spaces,
           // A viewer-role album is a dead target: the server rejects the whole request on the
           // album id, so the sheet could only report a generic error.
           writableOnly: true,
@@ -163,7 +172,7 @@ class _CollectionPickerState extends ConsumerState<CollectionPicker> {
               footer: Padding(
                 key: const Key('collection-picker-albums-header'),
                 padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-                child: Text('albums'.t(context: context), style: context.textTheme.labelLarge),
+                child: Text(context.t.albums, style: context.textTheme.labelLarge),
               ),
             ),
           ),
@@ -172,3 +181,9 @@ class _CollectionPickerState extends ConsumerState<CollectionPicker> {
     );
   }
 }
+
+// Which success toast to show once the picker's target completes. Deliberately not the i18n key as
+// a String: both messages are ICU plurals, which must go through the generated accessors rather
+// than `'key'.tr(namedArgs:)` (that path does a literal `{count}` replaceAll and cannot handle
+// `{count, plural, ...}` at all).
+enum _PickerSuccess { addedToSpace, addedToSpaceAlbum }

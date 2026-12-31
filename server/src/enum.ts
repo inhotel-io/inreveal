@@ -1,9 +1,20 @@
 import { WorkflowTrigger } from '@immich/plugin-sdk';
 import z from 'zod';
+import { asIntegerEnum } from 'src/utils/helpers.js';
+
+export * from 'src/gallery/enum.js';
 
 export enum AuthType {
   Password = 'password',
   OAuth = 'oauth',
+  Passkey = 'passkey',
+  Code = 'code',
+}
+
+export enum AuthChallengeType {
+  PasskeyRegistration = 'PasskeyRegistration',
+  PasskeyAuthentication = 'PasskeyAuthentication',
+  AppLogin = 'AppLogin',
 }
 
 export enum ImmichCookie {
@@ -26,6 +37,7 @@ export enum ImmichHeader {
   CorrelationId = 'X-Correlation-ID',
   HlsInitSegment = 'x-immich-hls-msn',
   HlsPosition = 'x-immich-hls-pos',
+  AssetData = 'x-immich-asset-data',
 }
 
 export enum ImmichQuery {
@@ -52,15 +64,15 @@ export enum ChecksumAlgorithm {
 }
 
 export enum AssetFileType {
-  /**
-   * An full/large-size image extracted/converted from RAW photos
-   */
+  /** An full/large-size image extracted/converted from RAW photos */
   FullSize = 'fullsize',
   Preview = 'preview',
   Thumbnail = 'thumbnail',
   Sidecar = 'sidecar',
   EncodedVideo = 'encoded_video',
 }
+
+export const AssetFileTypeSchema = z.enum(AssetFileType).describe('Type of file').meta({ id: 'AssetFileType' });
 
 export enum AlbumUserRole {
   Editor = 'editor',
@@ -69,29 +81,6 @@ export enum AlbumUserRole {
 }
 
 export const AlbumUserRoleSchema = z.enum(AlbumUserRole).describe('Album user role').meta({ id: 'AlbumUserRole' });
-
-export enum SharedSpaceRole {
-  Owner = 'owner',
-  Editor = 'editor',
-  Viewer = 'viewer',
-}
-
-export enum SharedSpaceActivityType {
-  AssetAdd = 'asset_add',
-  AssetRemove = 'asset_remove',
-  MemberJoin = 'member_join',
-  MemberLeave = 'member_leave',
-  MemberRemove = 'member_remove',
-  MemberRoleChange = 'member_role_change',
-  CoverChange = 'cover_change',
-  SpaceRename = 'space_rename',
-  SpaceColorChange = 'space_color_change',
-  PersonUpdate = 'person_update',
-  PersonDelete = 'person_delete',
-  PersonMerge = 'person_merge',
-  AlbumLink = 'album_link',
-  AlbumUnlink = 'album_unlink',
-}
 
 export enum AssetOrder {
   Asc = 'asc',
@@ -107,25 +96,33 @@ export enum AssetOrderBy {
 
 export const AssetOrderBySchema = z.enum(AssetOrderBy).describe('Asset sorting property').meta({ id: 'AssetOrderBy' });
 
-export enum TimeBucketSize {
-  Year = 'year',
-  Month = 'month',
-  Day = 'day',
-}
-
-export const TimeBucketSizeSchema = z
-  .enum(TimeBucketSize)
-  .describe('Timeline bucket granularity')
-  .meta({ id: 'TimeBucketSize' });
-
 export enum MemoryType {
   /** pictures taken on this day X years ago */
   OnThisDay = 'on_this_day',
+
+  /** pictures of a person, shown leading up to their birthday */
+  Birthday = 'birthday',
   /** server-defined rule memory */
   Rule = 'rule',
 }
 
 export const MemoryTypeSchema = z.enum(MemoryType).describe('Memory type').meta({ id: 'MemoryType' });
+
+export enum SharingDirection {
+  SharedBy = 'shared-by',
+  SharedWith = 'shared-with',
+}
+
+export const SharingDirectionSchema = z
+  .enum(SharingDirection)
+  .describe('Sharing direction')
+  .meta({ id: 'SharingDirection' });
+
+// TODO(v4) replace with SharingDirection
+export const PartnerDirectionSchema = z
+  .enum(SharingDirection)
+  .describe('Partner direction')
+  .meta({ id: 'PartnerDirection' });
 
 export enum AssetOrderWithRandom {
   // Include existing values
@@ -153,6 +150,7 @@ export enum Permission {
   ApiKeyRead = 'apiKey.read',
   ApiKeyUpdate = 'apiKey.update',
   ApiKeyDelete = 'apiKey.delete',
+  ApiKeyRotate = 'apiKey.rotate',
 
   // ASSET_CREATE = 'asset.create',
   AssetRead = 'asset.read',
@@ -165,6 +163,10 @@ export enum Permission {
   AssetUpload = 'asset.upload',
   AssetCopy = 'asset.copy',
   AssetDerive = 'asset.derive',
+
+  AssetFileRead = 'assetFile.read',
+  AssetFileDelete = 'assetFile.delete',
+  AssetFileDownload = 'assetFile.download',
 
   AssetEditGet = 'asset.edit.get',
   AssetEditCreate = 'asset.edit.create',
@@ -196,8 +198,23 @@ export enum Permission {
   BackupUpload = 'backup.upload',
   BackupDelete = 'backup.delete',
 
+  ClusterGroupRead = 'clusterGroup.read',
+  ClusterGroupLeave = 'clusterGroup.leave',
+  ClusterGroupAdmin = 'clusterGroup.admin',
+  ClusterGroupRequestCreate = 'clusterGroupRequest.create',
+  ClusterGroupRequestRead = 'clusterGroupRequest.read',
+  ClusterGroupRequestDelete = 'clusterGroupRequest.delete',
+
+  AdminConfigRead = 'adminConfig.read',
+  AdminConfigUpdate = 'adminConfig.update',
+
+  UserConfigRead = 'userConfig.read',
+
   DuplicateRead = 'duplicate.read',
   DuplicateDelete = 'duplicate.delete',
+
+  CleanupRead = 'cleanup.read',
+  CleanupUpdate = 'cleanup.update',
 
   FaceCreate = 'face.create',
   FaceRead = 'face.read',
@@ -242,30 +259,9 @@ export enum Permission {
   PartnerUpdate = 'partner.update',
   PartnerDelete = 'partner.delete',
 
-  SharedSpaceCreate = 'sharedSpace.create',
-  SharedSpaceRead = 'sharedSpace.read',
-  SharedSpaceUpdate = 'sharedSpace.update',
-  SharedSpaceDelete = 'sharedSpace.delete',
-
-  SharedSpaceMemberCreate = 'sharedSpaceMember.create',
-  SharedSpaceMemberUpdate = 'sharedSpaceMember.update',
-  SharedSpaceMemberDelete = 'sharedSpaceMember.delete',
-
-  SharedSpaceAssetCreate = 'sharedSpaceAsset.create',
-  SharedSpaceAssetRead = 'sharedSpaceAsset.read',
-  SharedSpaceAssetDelete = 'sharedSpaceAsset.delete',
-
-  SharedSpaceLibraryCreate = 'sharedSpaceLibrary.create',
-  SharedSpaceLibraryDelete = 'sharedSpaceLibrary.delete',
-
-  SharedSpaceAlbumCreate = 'sharedSpaceAlbum.create',
-  SharedSpaceAlbumUpdate = 'sharedSpaceAlbum.update',
-  SharedSpaceAlbumDelete = 'sharedSpaceAlbum.delete',
-
-  UserGroupCreate = 'userGroup.create',
-  UserGroupRead = 'userGroup.read',
-  UserGroupUpdate = 'userGroup.update',
-  UserGroupDelete = 'userGroup.delete',
+  PasskeyRead = 'passkey.read',
+  PasskeyUpdate = 'passkey.update',
+  PasskeyDelete = 'passkey.delete',
 
   PersonCreate = 'person.create',
   PersonRead = 'person.read',
@@ -359,6 +355,7 @@ export enum Permission {
   WorkflowRead = 'workflow.read',
   WorkflowUpdate = 'workflow.update',
   WorkflowDelete = 'workflow.delete',
+  WorkflowLogs = 'workflow.logs',
 
   AdminUserCreate = 'adminUser.create',
   AdminUserRead = 'adminUser.read',
@@ -368,15 +365,44 @@ export enum Permission {
   AdminSessionRead = 'adminSession.read',
 
   AdminAuthUnlinkAll = 'adminAuth.unlinkAll',
+
+  // Gallery fork permissions, kept last so upstream additions above never collide with them
+  SharedSpaceCreate = 'sharedSpace.create',
+  SharedSpaceRead = 'sharedSpace.read',
+  SharedSpaceUpdate = 'sharedSpace.update',
+  SharedSpaceDelete = 'sharedSpace.delete',
+
+  SharedSpaceMemberCreate = 'sharedSpaceMember.create',
+  SharedSpaceMemberUpdate = 'sharedSpaceMember.update',
+  SharedSpaceMemberDelete = 'sharedSpaceMember.delete',
+
+  SharedSpaceAssetCreate = 'sharedSpaceAsset.create',
+  SharedSpaceAssetRead = 'sharedSpaceAsset.read',
+  SharedSpaceAssetDelete = 'sharedSpaceAsset.delete',
+
+  SharedSpaceLibraryCreate = 'sharedSpaceLibrary.create',
+  SharedSpaceLibraryDelete = 'sharedSpaceLibrary.delete',
+
+  SharedSpaceAlbumCreate = 'sharedSpaceAlbum.create',
+  SharedSpaceAlbumUpdate = 'sharedSpaceAlbum.update',
+  SharedSpaceAlbumDelete = 'sharedSpaceAlbum.delete',
+  SharedSpaceAlbumFolderCreate = 'sharedSpaceAlbumFolder.create',
+  SharedSpaceAlbumFolderUpdate = 'sharedSpaceAlbumFolder.update',
+  SharedSpaceAlbumFolderDelete = 'sharedSpaceAlbumFolder.delete',
+
+  UserGroupCreate = 'userGroup.create',
+  UserGroupRead = 'userGroup.read',
+  UserGroupUpdate = 'userGroup.update',
+  UserGroupDelete = 'userGroup.delete',
 }
 
 export enum SharedLinkType {
   Album = 'ALBUM',
 
   /**
-   * Individual asset
-   * or group of assets that are not in an album
-   */
+  Individual asset
+  or group of assets that are not in an album
+  */
   Individual = 'INDIVIDUAL',
 }
 
@@ -393,6 +419,18 @@ export enum StorageFolder {
 
 export const StorageFolderSchema = z.enum(StorageFolder).describe('Storage folder').meta({ id: 'StorageFolder' });
 
+export enum ConfigSource {
+  Default = 'default',
+  Database = 'database',
+  File = 'file',
+  Env = 'env',
+}
+
+export const ConfigSourceSchema = z
+  .enum(ConfigSource)
+  .describe('Where a configuration value comes from')
+  .meta({ id: 'ConfigSource' });
+
 export enum SystemMetadataKey {
   MediaLocation = 'MediaLocation',
   ReverseGeocodingState = 'reverse-geocoding-state',
@@ -400,15 +438,19 @@ export enum SystemMetadataKey {
   MemoriesState = 'memories-state',
   AdminOnboarding = 'admin-onboarding',
   MaintenanceMode = 'maintenance-mode',
+  Setup = 'setup',
   SystemConfig = 'system-config',
   SystemFlags = 'system-flags',
   VersionCheckState = 'version-check-state',
   License = 'license',
   IntegrityChecksumCheckpoint = 'integrity-checksum-checkpoint',
+  PetRecognitionState = 'pet-recognition-state',
   ClassificationConfigState = 'classification-config-state',
   SharedSpaceFaceJobCleanupState = 'shared-space-face-job-cleanup-state',
   FaceSuggestionDefaultOnState = 'face-suggestion-default-on-state',
   PersonSuggestionScanJobCleanupState = 'person-suggestion-scan-job-cleanup-state',
+  SpacePersonMetadataRestoreState = 'space-person-metadata-restore-state',
+  StorageTemplateS3State = 'storage-template-s3-state',
 }
 
 export enum UserMetadataKey {
@@ -444,6 +486,16 @@ export const UserAvatarColorSchema = z
   .describe('User avatar color')
   .meta({ id: 'UserAvatarColor' });
 
+export enum PersonUpdateStrategy {
+  Self = 'self',
+  Everyone = 'everyone',
+}
+
+export const PersonUpdateStrategySchema = z
+  .enum(PersonUpdateStrategy)
+  .describe('Which person records to update when editing a person')
+  .meta({ id: 'PersonUpdateStrategy' });
+
 export enum UserStatus {
   Active = 'active',
   Removing = 'removing',
@@ -456,6 +508,13 @@ export enum AssetStatus {
   Active = 'active',
   Trashed = 'trashed',
   Deleted = 'deleted',
+}
+
+export enum LibraryChange {
+  Import = 'import',
+  Offline = 'offline',
+  Online = 'online',
+  Refresh = 'refresh',
 }
 
 export enum SourceType {
@@ -619,23 +678,20 @@ export const ColorspaceSchema = z.enum(Colorspace).describe('Colorspace').meta({
 
 export enum ImageFormat {
   Jpeg = 'jpeg',
+  Jxl = 'jxl',
   Webp = 'webp',
 }
 
 export const ImageFormatSchema = z.enum(ImageFormat).describe('Image format').meta({ id: 'ImageFormat' });
 
-// Gallery-fork: where a derived image preset takes its crop from when the source aspect ratio
-// differs from the preset's. Maps 1:1 onto sharp's `position` strategies for `fit: 'cover'`.
-export enum ImagePresetPosition {
-  Center = 'center',
-  Attention = 'attention',
-  Entropy = 'entropy',
+export enum ImageEffort {
+  Low = 'low',
+  Medium = 'medium',
+  High = 'high',
+  Max = 'max',
 }
 
-export const ImagePresetPositionSchema = z
-  .enum(ImagePresetPosition)
-  .describe('Crop position for derived image presets')
-  .meta({ id: 'ImagePresetPosition' });
+export const ImageEffortSchema = z.enum(ImageEffort).describe('Image effort').meta({ id: 'ImageEffort' });
 
 export enum RawExtractedFormat {
   Jpeg = 'jpeg',
@@ -665,6 +721,7 @@ export enum ApiCustomExtension {
   AdminOnly = 'x-immich-admin-only',
   History = 'x-immich-history',
   State = 'x-immich-state',
+  Required = 'x-immich-required',
 }
 
 export enum MetadataKey {
@@ -706,10 +763,10 @@ export enum ImmichWorker {
 export enum ImmichTelemetry {
   Host = 'host',
   Api = 'api',
-  App = 'app',
   Io = 'io',
   Repo = 'repo',
   Job = 'job',
+  App = 'app',
 }
 
 export enum ExifOrientation {
@@ -839,9 +896,9 @@ export enum DvProfile {
 }
 
 /**
- * Dolby Vision base-layer signal-compatibility ID from the DOVI configuration record.
- * Identifies what the base HEVC/AVC layer renders as on a non-DV decoder.
- */
+Dolby Vision base-layer signal-compatibility ID from the DOVI configuration record.
+Identifies what the base HEVC/AVC layer renders as on a non-DV decoder.
+*/
 export enum DvSignalCompatibility {
   None = 0,
   Hdr10 = 1,
@@ -890,11 +947,15 @@ export enum QueueName {
   BackupDatabase = 'backupDatabase',
   Ocr = 'ocr',
   PetDetection = 'petDetection',
+  PetRecognition = 'petRecognition',
   Workflow = 'workflow',
   IntegrityCheck = 'integrityCheck',
   Editor = 'editor',
   StorageBackendMigration = 'storageBackendMigration',
   Classification = 'classification',
+  QualityAnalysis = 'qualityAnalysis',
+  SpatialScene = 'spatialScene',
+  PersonCover = 'personCover',
 }
 
 export const QueueNameSchema = z.enum(QueueName).describe('Queue name').meta({ id: 'QueueName' });
@@ -905,7 +966,6 @@ export enum QueueJobStatus {
   Complete = 'completed',
   Delayed = 'delayed',
   Waiting = 'waiting',
-  Paused = 'paused',
 }
 
 export const QueueJobStatusSchema = z.enum(QueueJobStatus).describe('Queue job status').meta({ id: 'QueueJobStatus' });
@@ -926,8 +986,12 @@ export enum JobName {
   AssetFileMigration = 'AssetFileMigration',
   AssetGenerateThumbnailsQueueAll = 'AssetGenerateThumbnailsQueueAll',
   AssetGenerateThumbnails = 'AssetGenerateThumbnails',
+  AssetUploadCleanup = 'AssetUploadCleanup',
+  AssetUploadCleanupQueueAll = 'AssetUploadCleanupQueueAll',
 
   AuditTableCleanup = 'AuditTableCleanup',
+
+  AuthChallengeCleanup = 'AuthChallengeCleanup',
 
   DatabaseBackup = 'DatabaseBackup',
 
@@ -935,6 +999,8 @@ export enum JobName {
   FacialRecognition = 'FacialRecognition',
   FaceIdentityBackfill = 'FaceIdentityBackfill',
   FaceIdentityMaintenanceAfterRecognition = 'FaceIdentityMaintenanceAfterRecognition',
+  // #1317: detach a personal person joined to another account's or a space's identity on no shared photo.
+  FaceIdentityCrossOwnerRepair = 'FaceIdentityCrossOwnerRepair',
   FaceRepairScan = 'FaceRepairScan',
   FaceSuggestionMaintenance = 'FaceSuggestionMaintenance',
   PersonSuggestionScanQueueAll = 'PersonSuggestionScanQueueAll',
@@ -948,8 +1014,6 @@ export enum JobName {
   LibraryDeleteCheck = 'LibraryDeleteCheck',
   LibraryDelete = 'LibraryDelete',
   LibraryRemoveAsset = 'LibraryRemoveAsset',
-  LibrarySyncAssetsQueueAll = 'LibraryScanAssetsQueueAll',
-  LibrarySyncAssets = 'LibrarySyncAssets',
   LibrarySyncFilesQueueAll = 'LibrarySyncFilesQueueAll',
   LibrarySyncFiles = 'LibrarySyncFiles',
   LibraryScanQueueAll = 'LibraryScanQueueAll',
@@ -958,9 +1022,6 @@ export enum JobName {
 
   MemoryCleanup = 'MemoryCleanup',
   MemoryGenerate = 'MemoryGenerate',
-
-  // Gallery-fork: drops cached derived images whose preset/width no longer exists in config.
-  AssetDerivedFileCleanup = 'AssetDerivedFileCleanup',
 
   NotificationsCleanup = 'NotificationsCleanup',
 
@@ -979,6 +1040,7 @@ export enum JobName {
   SessionCleanup = 'SessionCleanup',
 
   SendMail = 'SendMail',
+  SendApprise = 'SendApprise',
 
   SidecarQueueAll = 'SidecarQueueAll',
   SidecarCheck = 'SidecarCheck',
@@ -1001,6 +1063,26 @@ export enum JobName {
   // Pet Detection
   PetDetectionQueueAll = 'PetDetectionQueueAll',
   PetDetection = 'PetDetection',
+
+  // Pet Recognition
+  PetRecognitionQueueAll = 'PetRecognitionQueueAll',
+  PetRecognition = 'PetRecognition',
+
+  // Spatial Scene
+  SpatialSceneQueueAll = 'SpatialSceneQueueAll',
+  SpatialScene = 'SpatialScene',
+
+  // Person covers
+  PersonCoverQueueAll = 'PersonCoverQueueAll',
+  PersonCover = 'PersonCover',
+  SpacePersonCover = 'SpacePersonCover',
+
+  // Data Saver video
+  AssetEncodeDataSaverVideoQueueAll = 'AssetEncodeDataSaverVideoQueueAll',
+  AssetEncodeDataSaverVideo = 'AssetEncodeDataSaverVideo',
+
+  // inReveal: derived image presets
+  AssetDerivedFileCleanup = 'AssetDerivedFileCleanup',
 
   // Workflow
   WorkflowAssetTrigger = 'WorkflowAssetTrigger',
@@ -1049,6 +1131,16 @@ export enum JobName {
   // Classification
   AssetClassifyQueueAll = 'AssetClassifyQueueAll',
   AssetClassify = 'AssetClassify',
+
+  // Library Cleanup
+  AssetAnalyzeQualityQueueAll = 'AssetAnalyzeQualityQueueAll',
+  AssetAnalyzeQuality = 'AssetAnalyzeQuality',
+
+  // Rule memories, queued by MemoryGenerate
+  MemoryRuleGenerate = 'MemoryRuleGenerate',
+
+  // Video trim encode, poster and thumbnails (or their removal), queued by trim writes
+  AssetVideoTrimGenerate = 'AssetVideoTrimGenerate',
 }
 
 export const JobNameSchema = z.enum(JobName).describe('Job name').meta({ id: 'JobName' });
@@ -1083,6 +1175,7 @@ export enum QueueCleanType {
 export enum VectorIndex {
   Clip = 'clip_index',
   Face = 'face_index',
+  Pet = 'pet_index',
 }
 
 export enum DatabaseLock {
@@ -1103,6 +1196,10 @@ export enum DatabaseLock {
   IntegrityCheck = 67,
   VersionCheck = 800,
   HlsSessionCleanup = 850,
+  PetRecognitionModelSwitch = 860,
+  CleanupQualityRerun = 870,
+  FacialRecognition = 900,
+  DuplicateDetection = 1000,
 }
 
 export enum MaintenanceAction {
@@ -1110,6 +1207,7 @@ export enum MaintenanceAction {
   End = 'end',
   SelectDatabaseRestore = 'select_database_restore',
   RestoreDatabase = 'restore_database',
+  Rollback = 'rollback',
 }
 
 export const MaintenanceActionSchema = z
@@ -1122,27 +1220,28 @@ export enum ExitCode {
 }
 
 export enum SyncRequestType {
-  AlbumsV1 = 'AlbumsV1',
   AlbumsV2 = 'AlbumsV2',
+  AlbumsV3 = 'AlbumsV3',
   AlbumUsersV1 = 'AlbumUsersV1',
   AlbumToAssetsV1 = 'AlbumToAssetsV1',
-  /** @deprecated */
-  AlbumAssetsV1 = 'AlbumAssetsV1',
   AlbumAssetsV2 = 'AlbumAssetsV2',
   AlbumAssetExifsV1 = 'AlbumAssetExifsV1',
-  /** @deprecated */
-  AssetsV1 = 'AssetsV1',
   AssetsV2 = 'AssetsV2',
   AssetExifsV1 = 'AssetExifsV1',
   AssetEditsV1 = 'AssetEditsV1',
   AssetMetadataV1 = 'AssetMetadataV1',
   AssetOcrV1 = 'AssetOcrV1',
+  // #763: asset_favorite is its own synced entity (design doc §4.3) — a favorite write must
+  // never bump asset.updateId (that would amplify a personal write into a cross-user re-sync),
+  // so favorites need their own request/entity types rather than riding the asset payload.
+  AssetFavoritesV1 = 'AssetFavoritesV1',
   AuthUsersV1 = 'AuthUsersV1',
+  AuthUsersV2 = 'AuthUsersV2',
   MemoriesV1 = 'MemoriesV1',
+  MemoriesV2 = 'MemoriesV2',
   MemoryToAssetsV1 = 'MemoryToAssetsV1',
+  MemoryToAssetsV2 = 'MemoryToAssetsV2',
   PartnersV1 = 'PartnersV1',
-  /** @deprecated */
-  PartnerAssetsV1 = 'PartnerAssetsV1',
   PartnerAssetsV2 = 'PartnerAssetsV2',
   PartnerAssetExifsV1 = 'PartnerAssetExifsV1',
   PartnerStacksV1 = 'PartnerStacksV1',
@@ -1150,9 +1249,10 @@ export enum SyncRequestType {
   UsersV1 = 'UsersV1',
   PeopleV1 = 'PeopleV1',
   /** @deprecated */
-  AssetFacesV1 = 'AssetFacesV1',
   AssetFacesV2 = 'AssetFacesV2',
+  AssetFacesV3 = 'AssetFacesV3',
   UserMetadataV1 = 'UserMetadataV1',
+  PendingResetV1 = 'PendingResetV1',
 
   // --- gallery-fork additions ---
 
@@ -1161,6 +1261,7 @@ export enum SyncRequestType {
   SharedSpaceAssetsV1 = 'SharedSpaceAssetsV1',
   SharedSpaceAssetExifsV1 = 'SharedSpaceAssetExifsV1',
   SharedSpaceToAssetsV1 = 'SharedSpaceToAssetsV1',
+  SharedSpaceStacksV1 = 'SharedSpaceStacksV1',
 
   LibrariesV1 = 'LibrariesV1',
   LibraryAssetsV1 = 'LibraryAssetsV1',
@@ -1170,9 +1271,20 @@ export enum SyncRequestType {
   // Shared-space album sync (Phase 2A): one request type per granularity.
   SharedSpaceAlbumsV1 = 'SharedSpaceAlbumsV1',
   SharedSpaceAlbumLinksV1 = 'SharedSpaceAlbumLinksV1',
+  SharedSpaceAlbumFoldersV1 = 'SharedSpaceAlbumFoldersV1',
   SharedSpaceAlbumToAssetsV1 = 'SharedSpaceAlbumToAssetsV1',
   SharedSpaceAlbumAssetsV1 = 'SharedSpaceAlbumAssetsV1',
   SharedSpaceAlbumAssetExifsV1 = 'SharedSpaceAlbumAssetExifsV1',
+
+  // #1041: per-member "album hidden from MY timeline" rows.
+  SharedSpaceAlbumHiddensV1 = 'SharedSpaceAlbumHiddensV1',
+
+  // Space people for the native apps (specs/2026-12-04-space-people-sync-design.md).
+  SharedSpacePeopleV1 = 'SharedSpacePeopleV1',
+  SharedSpaceAssetFacesV1 = 'SharedSpaceAssetFacesV1',
+  SharedSpacePersonFacesV1 = 'SharedSpacePersonFacesV1',
+  SharedSpacePersonAliasesV1 = 'SharedSpacePersonAliasesV1',
+  SpacePersonFavoritesV1 = 'SpacePersonFavoritesV1',
 }
 
 export const SyncRequestTypeSchema = z
@@ -1182,6 +1294,7 @@ export const SyncRequestTypeSchema = z
 
 export enum SyncEntityType {
   AuthUserV1 = 'AuthUserV1',
+  AuthUserV2 = 'AuthUserV2',
 
   UserV1 = 'UserV1',
   UserDeleteV1 = 'UserDeleteV1',
@@ -1197,6 +1310,10 @@ export enum SyncEntityType {
   AssetMetadataDeleteV1 = 'AssetMetadataDeleteV1',
   AssetOcrV1 = 'AssetOcrV1',
   AssetOcrDeleteV1 = 'AssetOcrDeleteV1',
+
+  // #763: per-user favorites overlay — see AssetFavoritesV1 above.
+  AssetFavoriteV1 = 'AssetFavoriteV1',
+  AssetFavoriteDeleteV1 = 'AssetFavoriteDeleteV1',
 
   PartnerV1 = 'PartnerV1',
   PartnerDeleteV1 = 'PartnerDeleteV1',
@@ -1216,6 +1333,7 @@ export enum SyncEntityType {
 
   AlbumV1 = 'AlbumV1',
   AlbumV2 = 'AlbumV2',
+  AlbumV3 = 'AlbumV3',
   AlbumDeleteV1 = 'AlbumDeleteV1',
 
   AlbumUserV1 = 'AlbumUserV1',
@@ -1240,9 +1358,11 @@ export enum SyncEntityType {
   AlbumToAssetBackfillV1 = 'AlbumToAssetBackfillV1',
 
   MemoryV1 = 'MemoryV1',
+  MemoryV2 = 'MemoryV2',
   MemoryDeleteV1 = 'MemoryDeleteV1',
 
   MemoryToAssetV1 = 'MemoryToAssetV1',
+  MemoryToAssetV2 = 'MemoryToAssetV2',
   MemoryToAssetDeleteV1 = 'MemoryToAssetDeleteV1',
 
   StackV1 = 'StackV1',
@@ -1251,8 +1371,11 @@ export enum SyncEntityType {
   PersonV1 = 'PersonV1',
   PersonDeleteV1 = 'PersonDeleteV1',
 
+  /** @deprecated */
   AssetFaceV1 = 'AssetFaceV1',
+  /** @deprecated */
   AssetFaceV2 = 'AssetFaceV2',
+  AssetFaceV3 = 'AssetFaceV3',
   AssetFaceDeleteV1 = 'AssetFaceDeleteV1',
 
   UserMetadataV1 = 'UserMetadataV1',
@@ -1278,6 +1401,12 @@ export enum SyncEntityType {
   SharedSpaceToAssetV1 = 'SharedSpaceToAssetV1',
   SharedSpaceToAssetDeleteV1 = 'SharedSpaceToAssetDeleteV1',
   SharedSpaceToAssetBackfillV1 = 'SharedSpaceToAssetBackfillV1',
+
+  SharedSpaceStackV1 = 'SharedSpaceStackV1',
+  SharedSpaceStackBackfillV1 = 'SharedSpaceStackBackfillV1',
+  SharedSpaceStackAlbumBackfillV1 = 'SharedSpaceStackAlbumBackfillV1',
+  SharedSpaceStackLibraryBackfillV1 = 'SharedSpaceStackLibraryBackfillV1',
+  SharedSpaceStackDeleteV1 = 'SharedSpaceStackDeleteV1',
 
   LibraryV1 = 'LibraryV1',
   LibraryDeleteV1 = 'LibraryDeleteV1',
@@ -1309,6 +1438,16 @@ export enum SyncEntityType {
   SharedSpaceAlbumLinkDeleteV1 = 'SharedSpaceAlbumLinkDeleteV1',
   SharedSpaceAlbumLinkBackfillV1 = 'SharedSpaceAlbumLinkBackfillV1',
 
+  // #1041: per-member "album hidden from MY timeline" rows. Scoped by userId equality, not
+  // accessibleSpaces — these are a personal preference, not a shared link row.
+  SharedSpaceAlbumHiddenV1 = 'SharedSpaceAlbumHiddenV1',
+  SharedSpaceAlbumHiddenDeleteV1 = 'SharedSpaceAlbumHiddenDeleteV1',
+  SharedSpaceAlbumHiddenBackfillV1 = 'SharedSpaceAlbumHiddenBackfillV1',
+  // folder family (space-keyed) ← clone SharedSpaceAlbumLinkSync
+  SharedSpaceAlbumFolderV1 = 'SharedSpaceAlbumFolderV1',
+  SharedSpaceAlbumFolderDeleteV1 = 'SharedSpaceAlbumFolderDeleteV1',
+  SharedSpaceAlbumFolderBackfillV1 = 'SharedSpaceAlbumFolderBackfillV1',
+
   // membership ← clone AlbumToAssetSync
   SharedSpaceAlbumToAssetV1 = 'SharedSpaceAlbumToAssetV1',
   SharedSpaceAlbumToAssetDeleteV1 = 'SharedSpaceAlbumToAssetDeleteV1',
@@ -1324,9 +1463,27 @@ export enum SyncEntityType {
   SharedSpaceAlbumAssetExifUpdateV1 = 'SharedSpaceAlbumAssetExifUpdateV1',
   SharedSpaceAlbumAssetExifBackfillV1 = 'SharedSpaceAlbumAssetExifBackfillV1',
 
+  // Space people for the native apps (specs/2026-12-04-space-people-sync-design.md).
+  SharedSpacePersonV1 = 'SharedSpacePersonV1',
+  SharedSpacePersonBackfillV1 = 'SharedSpacePersonBackfillV1',
+  SharedSpacePersonDeleteV1 = 'SharedSpacePersonDeleteV1',
+  SharedSpaceAssetFaceCreateV1 = 'SharedSpaceAssetFaceCreateV1',
+  SharedSpaceAssetFaceUpdateV1 = 'SharedSpaceAssetFaceUpdateV1',
+  SharedSpaceAssetFaceBackfillV1 = 'SharedSpaceAssetFaceBackfillV1',
+  SharedSpacePersonFaceV1 = 'SharedSpacePersonFaceV1',
+  SharedSpacePersonFaceBackfillV1 = 'SharedSpacePersonFaceBackfillV1',
+  SharedSpacePersonFaceDeleteV1 = 'SharedSpacePersonFaceDeleteV1',
+  SharedSpacePersonAliasV1 = 'SharedSpacePersonAliasV1',
+  SharedSpacePersonAliasDeleteV1 = 'SharedSpacePersonAliasDeleteV1',
+  FaceIdentityFavoriteV1 = 'FaceIdentityFavoriteV1',
+  FaceIdentityFavoriteDeleteV1 = 'FaceIdentityFavoriteDeleteV1',
+  PersonIdentityV1 = 'PersonIdentityV1',
+  PersonIdentityDeleteV1 = 'PersonIdentityDeleteV1',
+
   SyncAckV1 = 'SyncAckV1',
   SyncResetV1 = 'SyncResetV1',
   SyncCompleteV1 = 'SyncCompleteV1',
+  SyncPendingResetV1 = 'SyncPendingResetV1',
 }
 
 export const SyncEntityTypeSchema = z.enum(SyncEntityType).describe('Sync entity type').meta({ id: 'SyncEntityType' });
@@ -1349,6 +1506,7 @@ export enum NotificationType {
   SystemMessage = 'SystemMessage',
   AlbumInvite = 'AlbumInvite',
   AlbumUpdate = 'AlbumUpdate',
+  ClusterGroupRequest = 'ClusterGroupRequest',
   Custom = 'Custom',
 }
 
@@ -1371,9 +1529,7 @@ export enum AssetVisibility {
   Archive = 'archive',
   Timeline = 'timeline',
 
-  /**
-   * Video part of the LivePhotos and MotionPhotos
-   */
+  /** Video part of the LivePhotos and MotionPhotos */
   Hidden = 'hidden',
   Locked = 'locked',
 }
@@ -1383,10 +1539,23 @@ export const AssetVisibilitySchema = z
   .describe('Asset visibility')
   .meta({ id: 'AssetVisibility' });
 
+export enum ReleaseChannel {
+  Stable = 'stable',
+  ReleaseCandidate = 'releaseCandidate',
+}
+
+export const ReleaseChannelSchema = z.enum(ReleaseChannel).describe('Release channel').meta({ id: 'ReleaseChannel' });
+
 export enum CronJob {
   LibraryScan = 'LibraryScan',
   NightlyJobs = 'NightlyJobs',
   VersionCheck = 'VersionCheck',
+}
+
+export enum ConfigVisibility {
+  Public = 'Public',
+  User = 'User',
+  Admin = 'Admin',
 }
 
 export enum ApiTag {
@@ -1396,7 +1565,10 @@ export enum ApiTag {
   Authentication = 'Authentication',
   AuthenticationAdmin = 'Authentication (admin)',
   Assets = 'Assets',
-  Classification = 'Classification',
+  AssetFiles = 'Asset files',
+  ConfigUser = 'Config (user)',
+  ConfigAdmin = 'Config (admin)',
+  ConfigPublic = 'Config (public)',
   DatabaseBackups = 'Database Backups (admin)',
   Deprecated = 'Deprecated',
   Download = 'Download',
@@ -1410,7 +1582,9 @@ export enum ApiTag {
   Memories = 'Memories',
   Notifications = 'Notifications',
   NotificationsAdmin = 'Notifications (admin)',
+  ClusterGroups = 'Cluster groups',
   Partners = 'Partners',
+  Passkeys = 'Passkeys',
   People = 'People',
   Plugins = 'Plugins',
   Queues = 'Queues',
@@ -1418,29 +1592,26 @@ export enum ApiTag {
   Server = 'Server',
   Sessions = 'Sessions',
   SharedLinks = 'Shared links',
-  SharedSpaces = 'Shared Spaces',
   Stacks = 'Stacks',
-  StorageMigration = 'Storage Migration (admin)',
   Sync = 'Sync',
   SystemConfig = 'System config',
   SystemMetadata = 'System metadata',
   Tags = 'Tags',
   Timeline = 'Timeline',
   Trash = 'Trash',
+  Upload = 'Upload',
   UsersAdmin = 'Users (admin)',
   Users = 'Users',
-  UserGroups = 'User Groups',
   Views = 'Views',
   Workflows = 'Workflows',
-}
 
-export enum PluginContext {
-  Asset = 'asset',
-  Album = 'album',
-  Person = 'person',
+  // Gallery fork tags
+  Classification = 'Classification',
+  Cleanup = 'Cleanup',
+  SharedSpaces = 'Shared Spaces',
+  StorageMigration = 'Storage Migration (admin)',
+  UserGroups = 'User Groups',
 }
-
-export const PluginContextSchema = z.enum(PluginContext).describe('Plugin context').meta({ id: 'PluginContextType' });
 
 export const WorkflowTriggerSchema = z
   .enum(WorkflowTrigger)
@@ -1459,6 +1630,17 @@ export enum CalendarHeatmapType {
   Taken = 'Taken',
 }
 
+export enum WorkflowResult {
+  Completed = 'completed',
+  Halted = 'halted',
+  Error = 'error',
+}
+
+export const WorkflowResultSchema = z
+  .enum(WorkflowResult)
+  .describe('Workflow run result')
+  .meta({ id: 'WorkflowResult' });
+
 export enum SearchOrderField {
   FileCreatedAt = 'fileCreatedAt',
   LocalDateTime = 'localDateTime',
@@ -1467,3 +1649,43 @@ export enum SearchOrderField {
 }
 
 export const SearchOrderFieldSchema = z.enum(SearchOrderField).meta({ id: 'SearchOrderField' });
+
+export enum ServerFeatureLevel {
+  FeatureLevel = 1,
+  Passkeys = 2,
+  SyncPendingReset = 3,
+  AlbumPinning = 4,
+  ResumableUploads = 5,
+}
+
+export const ServerFeatureLevelSchema = z
+  .enum(ServerFeatureLevel)
+  .describe('Server feature level')
+  .meta({
+    id: 'ServerFeatureLevel',
+    ...asIntegerEnum(ServerFeatureLevel),
+  });
+
+const validationIssueCodes: Record<z.core.$ZodIssueCode, true> = {
+  invalid_type: true,
+  invalid_value: true,
+  invalid_union: true,
+  invalid_element: true,
+  invalid_key: true,
+  invalid_format: true,
+  too_small: true,
+  too_big: true,
+  not_multiple_of: true,
+  unrecognized_keys: true,
+  custom: true,
+};
+
+export const ValidationIssueCodeSchema = z
+  .enum(Object.keys(validationIssueCodes) as z.core.$ZodIssueCode[])
+  .describe('Zod issue code')
+  .meta({ id: 'ValidationIssueCode' });
+
+export const ValidationFormatSchema = z
+  .enum(['email', 'url', 'uuid', 'date', 'datetime', 'regex'] as const satisfies z.core.$ZodStringFormats[])
+  .describe('Format that failed, for invalid_format')
+  .meta({ id: 'ValidationFormat' });

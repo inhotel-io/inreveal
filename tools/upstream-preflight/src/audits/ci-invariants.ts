@@ -50,7 +50,54 @@ export function runCiInvariantAudits(
         }))
     : [];
 
-  return (manifest.ci_invariants ?? []).map((invariant) =>
-    checkCiInvariantText(invariant, files),
-  );
+  return (manifest.ci_invariants ?? []).map((invariant) => {
+    const { sources, missing } = readInvariantSourceFiles(invariant, cwd);
+
+    // A declared non-glob path that does not resolve means the invariant read ZERO files and would
+    // otherwise report "passed" — so an upstream relocation of the file it pins turns the gate green
+    // instead of red, which is the exact failure mode the gate exists to prevent. Fail this
+    // invariant (rather than throwing) so the remaining ones still report.
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        title: invariant.title,
+        details: missing.map(
+          (candidate) =>
+            `declares path ${candidate}, which does not exist — update it in docs/fork/ownership.yml ` +
+            `(the file was probably moved upstream) or drop the invariant if it no longer applies`,
+        ),
+      };
+    }
+
+    return checkCiInvariantText(invariant, [...files, ...sources]);
+  });
+}
+
+/**
+ * Invariants are not all about workflows. Some pin a source-level shape the fork must keep — e.g.
+ * the person joins that must NOT be filtered to `viewingUserId`, because under option M a
+ * person_group holds exactly one row (the owner's) and that filter silently nulls the person for
+ * every non-owner. Those invariants name concrete paths outside `.github/workflows`, so load them
+ * too; workflow globs still come from the directory scan above.
+ */
+function readInvariantSourceFiles(
+  invariant: CiInvariant,
+  cwd: string,
+): { sources: TextFile[]; missing: string[] } {
+  const sources: TextFile[] = [];
+  const missing: string[] = [];
+
+  for (const candidate of invariant.paths) {
+    if (candidate.startsWith('.github/workflows') || candidate.includes('*')) {
+      continue;
+    }
+    const absolute = path.join(cwd, candidate);
+    if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) {
+      missing.push(candidate);
+      continue;
+    }
+    sources.push({ path: candidate, text: fs.readFileSync(absolute, 'utf8') });
+  }
+
+  return { sources, missing };
 }

@@ -4,6 +4,7 @@ import 'package:immich_mobile/providers/gallery_nav/gallery_tab_enum.dart';
 import 'package:immich_mobile/routing/router.dart';
 
 class GalleryNavDestination {
+  // ignore: unused-code
   final GalleryTabEnum tab;
   final String labelKey;
   final IconData idleIcon;
@@ -36,6 +37,16 @@ class GalleryNavDestination {
           activeIcon: Icons.photo_album,
           routeBuilder: _albumsRoute,
         );
+      case GalleryTabEnum.spaces:
+        return const GalleryNavDestination._(
+          tab: GalleryTabEnum.spaces,
+          // The existing `spaces` key, already translated everywhere — not a
+          // new `nav_spaces`, which would ship English-only.
+          labelKey: 'spaces',
+          idleIcon: Icons.workspaces_outlined,
+          activeIcon: Icons.workspaces,
+          routeBuilder: _spacesRoute,
+        );
       case GalleryTabEnum.library:
         return const GalleryNavDestination._(
           tab: GalleryTabEnum.library,
@@ -49,5 +60,6 @@ class GalleryNavDestination {
 }
 
 MainTimelineRoute _photosRoute() => const MainTimelineRoute();
-DriftAlbumsRoute _albumsRoute() => const DriftAlbumsRoute();
-DriftLibraryRoute _libraryRoute() => const DriftLibraryRoute();
+AlbumsRoute _albumsRoute() => const AlbumsRoute();
+LibraryRoute _libraryRoute() => const LibraryRoute();
+SpacesRoute _spacesRoute() => const SpacesRoute();

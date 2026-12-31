@@ -1,9 +1,9 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { MANIFEST_PAGE_SIZE, MANIFEST_SCHEMA_VERSION } from 'src/constants';
-import { AuthDto } from 'src/dtos/auth.dto';
-import { LibraryManifestAssetDto, LibraryManifestResponseDto } from 'src/dtos/library-manifest.dto';
-import { BaseService } from 'src/services/base.service';
-import { hexOrBufferToBase64 } from 'src/utils/bytes';
+import { MANIFEST_PAGE_SIZE, MANIFEST_SCHEMA_VERSION } from 'src/constants.js';
+import { AuthDto } from 'src/dtos/auth.dto.js';
+import { LibraryManifestAssetDto, LibraryManifestResponseDto } from 'src/dtos/library-manifest.dto.js';
+import { BaseService } from 'src/services/base.service.js';
+import { hexOrBufferToBase64 } from 'src/utils/bytes.js';
 
 @Injectable()
 export class LibraryManifestService extends BaseService {
@@ -18,14 +18,14 @@ export class LibraryManifestService extends BaseService {
       throw new NotFoundException('User not found');
     }
 
-    const rows = await this.assetRepository.getOwnedManifestAssets(id, pageSize + 1, cursor);
+    const rows = await this.galleryAssetRepository.getOwnedManifestAssets(id, pageSize + 1, cursor);
     const hasMore = rows.length > pageSize;
     const pageRows = hasMore ? rows.slice(0, pageSize) : rows;
 
     const assetIds = pageRows.map((row) => row.id);
     const [ownedAlbums, albumMemberships] = await Promise.all([
-      this.albumRepository.getOwnedNames(id),
-      this.albumRepository.getOwnedAlbumIdsForAssets(id, assetIds),
+      this.spaceAlbumRepository.getOwnedNames(id),
+      this.spaceAlbumRepository.getOwnedAlbumIdsForAssets(id, assetIds),
     ]);
     const albumIdsByAsset = new Map(albumMemberships.map((m) => [m.assetId, m.albumIds]));
 

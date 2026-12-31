@@ -7,7 +7,6 @@ import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/timeline.model.dart';
 import 'package:immich_mobile/domain/services/asset.service.dart' as beta_asset_service;
 import 'package:immich_mobile/domain/services/memory.service.dart';
-import 'package:immich_mobile/domain/services/people.service.dart';
 import 'package:immich_mobile/domain/services/remote_album.service.dart';
 import 'package:immich_mobile/domain/services/timeline.service.dart';
 import 'package:immich_mobile/providers/asset_viewer/asset_viewer.provider.dart';
@@ -25,11 +24,11 @@ class _MockBetaAssetService extends Mock implements beta_asset_service.AssetServ
 
 class _MockRemoteAlbumService extends Mock implements RemoteAlbumService {}
 
-class _MockDriftMemoryService extends Mock implements DriftMemoryService {}
-
-class _MockDriftPeopleService extends Mock implements DriftPeopleService {}
+class _MockDriftMemoryService extends Mock implements MemoryService {}
 
 class _MockSharedSpaceApiRepository extends Mock implements SharedSpaceApiRepository {}
+
+class MockPlatformDeepLink extends Mock implements PlatformDeepLink {}
 
 class _MockWidgetRef extends Mock implements WidgetRef {}
 
@@ -66,6 +65,7 @@ final _album = RemoteAlbum(
   createdAt: DateTime(2026, 6, 12),
   updatedAt: DateTime(2026, 6, 12),
   isActivityEnabled: true,
+  isPinned: false,
   isShared: true,
   order: AlbumAssetOrder.asc,
   assetCount: 1,
@@ -90,6 +90,8 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
+  setUpAll(() => registerFallbackValue(TimelineOrigin.main));
+
   setUp(() async {
     timelineFactory = _MockTimelineFactory();
     betaAssetService = _MockBetaAssetService();
@@ -98,12 +100,12 @@ void main() {
     ref = _MockWidgetRef();
     createdTimelineServices = [];
 
-    when(() => timelineFactory.fromAssets(any(), TimelineOrigin.deepLink)).thenAnswer((invocation) {
+    when(() => timelineFactory.fromAssets(any(), any())).thenAnswer((invocation) {
       final assets = List<BaseAsset>.from(invocation.positionalArguments[0] as List<BaseAsset>);
       final timelineService = TimelineService((
         assetSource: (index, count) async => assets.skip(index).take(count).toList(),
         bucketSource: () => Stream.value([Bucket(assetCount: assets.length)]),
-        origin: TimelineOrigin.deepLink,
+        origin: invocation.positionalArguments[1] as TimelineOrigin,
       ));
       createdTimelineServices.add(timelineService);
       return timelineService;
@@ -116,7 +118,6 @@ void main() {
       betaAssetService,
       remoteAlbumService,
       _MockDriftMemoryService(),
-      _MockDriftPeopleService(),
       sharedSpaceApiRepository,
       UserStub.user1,
     );
@@ -137,7 +138,7 @@ void main() {
       final result = await sut.handleScheme(_deepLinkFor('immich://space?id=$spaceId'), ref);
 
       expect(result?.routeName, SpaceDetailRoute.name);
-      final args = result!.args as SpaceDetailRouteArgs;
+      final args = result!.args! as SpaceDetailRouteArgs;
       expect(args.spaceId, spaceId);
       verify(() => sharedSpaceApiRepository.get(spaceId)).called(1);
     });
@@ -178,7 +179,7 @@ void main() {
       );
 
       expect(route, isA<AssetViewerRoute>());
-      expect((route!.args as AssetViewerRouteArgs).currentAlbum, _album);
+      expect((route!.args! as AssetViewerRouteArgs).currentAlbum, _album);
     });
 
     test('still opens the viewer when the album cannot be resolved', () async {
@@ -191,7 +192,7 @@ void main() {
       );
 
       expect(route, isA<AssetViewerRoute>());
-      expect((route!.args as AssetViewerRouteArgs).currentAlbum, isNull);
+      expect((route!.args! as AssetViewerRouteArgs).currentAlbum, isNull);
     });
 
     test('plain photo link has no album', () async {
@@ -200,8 +201,29 @@ void main() {
       final route = await sut.handleMyImmichApp(_deepLinkFor('https://my.immich.app/photos/$_assetId'), ref);
 
       expect(route, isA<AssetViewerRoute>());
-      expect((route!.args as AssetViewerRouteArgs).currentAlbum, isNull);
+      expect((route!.args! as AssetViewerRouteArgs).currentAlbum, isNull);
       verifyNever(() => remoteAlbumService.get(any()));
     });
+  });
+
+  test('locked photo link opens nothing', () async {
+    when(
+      () => betaAssetService.getRemoteAsset(_assetId),
+    ).thenAnswer((_) async => _asset.copyWith(visibility: AssetVisibility.locked));
+
+    final route = await sut.handleMyImmichApp(_deepLinkFor('https://my.immich.app/photos/$_assetId'), ref);
+
+    expect(route, isNull);
+  });
+
+  test('trashed photo link opens the viewer on a trash timeline', () async {
+    when(
+      () => betaAssetService.getRemoteAsset(_assetId),
+    ).thenAnswer((_) async => _asset.copyWith(deletedAt: DateTime(2026, 6, 13)));
+
+    final route = await sut.handleMyImmichApp(_deepLinkFor('https://my.immich.app/photos/$_assetId'), ref);
+
+    expect(route, isA<AssetViewerRoute>());
+    expect((route!.args! as AssetViewerRouteArgs).timelineService.origin, TimelineOrigin.trash);
   });
 }

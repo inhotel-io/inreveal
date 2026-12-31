@@ -2,12 +2,7 @@ import js from '@eslint/js';
 import eslintPluginPrettierRecommended from 'eslint-plugin-prettier/recommended';
 import eslintPluginUnicorn from 'eslint-plugin-unicorn';
 import globals from 'globals';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import typescriptEslint from 'typescript-eslint';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 export default typescriptEslint.config([
   eslintPluginUnicorn.configs.recommended,
@@ -29,7 +24,7 @@ export default typescriptEslint.config([
 
       parserOptions: {
         project: 'tsconfig.json',
-        tsconfigRootDir: __dirname,
+        tsconfigRootDir: import.meta.dirname,
       },
     },
 
@@ -49,7 +44,9 @@ export default typescriptEslint.config([
       'unicorn/isolated-functions': 'off',
       'unicorn/prefer-promise-with-resolvers': 'off',
       'unicorn/no-declarations-before-early-exit': 'off',
+      'unicorn/prefer-smaller-scope': 'off',
       'unicorn/prefer-simple-condition-first': 'off',
+      'unicorn/single-line-block-comment-style': ['error', 'single-line'],
       // The e2e harness is a test fixture, not a library: modules legitimately own
       // mutable setup state (asset counters, the pg client) and run setup at import
       // time, and table-driven matrix specs read more clearly with a labelled
@@ -57,6 +54,7 @@ export default typescriptEslint.config([
       'unicorn/no-top-level-side-effects': 'off',
       'unicorn/no-top-level-assignment-in-function': 'off',
       'unicorn/no-break-in-nested-loop': 'off',
+      'unicorn/prefer-options-parameter': 'off',
       curly: 2,
       'prettier/prettier': 0,
       'unicorn/name-replacements': 'off',
@@ -66,6 +64,11 @@ export default typescriptEslint.config([
       'unicorn/prefer-event-target': 'off',
       'unicorn/no-thenable': 'off',
       'object-shorthand': ['error', 'always'],
+      'unicorn/prefer-combined-guards': 'off',
+      'unicorn/prefer-ternary': 'off',
+      'unicorn/prefer-early-return': 'off',
+      'unicorn/prefer-continue': 'off',
+      'unicorn/no-immediate-mutation': 'off',
     },
   },
 ]);

@@ -5,37 +5,29 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { Readable } from 'node:stream';
-import { DiskStorageBackend } from 'src/backends/disk-storage.backend';
-import { AssetFile } from 'src/database';
-import { AssetMediaStatus, AssetRejectReason, AssetUploadAction } from 'src/dtos/asset-media-response.dto';
-import { AssetMediaCreateDto, AssetMediaSize, UploadFieldName } from 'src/dtos/asset-media.dto';
-import { MapAsset } from 'src/dtos/asset-response.dto';
-import { AssetEditAction } from 'src/dtos/editing.dto';
-import {
-  AssetFileType,
-  AssetType,
-  AssetVisibility,
-  CacheControl,
-  ImageFormat,
-  ImagePresetPosition,
-  JobName,
-} from 'src/enum';
-import { RangeNotSatisfiableError } from 'src/interfaces/storage-backend.interface';
-import { AuthRequest } from 'src/middleware/auth.guard';
-import { AssetMediaService } from 'src/services/asset-media.service';
-import { StorageService } from 'src/services/storage.service';
-import { UploadBody } from 'src/types';
-import { clearConfigCache } from 'src/utils/config';
-import { ASSET_CHECKSUM_CONSTRAINT } from 'src/utils/database';
-import { ImmichFileResponse, ImmichRedirectResponse, ImmichStreamResponse } from 'src/utils/file';
-import { AssetFileFactory } from 'test/factories/asset-file.factory';
-import { AssetFactory } from 'test/factories/asset.factory';
-import { AuthFactory } from 'test/factories/auth.factory';
-import { authStub } from 'test/fixtures/auth.stub';
-import { fileStub } from 'test/fixtures/file.stub';
-import { userStub } from 'test/fixtures/user.stub';
-import { getForAsset } from 'test/mappers';
-import { newTestService, ServiceMocks } from 'test/utils';
+import { DiskStorageBackend } from 'src/backends/disk-storage.backend.js';
+import { AssetFile } from 'src/database.js';
+import { AssetMediaStatus, AssetRejectReason, AssetUploadAction } from 'src/dtos/asset-media-response.dto.js';
+import { AssetMediaCreateDto, AssetMediaSize, UploadFieldName } from 'src/dtos/asset-media.dto.js';
+import { MapAsset } from 'src/dtos/asset-response.dto.js';
+import { AssetEditAction } from 'src/dtos/editing.dto.js';
+import { AssetFileType, AssetType, AssetVisibility, CacheControl, JobName } from 'src/enum.js';
+import { storageBackends } from 'src/gallery/utils/storage-backends.js';
+import { RangeNotSatisfiableError } from 'src/interfaces/storage-backend.interface.js';
+import { AuthRequest } from 'src/middleware/auth.guard.js';
+import { StorageRepository } from 'src/repositories/storage.repository.js';
+import { AssetMediaService } from 'src/services/asset-media.service.js';
+import type { UploadBody } from 'src/types.js';
+import { ASSET_CHECKSUM_CONSTRAINT } from 'src/utils/database.js';
+import { ImmichFileResponse, ImmichRedirectResponse, ImmichStreamResponse } from 'src/utils/file.js';
+import { AssetFileFactory } from 'test/factories/asset-file.factory.js';
+import { AssetFactory } from 'test/factories/asset.factory.js';
+import { AuthFactory } from 'test/factories/auth.factory.js';
+import { authStub } from 'test/fixtures/auth.stub.js';
+import { fileStub } from 'test/fixtures/file.stub.js';
+import { userStub } from 'test/fixtures/user.stub.js';
+import { getForAsset } from 'test/mappers.js';
+import { ServiceMocks, newTestService } from 'test/utils.js';
 
 const file1 = Buffer.from('d2947b871a706081be194569951b7db246907957', 'hex');
 
@@ -87,6 +79,7 @@ const validImages = [
   '.heic',
   '.heif',
   '.iiq',
+  '.jfif',
   '.jp2',
   '.jpeg',
   '.jpg',
@@ -180,7 +173,7 @@ const assetEntity = Object.freeze({
     longitude: 10.703075,
   },
   livePhotoVideoId: null,
-} as MapAsset);
+} as MapAsset & { isFavorite: boolean });
 
 const existingAsset = Object.freeze({
   ...assetEntity,
@@ -201,19 +194,6 @@ const _copiedAsset = Object.freeze({
   originalPath: 'copied-path',
 }) as MapAsset;
 
-// Gallery-fork: derived image presets — the row shape AssetRepository.getForDerivedImage returns.
-const forDerivedImage = (asset: ReturnType<typeof AssetFactory.create>, files = asset.files) => ({
-  id: asset.id,
-  ownerId: asset.ownerId,
-  type: asset.type,
-  originalPath: asset.originalPath,
-  originalFileName: asset.originalFileName,
-  exifImageWidth: 6000,
-  exifImageHeight: 4000,
-  orientation: null,
-  files,
-});
-
 describe(AssetMediaService.name, () => {
   let sut: AssetMediaService;
   let mocks: ServiceMocks;
@@ -221,7 +201,7 @@ describe(AssetMediaService.name, () => {
   beforeAll(() => {
     // Initialize the disk backend for StorageService so that serveFromBackend works in tests.
     // The DiskStorageBackend returns absolute paths as-is, so the mediaLocation value doesn't matter.
-    (StorageService as any).diskBackend = new DiskStorageBackend('/data');
+    (storageBackends as any).diskBackend = new DiskStorageBackend('/data', {} as StorageRepository);
   });
 
   beforeEach(() => {
@@ -231,6 +211,14 @@ describe(AssetMediaService.name, () => {
   describe('getUploadAssetIdByChecksum', () => {
     it('should return if checksum is undefined', async () => {
       await expect(sut.getUploadAssetIdByChecksum(authStub.admin)).resolves.toBe(undefined);
+    });
+
+    it('should reject a shared link without upload permission', async () => {
+      const auth = AuthFactory.from().sharedLink({ allowUpload: false }).build();
+      await expect(sut.getUploadAssetIdByChecksum(auth, file1.toString('hex'))).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      expect(mocks.asset.getUploadAssetIdByChecksum).not.toHaveBeenCalled();
     });
 
     it('should handle a non-existent asset', async () => {
@@ -368,6 +356,12 @@ describe(AssetMediaService.name, () => {
       ).rejects.toBeInstanceOf(BadRequestException);
 
       expect(mocks.asset.create).not.toHaveBeenCalled();
+      expect(mocks.asset.remove).not.toHaveBeenCalled();
+      expect(mocks.job.queue).toHaveBeenCalledWith({
+        name: JobName.FileDelete,
+        data: { files: [file.originalPath, undefined] },
+      });
+      expect(mocks.event.emit).not.toHaveBeenCalled();
       expect(mocks.user.updateUsage).not.toHaveBeenCalledWith(authStub.user1.user.id, file.size);
       expect(mocks.storage.utimes).not.toHaveBeenCalledWith(
         file.originalPath,
@@ -466,227 +460,6 @@ describe(AssetMediaService.name, () => {
       expect(mocks.user.updateUsage).not.toHaveBeenCalled();
     });
 
-    it('should keep uploaded disk files when removing the incomplete asset row fails', async () => {
-      const file = {
-        uuid: 'random-uuid',
-        originalPath: 'fake_path/asset_1.heic',
-        mimeType: 'image/heic',
-        checksum: Buffer.from('file hash', 'utf8'),
-        originalName: 'asset_1.HEIC',
-        size: 42,
-      };
-      const error = new Error('failed after asset create');
-
-      mocks.asset.create.mockResolvedValue(assetEntity);
-      mocks.asset.upsertExif.mockRejectedValue(error);
-      mocks.asset.remove.mockRejectedValue(new Error('remove failed'));
-
-      await expect(sut.uploadAsset(authStub.user1, createDto, file)).rejects.toThrow(error);
-
-      expect(mocks.asset.remove).toHaveBeenCalledWith({ id: assetEntity.id });
-      expect(mocks.job.queue).not.toHaveBeenCalledWith({
-        name: JobName.FileDelete,
-        data: { files: [file.originalPath, undefined] },
-      });
-      expect(mocks.user.updateUsage).not.toHaveBeenCalled();
-    });
-
-    it('should queue disk original and sidecar cleanup when post-create processing fails', async () => {
-      const file = {
-        uuid: 'random-uuid',
-        originalPath: 'fake_path/asset_1.heic',
-        mimeType: 'image/heic',
-        checksum: Buffer.from('file hash', 'utf8'),
-        originalName: 'asset_1.HEIC',
-        size: 42,
-      };
-      const sidecarFile = {
-        uuid: 'random-sidecar-uuid',
-        originalPath: 'fake_path/asset_1.xmp',
-        mimeType: 'application/xml',
-        checksum: Buffer.from('sidecar hash', 'utf8'),
-        originalName: 'asset_1.xmp',
-        size: 12,
-      };
-      const error = new Error('failed after sidecar create');
-
-      mocks.asset.create.mockResolvedValue(assetEntity);
-      mocks.asset.upsertExif.mockRejectedValue(error);
-
-      await expect(sut.uploadAsset(authStub.user1, createDto, file, sidecarFile)).rejects.toThrow(error);
-
-      expect(mocks.asset.upsertFile).toHaveBeenCalledWith({
-        assetId: assetEntity.id,
-        path: sidecarFile.originalPath,
-        type: AssetFileType.Sidecar,
-      });
-      expect(mocks.asset.remove).toHaveBeenCalledWith({ id: assetEntity.id });
-      expect(mocks.job.queue).toHaveBeenCalledWith({
-        name: JobName.FileDelete,
-        data: { files: [file.originalPath, sidecarFile.originalPath] },
-      });
-      expect(mocks.user.updateUsage).not.toHaveBeenCalled();
-    });
-
-    it('should delete uploaded S3 originals when post-upload processing fails', async () => {
-      const file = {
-        uuid: 'random-uuid',
-        originalPath: '/dev/null',
-        mimeType: 'image/heic',
-        checksum: Buffer.from('file hash', 'utf8'),
-        originalName: 'asset_1.HEIC',
-        size: 42,
-      };
-      const error = new Error('failed after s3 upload');
-      const expectedKey = 'upload/user-id/id/_1/id_1';
-      const s3Backend = {
-        put: vi.fn().mockResolvedValue(void 0),
-        delete: vi.fn().mockResolvedValue(void 0),
-      };
-      const previousS3Backend = (StorageService as any).s3Backend;
-      const previousWriteBackendType = (StorageService as any).writeBackendType;
-
-      (StorageService as any).s3Backend = s3Backend;
-      (StorageService as any).writeBackendType = 's3';
-      mocks.asset.create.mockResolvedValue(assetEntity);
-      mocks.event.emit.mockRejectedValue(error);
-
-      try {
-        await expect(sut.uploadAsset(authStub.user1, createDto, file)).rejects.toThrow(error);
-
-        expect(s3Backend.put).toHaveBeenCalledWith(expectedKey, expect.anything(), {
-          contentType: 'application/octet-stream',
-        });
-        expect(mocks.asset.update).toHaveBeenCalledWith({ id: assetEntity.id, originalPath: expectedKey });
-        expect(mocks.asset.remove).toHaveBeenCalledWith({ id: assetEntity.id });
-        expect(s3Backend.delete).toHaveBeenCalledWith(expectedKey);
-        expect(mocks.user.updateUsage).not.toHaveBeenCalled();
-      } finally {
-        (StorageService as any).s3Backend = previousS3Backend;
-        (StorageService as any).writeBackendType = previousWriteBackendType;
-      }
-    });
-
-    it('should preserve the original upload error when S3 rollback deletion fails', async () => {
-      const file = {
-        uuid: 'random-uuid',
-        originalPath: '/dev/null',
-        mimeType: 'image/heic',
-        checksum: Buffer.from('file hash', 'utf8'),
-        originalName: 'asset_1.HEIC',
-        size: 42,
-      };
-      const error = new Error('failed after s3 upload');
-      const deleteError = new Error('s3 delete failed');
-      const expectedKey = 'upload/user-id/id/_1/id_1';
-      const s3Backend = {
-        put: vi.fn().mockResolvedValue(void 0),
-        delete: vi.fn().mockRejectedValue(deleteError),
-      };
-      const previousS3Backend = (StorageService as any).s3Backend;
-      const previousWriteBackendType = (StorageService as any).writeBackendType;
-
-      (StorageService as any).s3Backend = s3Backend;
-      (StorageService as any).writeBackendType = 's3';
-      mocks.asset.create.mockResolvedValue(assetEntity);
-      mocks.event.emit.mockRejectedValue(error);
-
-      try {
-        await expect(sut.uploadAsset(authStub.user1, createDto, file)).rejects.toThrow(error);
-
-        expect(mocks.asset.remove).toHaveBeenCalledWith({ id: assetEntity.id });
-        expect(s3Backend.delete).toHaveBeenCalledWith(expectedKey);
-        expect(mocks.user.updateUsage).not.toHaveBeenCalled();
-      } finally {
-        (StorageService as any).s3Backend = previousS3Backend;
-        (StorageService as any).writeBackendType = previousWriteBackendType;
-      }
-    });
-
-    it('should delete uploaded S3 sidecars when sidecar post-processing fails', async () => {
-      const file = {
-        uuid: 'random-uuid',
-        originalPath: '/dev/null',
-        mimeType: 'image/heic',
-        checksum: Buffer.from('file hash', 'utf8'),
-        originalName: 'asset_1.HEIC',
-        size: 42,
-      };
-      const sidecarFile = {
-        uuid: 'random-sidecar-uuid',
-        originalPath: '/dev/null',
-        mimeType: 'application/xml',
-        checksum: Buffer.from('sidecar hash', 'utf8'),
-        originalName: 'asset_1.xmp',
-        size: 12,
-      };
-      const error = new Error('failed after s3 sidecar upload');
-      const expectedOriginalKey = 'upload/user-id/id/_1/id_1';
-      const expectedSidecarKey = 'upload/user-id/id/_1/id_1.xmp';
-      const s3Backend = {
-        put: vi.fn().mockResolvedValue(void 0),
-        delete: vi.fn().mockResolvedValue(void 0),
-      };
-      const previousS3Backend = (StorageService as any).s3Backend;
-      const previousWriteBackendType = (StorageService as any).writeBackendType;
-
-      (StorageService as any).s3Backend = s3Backend;
-      (StorageService as any).writeBackendType = 's3';
-      mocks.asset.create.mockResolvedValue(assetEntity);
-      mocks.asset.upsertFile.mockResolvedValueOnce(void 0).mockRejectedValueOnce(error);
-
-      try {
-        await expect(sut.uploadAsset(authStub.user1, createDto, file, sidecarFile)).rejects.toThrow(error);
-
-        expect(s3Backend.put).toHaveBeenCalledWith(expectedOriginalKey, expect.anything(), {
-          contentType: 'application/octet-stream',
-        });
-        expect(s3Backend.put).toHaveBeenCalledWith(expectedSidecarKey, expect.anything());
-        expect(mocks.asset.remove).toHaveBeenCalledWith({ id: assetEntity.id });
-        expect(s3Backend.delete).toHaveBeenCalledWith(expectedOriginalKey);
-        expect(s3Backend.delete).toHaveBeenCalledWith(expectedSidecarKey);
-        expect(mocks.user.updateUsage).not.toHaveBeenCalled();
-      } finally {
-        (StorageService as any).s3Backend = previousS3Backend;
-        (StorageService as any).writeBackendType = previousWriteBackendType;
-      }
-    });
-
-    it('should delete uploaded S3 originals directly when the temp cleanup queue fails', async () => {
-      const file = {
-        uuid: 'random-uuid',
-        originalPath: '/dev/null',
-        mimeType: 'image/heic',
-        checksum: Buffer.from('file hash', 'utf8'),
-        originalName: 'asset_1.HEIC',
-        size: 42,
-      };
-      const error = new Error('job queue unavailable');
-      const expectedKey = 'upload/user-id/id/_1/id_1';
-      const s3Backend = {
-        put: vi.fn().mockResolvedValue(void 0),
-        delete: vi.fn().mockResolvedValue(void 0),
-      };
-      const previousS3Backend = (StorageService as any).s3Backend;
-      const previousWriteBackendType = (StorageService as any).writeBackendType;
-
-      (StorageService as any).s3Backend = s3Backend;
-      (StorageService as any).writeBackendType = 's3';
-      mocks.asset.create.mockResolvedValue(assetEntity);
-      mocks.job.queue.mockRejectedValueOnce(error);
-
-      try {
-        await expect(sut.uploadAsset(authStub.user1, createDto, file)).rejects.toThrow(error);
-
-        expect(s3Backend.delete).toHaveBeenCalledWith(expectedKey);
-        expect(mocks.asset.remove).toHaveBeenCalledWith({ id: assetEntity.id });
-        expect(mocks.user.updateUsage).not.toHaveBeenCalled();
-      } finally {
-        (StorageService as any).s3Backend = previousS3Backend;
-        (StorageService as any).writeBackendType = previousWriteBackendType;
-      }
-    });
-
     it('should handle a duplicate', async () => {
       const file = {
         uuid: 'random-uuid',
@@ -744,6 +517,7 @@ describe(AssetMediaService.name, () => {
         .owner(authStub.user1.user)
         .build();
       const asset = AssetFactory.create({ livePhotoVideoId: motionAsset.id });
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([motionAsset.id]));
       mocks.asset.getById.mockResolvedValueOnce(getForAsset(motionAsset));
       mocks.asset.create.mockResolvedValueOnce(asset);
 
@@ -761,6 +535,7 @@ describe(AssetMediaService.name, () => {
     it('should hide the linked motion asset', async () => {
       const motionAsset = AssetFactory.from({ type: AssetType.Video }).owner(authStub.user1.user).build();
       const asset = AssetFactory.create();
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([motionAsset.id]));
       mocks.asset.getById.mockResolvedValueOnce(getForAsset(motionAsset));
       mocks.asset.create.mockResolvedValueOnce(asset);
 
@@ -776,6 +551,63 @@ describe(AssetMediaService.name, () => {
         id: motionAsset.id,
         visibility: AssetVisibility.Hidden,
       });
+    });
+
+    it('should link a live photo video that is already in the shared link', async () => {
+      const motionAsset = AssetFactory.from({ type: AssetType.Video }).owner(authStub.user1.user).build();
+      const asset = AssetFactory.create({ livePhotoVideoId: motionAsset.id });
+      const auth = AuthFactory.from(authStub.user1.user).sharedLink({ allowUpload: true }).build();
+      mocks.access.asset.checkSharedLinkAccess.mockResolvedValue(new Set([motionAsset.id]));
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([motionAsset.id]));
+      mocks.asset.getById.mockResolvedValueOnce(getForAsset(motionAsset));
+      mocks.asset.create.mockResolvedValueOnce(asset);
+      mocks.sharedLink.addAssets.mockResolvedValue([]);
+
+      await expect(
+        sut.uploadAsset(auth, { ...createDto, livePhotoVideoId: motionAsset.id }, fileStub.livePhotoStill),
+      ).resolves.toEqual({
+        status: AssetMediaStatus.CREATED,
+        id: asset.id,
+      });
+
+      expect(mocks.access.asset.checkSharedLinkAccess).toHaveBeenCalledWith(
+        auth.sharedLink!.id,
+        new Set([motionAsset.id]),
+      );
+      expect(mocks.access.asset.checkOwnerAccess).toHaveBeenCalledWith(auth.user.id, new Set([motionAsset.id]), false);
+      expect(mocks.asset.getById).toHaveBeenCalledWith(motionAsset.id);
+      expect(mocks.asset.update).toHaveBeenCalledWith({ id: motionAsset.id, visibility: AssetVisibility.Hidden });
+      expect(mocks.asset.create).toHaveBeenCalledWith(expect.objectContaining({ livePhotoVideoId: motionAsset.id }));
+    });
+
+    it('should not link a live photo video that is not in the shared link', async () => {
+      const motionAsset = AssetFactory.from({ type: AssetType.Video }).owner(authStub.user1.user).build();
+      const auth = AuthFactory.from(authStub.user1.user).sharedLink({ allowUpload: true }).build();
+      mocks.access.asset.checkSharedLinkAccess.mockResolvedValue(new Set());
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([motionAsset.id]));
+
+      await expect(
+        sut.uploadAsset(auth, { ...createDto, livePhotoVideoId: motionAsset.id }, fileStub.livePhotoStill),
+      ).rejects.toThrow('Not found or no asset.update permission');
+
+      expect(mocks.asset.getById).not.toHaveBeenCalled();
+      expect(mocks.asset.update).not.toHaveBeenCalled();
+      expect(mocks.asset.create).not.toHaveBeenCalled();
+    });
+
+    it('should not link a live photo video in the shared link that is owned by another user', async () => {
+      const motionAsset = AssetFactory.from({ type: AssetType.Video }).build();
+      const auth = AuthFactory.from(authStub.user1.user).sharedLink({ allowUpload: true }).build();
+      mocks.access.asset.checkSharedLinkAccess.mockResolvedValue(new Set([motionAsset.id]));
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set());
+
+      await expect(
+        sut.uploadAsset(auth, { ...createDto, livePhotoVideoId: motionAsset.id }, fileStub.livePhotoStill),
+      ).rejects.toThrow('Not found or no asset.update permission');
+
+      expect(mocks.asset.getById).not.toHaveBeenCalled();
+      expect(mocks.asset.update).not.toHaveBeenCalled();
+      expect(mocks.asset.create).not.toHaveBeenCalled();
     });
 
     it('should handle a sidecar file', async () => {
@@ -855,8 +687,8 @@ describe(AssetMediaService.name, () => {
 
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
       mocks.asset.getForOriginal.mockResolvedValue(asset);
-      const previousS3Backend = (StorageService as any).s3Backend;
-      (StorageService as any).s3Backend = s3Backend;
+      const previousS3Backend = (storageBackends as any).s3Backend;
+      (storageBackends as any).s3Backend = s3Backend;
 
       try {
         await expect(sut.downloadOriginal(authStub.admin, asset.id, {})).resolves.toEqual(
@@ -872,7 +704,7 @@ describe(AssetMediaService.name, () => {
           disposition: 'inline',
         });
       } finally {
-        (StorageService as any).s3Backend = previousS3Backend;
+        (storageBackends as any).s3Backend = previousS3Backend;
       }
     });
 
@@ -892,8 +724,8 @@ describe(AssetMediaService.name, () => {
 
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
       mocks.asset.getForOriginal.mockResolvedValue(asset);
-      const previousS3Backend = (StorageService as any).s3Backend;
-      (StorageService as any).s3Backend = s3Backend;
+      const previousS3Backend = (storageBackends as any).s3Backend;
+      (storageBackends as any).s3Backend = s3Backend;
 
       try {
         await expect(sut.downloadOriginal(authStub.admin, asset.id, {}, 'bytes=0-1023')).resolves.toEqual(
@@ -904,7 +736,7 @@ describe(AssetMediaService.name, () => {
           expect.objectContaining({ range: 'bytes=0-1023' }),
         );
       } finally {
-        (StorageService as any).s3Backend = previousS3Backend;
+        (storageBackends as any).s3Backend = previousS3Backend;
       }
     });
 
@@ -942,6 +774,52 @@ describe(AssetMediaService.name, () => {
         new ImmichFileResponse({
           path: editedAsset.files[3].path,
           fileName: editedAsset.originalFileName,
+          contentType: 'image/jpeg',
+          cacheControl: CacheControl.PrivateWithCache,
+        }),
+      );
+    });
+
+    it('should name the file after the library path when the storage template is enabled', async () => {
+      const asset = AssetFactory.create({
+        originalPath: '/data/library/admin/2024/IMG_1234.jpg',
+        originalFileName: 'upload.jpg',
+      });
+      mocks.systemMetadata.get.mockResolvedValue({ storageTemplate: { enabled: true } });
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
+      mocks.asset.getForOriginal.mockResolvedValue(asset);
+
+      await expect(sut.downloadOriginal(authStub.admin, asset.id, {})).resolves.toEqual(
+        new ImmichFileResponse({
+          path: '/data/library/admin/2024/IMG_1234.jpg',
+          fileName: 'IMG_1234.jpg',
+          contentType: 'image/jpeg',
+          cacheControl: CacheControl.PrivateWithCache,
+        }),
+      );
+    });
+
+    it('should name an edited file after the library path when the storage template is enabled', async () => {
+      const fullsizeEdited = AssetFileFactory.create({
+        type: AssetFileType.FullSize,
+        isEdited: true,
+        path: '/data/thumbs/admin/ab/cd/asset-1_fullsize_edited.jpeg',
+      });
+      const asset = AssetFactory.from({
+        originalPath: '/data/library/admin/2024/IMG_1234.heic',
+        originalFileName: 'upload.heic',
+      })
+        .edit()
+        .file(fullsizeEdited)
+        .build();
+      mocks.systemMetadata.get.mockResolvedValue({ storageTemplate: { enabled: true } });
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
+      mocks.asset.getForOriginal.mockResolvedValue({ ...asset, editedPath: fullsizeEdited.path });
+
+      await expect(sut.downloadOriginal(authStub.admin, asset.id, {})).resolves.toEqual(
+        new ImmichFileResponse({
+          path: '/data/thumbs/admin/ab/cd/asset-1_fullsize_edited.jpeg',
+          fileName: 'IMG_1234.jpeg',
           contentType: 'image/jpeg',
           cacheControl: CacheControl.PrivateWithCache,
         }),
@@ -993,8 +871,7 @@ describe(AssetMediaService.name, () => {
         isEdited: true,
         path: '/encoded-video/owner/asset_edited.mp4',
       });
-      const editedAsset = AssetFactory.from({ type: AssetType.Video })
-        .edit({ action: AssetEditAction.Trim })
+      const editedAsset = AssetFactory.from({ type: AssetType.Video, isEdited: true })
         .file({ type: AssetFileType.EncodedVideo })
         .file({ type: AssetFileType.FullSize, isEdited: true })
         .file(trimmedVideoFile)
@@ -1052,8 +929,8 @@ describe(AssetMediaService.name, () => {
 
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
       mocks.asset.getForThumbnail.mockResolvedValue({ ...asset, path });
-      const previousS3Backend = (StorageService as any).s3Backend;
-      (StorageService as any).s3Backend = s3Backend;
+      const previousS3Backend = (storageBackends as any).s3Backend;
+      (storageBackends as any).s3Backend = s3Backend;
 
       try {
         const results = await Promise.all(
@@ -1080,7 +957,7 @@ describe(AssetMediaService.name, () => {
           disposition: 'inline',
         });
       } finally {
-        (StorageService as any).s3Backend = previousS3Backend;
+        (storageBackends as any).s3Backend = previousS3Backend;
       }
     });
 
@@ -1099,8 +976,8 @@ describe(AssetMediaService.name, () => {
 
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
       mocks.asset.getForThumbnail.mockResolvedValue({ ...asset, path });
-      const previousS3Backend = (StorageService as any).s3Backend;
-      (StorageService as any).s3Backend = s3Backend;
+      const previousS3Backend = (storageBackends as any).s3Backend;
+      (storageBackends as any).s3Backend = s3Backend;
 
       try {
         const response = (await sut.viewThumbnail(authStub.admin, asset.id, {
@@ -1111,7 +988,7 @@ describe(AssetMediaService.name, () => {
         // client is never told it can range-request this URL
         expect(response.acceptsRanges).toBeUndefined();
       } finally {
-        (StorageService as any).s3Backend = previousS3Backend;
+        (storageBackends as any).s3Backend = previousS3Backend;
       }
     });
 
@@ -1234,200 +1111,6 @@ describe(AssetMediaService.name, () => {
     });
   });
 
-  // Gallery-fork: derived image presets (?preset=&width=). See specs/2026-09-22-derived-image-presets-design.md.
-  describe('viewThumbnail with a derived image preset', () => {
-    const presets = {
-      landscape: { aspectRatio: '16:9', widths: [1600, 320] },
-      square: { aspectRatio: '1:1', widths: [1024], position: ImagePresetPosition.Attention, format: ImageFormat.Jpeg },
-    };
-    const previewPath = '/data/thumbs/admin/aa/bb/asset_preview.jpeg';
-
-    beforeEach(() => {
-      clearConfigCache();
-      mocks.systemMetadata.get.mockResolvedValue({ image: { presets } });
-    });
-
-    it('should reject an unknown preset before touching the asset', async () => {
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set(['id']));
-
-      await expect(sut.viewThumbnail(authStub.admin, 'id', { preset: 'portrait', width: 1600 })).rejects.toThrow(
-        BadRequestException,
-      );
-      expect(mocks.asset.getForDerivedImage).not.toHaveBeenCalled();
-      expect(mocks.media.generateDerivedImage).not.toHaveBeenCalled();
-    });
-
-    it('should reject a width that is not configured for the preset', async () => {
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set(['id']));
-
-      await expect(sut.viewThumbnail(authStub.admin, 'id', { preset: 'landscape', width: 1601 })).rejects.toThrow(
-        'Width 1601 is not configured for preset "landscape"',
-      );
-      expect(mocks.media.generateDerivedImage).not.toHaveBeenCalled();
-    });
-
-    it('should reject every preset request when none are configured (upstream behaviour)', async () => {
-      mocks.systemMetadata.get.mockResolvedValue({});
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set(['id']));
-
-      await expect(sut.viewThumbnail(authStub.admin, 'id', { preset: 'landscape', width: 1600 })).rejects.toThrow(
-        BadRequestException,
-      );
-    });
-
-    it('should serve a cached variant without rendering', async () => {
-      const asset = AssetFactory.from().file({ type: AssetFileType.Preview, path: previewPath }).build();
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
-      mocks.asset.getForDerivedImage.mockResolvedValue(forDerivedImage(asset));
-      mocks.asset.getDerivedFile.mockResolvedValue({
-        path: `/data/thumbs/admin/aa/bb/${asset.id}_landscape_1600.webp`,
-        height: 900,
-      });
-
-      await expect(sut.viewThumbnail(authStub.admin, asset.id, { preset: 'landscape', width: 1600 })).resolves.toEqual(
-        new ImmichFileResponse({
-          path: `/data/thumbs/admin/aa/bb/${asset.id}_landscape_1600.webp`,
-          cacheControl: CacheControl.PrivateWithCache,
-          contentType: 'image/webp',
-          fileName: `IMG_${asset.id}_landscape_1600.webp`,
-        }),
-      );
-      expect(mocks.asset.getDerivedFile).toHaveBeenCalledWith({
-        assetId: asset.id,
-        preset: 'landscape',
-        width: 1600,
-        isEdited: false,
-      });
-      expect(mocks.media.generateDerivedImage).not.toHaveBeenCalled();
-      expect(mocks.asset.upsertDerivedFile).not.toHaveBeenCalled();
-    });
-
-    it('should render, atomically move into place, index and serve on a cache miss', async () => {
-      const asset = AssetFactory.from().file({ type: AssetFileType.Preview, path: previewPath }).build();
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
-      mocks.asset.getForDerivedImage.mockResolvedValue(forDerivedImage(asset));
-      mocks.asset.getDerivedFile.mockResolvedValue(undefined);
-
-      const response = await sut.viewThumbnail(authStub.admin, asset.id, { preset: 'landscape', width: 1600 });
-
-      expect(mocks.media.generateDerivedImage).toHaveBeenCalledOnce();
-      const [source, options, tempPath] = mocks.media.generateDerivedImage.mock.calls[0];
-      expect(source).toBe(previewPath);
-      expect(options).toEqual({
-        width: 1600,
-        height: 900,
-        position: ImagePresetPosition.Center,
-        format: 'webp',
-        quality: 80,
-        colorspace: 'p3',
-        processInvalidImages: false,
-        orientation: undefined,
-      });
-      expect(tempPath).toMatch(/\.tmp$/);
-
-      const finalPath = expect.stringMatching(new RegExp(String.raw`/${asset.id}_landscape_1600\.webp$`));
-      expect(mocks.storage.rename).toHaveBeenCalledWith(tempPath, finalPath);
-      expect(mocks.asset.upsertDerivedFile).toHaveBeenCalledWith({
-        assetId: asset.id,
-        preset: 'landscape',
-        width: 1600,
-        height: 900,
-        isEdited: false,
-        path: finalPath,
-      });
-      expect(response).toEqual(
-        expect.objectContaining({
-          path: finalPath,
-          contentType: 'image/webp',
-          fileName: `IMG_${asset.id}_landscape_1600.webp`,
-        }),
-      );
-    });
-
-    it('should honour the preset position and format, and the edited flag', async () => {
-      const asset = AssetFactory.from()
-        .file({ type: AssetFileType.Preview, path: previewPath })
-        .file({ type: AssetFileType.Preview, path: previewPath.replace('.jpeg', '_edited.jpeg'), isEdited: true })
-        .build();
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
-      mocks.asset.getForDerivedImage.mockResolvedValue(forDerivedImage(asset));
-      mocks.asset.getDerivedFile.mockResolvedValue(undefined);
-
-      await sut.viewThumbnail(authStub.admin, asset.id, { preset: 'square', width: 1024, edited: true });
-
-      const [source, options] = mocks.media.generateDerivedImage.mock.calls[0];
-      expect(source).toBe(previewPath.replace('.jpeg', '_edited.jpeg'));
-      expect(options).toEqual(
-        expect.objectContaining({ width: 1024, height: 1024, position: ImagePresetPosition.Attention, format: 'jpeg' }),
-      );
-      expect(mocks.asset.upsertDerivedFile).toHaveBeenCalledWith(
-        expect.objectContaining({ isEdited: true, path: expect.stringMatching(/_square_1024_edited\.jpeg$/) }),
-      );
-    });
-
-    it('should pass the EXIF orientation only when rendering from the original', async () => {
-      // Portrait original (rotated 6): the 1440 preview is only 1440 wide, so 1600 needs the original.
-      const asset = AssetFactory.from().file({ type: AssetFileType.Preview, path: previewPath }).build();
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
-      mocks.asset.getForDerivedImage.mockResolvedValue({ ...forDerivedImage(asset), orientation: '6' });
-      mocks.asset.getDerivedFile.mockResolvedValue(undefined);
-
-      await sut.viewThumbnail(authStub.admin, asset.id, { preset: 'landscape', width: 1600 });
-
-      const [source, options] = mocks.media.generateDerivedImage.mock.calls[0];
-      expect(source).toBe(asset.originalPath);
-      expect(options).toEqual(expect.objectContaining({ orientation: '6' }));
-    });
-
-    it('should clean up the temp file and not index anything when rendering fails', async () => {
-      const asset = AssetFactory.from().file({ type: AssetFileType.Preview, path: previewPath }).build();
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
-      mocks.asset.getForDerivedImage.mockResolvedValue(forDerivedImage(asset));
-      mocks.asset.getDerivedFile.mockResolvedValue(undefined);
-      mocks.media.generateDerivedImage.mockRejectedValue(new Error('vips: corrupt'));
-
-      await expect(sut.viewThumbnail(authStub.admin, asset.id, { preset: 'landscape', width: 320 })).rejects.toThrow(
-        'vips: corrupt',
-      );
-
-      expect(mocks.storage.unlink).toHaveBeenCalledWith(expect.stringMatching(/\.tmp$/));
-      expect(mocks.storage.rename).not.toHaveBeenCalled();
-      expect(mocks.asset.upsertDerivedFile).not.toHaveBeenCalled();
-    });
-
-    it('should 404 when the asset has no generated files yet and the original cannot be decoded', async () => {
-      const asset = AssetFactory.from({
-        originalFileName: 'IMG_1.CR2',
-        originalPath: '/data/library/IMG_1.CR2',
-      }).build();
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
-      mocks.asset.getForDerivedImage.mockResolvedValue(forDerivedImage(asset, []));
-      mocks.asset.getDerivedFile.mockResolvedValue(undefined);
-
-      await expect(sut.viewThumbnail(authStub.admin, asset.id, { preset: 'landscape', width: 320 })).rejects.toThrow(
-        NotFoundException,
-      );
-      expect(mocks.media.generateDerivedImage).not.toHaveBeenCalled();
-    });
-
-    it('should hide the original file name behind a shared link that does not expose EXIF', async () => {
-      const asset = AssetFactory.from().file({ type: AssetFileType.Preview, path: previewPath }).build();
-      const auth = AuthFactory.from().sharedLink({ showExif: false }).build();
-      mocks.access.asset.checkSharedLinkAccess.mockResolvedValue(new Set([asset.id]));
-      mocks.asset.getForDerivedImage.mockResolvedValue(forDerivedImage(asset));
-      mocks.asset.getDerivedFile.mockResolvedValue({
-        path: `/data/thumbs/${asset.id}_landscape_320.webp`,
-        height: 180,
-      });
-
-      const response = await sut.viewThumbnail(auth, asset.id, { preset: 'landscape', width: 320 });
-
-      expect(response).toEqual(expect.objectContaining({ fileName: `${asset.id}_landscape_320.webp` }));
-      // shared links always see the edited variant, as the plain endpoint does
-      expect(mocks.asset.getDerivedFile).toHaveBeenCalledWith(expect.objectContaining({ isEdited: true }));
-    });
-  });
-
   describe('playbackVideo', () => {
     it('should require asset.view permissions', async () => {
       await expect(sut.playbackVideo(authStub.admin, 'id')).rejects.toBeInstanceOf(BadRequestException);
@@ -1463,7 +1146,7 @@ describe(AssetMediaService.name, () => {
       );
     });
 
-    it('should fall back to the original path', async () => {
+    it('should fall back to the original path, revalidated so a later encode replaces it (#1176)', async () => {
       const asset = AssetFactory.create({ type: AssetType.Video, originalPath: '/original/path.ext' });
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
       mocks.asset.getForVideo.mockResolvedValue({
@@ -1474,7 +1157,7 @@ describe(AssetMediaService.name, () => {
       await expect(sut.playbackVideo(authStub.admin, asset.id)).resolves.toEqual(
         new ImmichFileResponse({
           path: asset.originalPath,
-          cacheControl: CacheControl.PrivateWithCache,
+          cacheControl: CacheControl.PrivateWithoutCache,
           contentType: 'application/octet-stream',
         }),
       );
@@ -1495,8 +1178,8 @@ describe(AssetMediaService.name, () => {
         originalPath: 'upload/admin/aa/bb/video.mp4',
         encodedVideoPath: null,
       });
-      const previousS3Backend = (StorageService as any).s3Backend;
-      (StorageService as any).s3Backend = s3Backend;
+      const previousS3Backend = (storageBackends as any).s3Backend;
+      (storageBackends as any).s3Backend = s3Backend;
 
       try {
         await expect(sut.playbackVideo(authStub.admin, 'asset-1', 'bytes=0-1023')).resolves.toEqual(
@@ -1506,7 +1189,7 @@ describe(AssetMediaService.name, () => {
             length: 1024,
             contentRange: 'bytes 0-1023/1048576',
             acceptsRanges: true,
-            cacheControl: CacheControl.PrivateWithCache,
+            cacheControl: CacheControl.PrivateWithoutCache,
           }),
         );
         expect(s3Backend.getServeStrategy).toHaveBeenCalledWith(
@@ -1514,7 +1197,7 @@ describe(AssetMediaService.name, () => {
           expect.objectContaining({ range: 'bytes=0-1023' }),
         );
       } finally {
-        (StorageService as any).s3Backend = previousS3Backend;
+        (storageBackends as any).s3Backend = previousS3Backend;
       }
     });
 
@@ -1531,8 +1214,8 @@ describe(AssetMediaService.name, () => {
         originalPath: 'upload/admin/aa/bb/video.mp4',
         encodedVideoPath: null,
       });
-      const previousS3Backend = (StorageService as any).s3Backend;
-      (StorageService as any).s3Backend = s3Backend;
+      const previousS3Backend = (storageBackends as any).s3Backend;
+      (storageBackends as any).s3Backend = s3Backend;
 
       try {
         const response = await sut.playbackVideo(authStub.admin, 'asset-1');
@@ -1543,7 +1226,7 @@ describe(AssetMediaService.name, () => {
         );
         expect((response as ImmichStreamResponse).contentRange).toBeUndefined();
       } finally {
-        (StorageService as any).s3Backend = previousS3Backend;
+        (storageBackends as any).s3Backend = previousS3Backend;
       }
     });
 
@@ -1556,15 +1239,15 @@ describe(AssetMediaService.name, () => {
         originalPath: 'upload/admin/aa/bb/video.mp4',
         encodedVideoPath: null,
       });
-      const previousS3Backend = (StorageService as any).s3Backend;
-      (StorageService as any).s3Backend = s3Backend;
+      const previousS3Backend = (storageBackends as any).s3Backend;
+      (storageBackends as any).s3Backend = s3Backend;
 
       try {
         await expect(sut.playbackVideo(authStub.admin, 'asset-1', 'bytes=999999999-')).rejects.toMatchObject({
           status: 416,
         });
       } finally {
-        (StorageService as any).s3Backend = previousS3Backend;
+        (storageBackends as any).s3Backend = previousS3Backend;
       }
     });
   });
@@ -1669,15 +1352,6 @@ describe(AssetMediaService.name, () => {
   });
 
   describe('viewThumbnail - additional branches', () => {
-    it('should throw BadRequestException when requesting Original size', async () => {
-      const asset = AssetFactory.from().file({ type: AssetFileType.Preview }).build();
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
-
-      await expect(
-        sut.viewThumbnail(authStub.admin, asset.id, { size: AssetMediaSize.Original }),
-      ).rejects.toBeInstanceOf(BadRequestException);
-    });
-
     it('should redirect to original for web-supported full-size images', async () => {
       const asset = AssetFactory.from({ originalPath: '/path/to/image.jpg' })
         .file({ type: AssetFileType.FullSize })

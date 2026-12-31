@@ -1,23 +1,26 @@
 import { Kysely } from 'kysely';
-import { AssetVisibility, JobName, Permission } from 'src/enum';
-import { AccessRepository } from 'src/repositories/access.repository';
-import { AlbumUserRepository } from 'src/repositories/album-user.repository';
-import { AlbumRepository } from 'src/repositories/album.repository';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { EventRepository } from 'src/repositories/event.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { StorageRepository } from 'src/repositories/storage.repository';
-import { UserRepository } from 'src/repositories/user.repository';
-import { DB } from 'src/schema';
-import { AlbumService } from 'src/services/album.service';
-import { checkAccess } from 'src/utils/access';
-import { inAlbums } from 'src/utils/database';
-import { spaceContributedAssetExists } from 'src/utils/shared-space-album-scope';
-import { newMediumService } from 'test/medium.factory';
-import { factory } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
+import { AssetVisibility, JobName, Permission } from 'src/enum.js';
+import { SpaceAlbumRepository } from 'src/gallery/repositories/space-album.repository.js';
+import { GalleryAlbumService } from 'src/gallery/services/gallery-album.service.js';
+import { AccessRepository } from 'src/repositories/access.repository.js';
+import { AlbumUserRepository } from 'src/repositories/album-user.repository.js';
+import { AlbumRepository } from 'src/repositories/album.repository.js';
+import { AssetRepository } from 'src/repositories/asset.repository.js';
+import { EventRepository } from 'src/repositories/event.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { ResourceRepository } from 'src/repositories/resource.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { StorageRepository } from 'src/repositories/storage.repository.js';
+import { UserRepository } from 'src/repositories/user.repository.js';
+import { DB } from 'src/schema/index.js';
+import { AlbumService } from 'src/services/album.service.js';
+import { checkAccess } from 'src/utils/access.js';
+import { inAlbums } from 'src/utils/database.js';
+import { spaceContributedAssetExists } from 'src/utils/shared-space-album-scope.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { factory } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 // -------------------------------------------------------------------------------------------------
 // Cross-owner contribution permission matrix (#764)
@@ -42,6 +45,7 @@ const setup = () => {
   const result = newMediumService(AlbumService, {
     database: db,
     real: [
+      SpaceAlbumRepository,
       AccessRepository,
       AlbumRepository,
       AlbumUserRepository,
@@ -49,7 +53,7 @@ const setup = () => {
       SharedSpaceRepository,
       UserRepository,
     ],
-    mock: [EventRepository, LoggingRepository, JobRepository, StorageRepository],
+    mock: [ResourceRepository, EventRepository, LoggingRepository, JobRepository, StorageRepository],
   });
   // The owned-asset path emits AlbumUpdate / AlbumAssetsAdd; give the auto-mock a no-op resolution.
   result.ctx.getMock(EventRepository).emit.mockResolvedValue(void 0);
@@ -88,7 +92,13 @@ describe('AlbumService — cross-owner contribution permission matrix (#764)', (
       .selectFrom('asset')
       .select('asset.id')
       .where('asset.id', '=', assetId)
-      .where((eb) => spaceContributedAssetExists(eb, { correlateAssetId: 'asset.id', scope: { memberUserId: userId } }))
+      .where((eb) =>
+        spaceContributedAssetExists(eb, {
+          correlateAssetId: 'asset.id',
+          scope: { memberUserId: userId },
+          albumTimelineGate: 'none',
+        }),
+      )
       .execute();
     return rows.length > 0;
   };
@@ -228,6 +238,139 @@ describe('AlbumService — cross-owner contribution permission matrix (#764)', (
       expect(byId[freshCarol.id]).toEqual({ id: freshCarol.id, success: true });
       expect(byId[freshOwn.id]).toEqual({ id: freshOwn.id, success: true });
       expect(byId[assetOnlyInT]).toEqual({ id: assetOnlyInT, success: false, error: 'no_permission' });
+    });
+
+    it('space Editor contributes a non-owned asset from an external library linked to the space', async () => {
+      const { ctx } = setup();
+      const { library } = await ctx.newLibrary({ ownerId: actors.carol.id });
+      await ctx.newSharedSpaceLibrary({ spaceId: spaceS, libraryId: library.id, addedById: actors.carol.id });
+      const { asset } = await ctx.newAsset({
+        ownerId: actors.carol.id,
+        libraryId: library.id,
+        visibility: AssetVisibility.Timeline,
+      });
+
+      const [res] = await sut.addAssets(authOf('spaceEditor'), albumL, { ids: [asset.id] });
+      expect(res).toEqual({ id: asset.id, success: true });
+      expect(await isContributionRow(asset.id)).toMatchObject({ albumId: albumL, spaceId: spaceS });
+      expect(await isAlbumAssetRow(asset.id)).toBe(false);
+    });
+
+    it('bulk path (addAssetsToAlbums) lets a space Editor contribute a non-owned pool asset', async () => {
+      const { ctx } = setup();
+      const { asset } = await ctx.newAsset({ ownerId: actors.carol.id, visibility: AssetVisibility.Timeline });
+      await ctx.newSharedSpaceAsset({ spaceId: spaceS, assetId: asset.id, addedById: actors.carol.id });
+      const { result: second } = await ctx.newAlbum({ ownerId: actors.spaceEditor.id, albumName: 'Second linked' });
+      await spaceRepo.addAlbum({ spaceId: spaceS, albumId: second.id, addedById: actors.spaceOwner.id });
+
+      const res = await sut.addAssetsToAlbums(authOf('spaceEditor'), {
+        albumIds: [albumL, second.id],
+        assetIds: [asset.id],
+      });
+      expect(res).toEqual({ success: true });
+      expect(await isContributionRow(asset.id)).toMatchObject({ albumId: albumL, spaceId: spaceS });
+      expect(await isAlbumAssetRow(asset.id)).toBe(false);
+
+      const again = await sut.addAssetsToAlbums(authOf('spaceEditor'), {
+        albumIds: [albumL, second.id],
+        assetIds: [asset.id],
+      });
+      expect(again).toEqual({ success: false, error: 'duplicate' });
+    });
+
+    it('bulk path still refuses a non-owned asset for albums not linked to the space → NO_PERMISSION', async () => {
+      const { ctx } = setup();
+      const { asset } = await ctx.newAsset({ ownerId: actors.carol.id, visibility: AssetVisibility.Timeline });
+      await ctx.newSharedSpaceAsset({ spaceId: spaceS, assetId: asset.id, addedById: actors.carol.id });
+      const { result: own } = await ctx.newAlbum({ ownerId: actors.spaceEditor.id, albumName: 'Personal 1' });
+      const { result: own2 } = await ctx.newAlbum({ ownerId: actors.spaceEditor.id, albumName: 'Personal 2' });
+
+      const res = await sut.addAssetsToAlbums(authOf('spaceEditor'), {
+        albumIds: [own.id, own2.id],
+        assetIds: [asset.id],
+      });
+      expect(res).toEqual({ success: false, error: 'no_permission' });
+      const rows = await db.selectFrom('album_space_asset').select('albumId').where('assetId', '=', asset.id).execute();
+      expect(rows).toEqual([]);
+    });
+  });
+
+  // ===============================================================================================
+  // ADD TARGETS — the picker's read-only view of the ADD rules above
+  // ===============================================================================================
+  describe('ADD TARGETS', () => {
+    // POST /albums/add-targets lives on the fork's GalleryAlbumService, over the same database.
+    const targets = {
+      getAddTargets: (...args: Parameters<GalleryAlbumService['getAddTargets']>) =>
+        newMediumService(GalleryAlbumService, {
+          database: db,
+          real: [AccessRepository, SharedSpaceRepository],
+          mock: [ResourceRepository, LoggingRepository],
+        }).sut.getAddTargets(...args),
+    };
+
+    it('non-owned space photo: only the space-linked album is a target, and nothing is shareable', async () => {
+      const { ctx } = setup();
+      const { asset } = await ctx.newAsset({ ownerId: actors.carol.id, visibility: AssetVisibility.Timeline });
+      await ctx.newSharedSpaceAsset({ spaceId: spaceS, assetId: asset.id, addedById: actors.carol.id });
+      const { result: own } = await ctx.newAlbum({ ownerId: actors.spaceEditor.id, albumName: 'Personal' });
+
+      const res = await targets.getAddTargets(authOf('spaceEditor'), {
+        albumIds: [albumL, own.id],
+        assetIds: [asset.id],
+      });
+      expect(res).toEqual({ albums: [{ albumId: albumL, acceptedAssetCount: 1 }], shareableAssetCount: 0 });
+    });
+
+    it('non-owned external-library photo linked to the space counts for the linked album', async () => {
+      const { ctx } = setup();
+      const { library } = await ctx.newLibrary({ ownerId: actors.carol.id });
+      await ctx.newSharedSpaceLibrary({ spaceId: spaceS, libraryId: library.id });
+      const { asset } = await ctx.newAsset({
+        ownerId: actors.carol.id,
+        libraryId: library.id,
+        visibility: AssetVisibility.Timeline,
+      });
+
+      const res = await targets.getAddTargets(authOf('spaceEditor'), { albumIds: [albumL], assetIds: [asset.id] });
+      expect(res.albums).toEqual([{ albumId: albumL, acceptedAssetCount: 1 }]);
+    });
+
+    it('mixed selection: a personal album takes the owned part, the linked album takes both', async () => {
+      const { ctx } = setup();
+      const { asset: theirs } = await ctx.newAsset({ ownerId: actors.carol.id, visibility: AssetVisibility.Timeline });
+      await ctx.newSharedSpaceAsset({ spaceId: spaceS, assetId: theirs.id, addedById: actors.carol.id });
+      const { asset: mine } = await ctx.newAsset({
+        ownerId: actors.spaceEditor.id,
+        visibility: AssetVisibility.Timeline,
+      });
+      const { result: own } = await ctx.newAlbum({ ownerId: actors.spaceEditor.id, albumName: 'Personal' });
+
+      const res = await targets.getAddTargets(authOf('spaceEditor'), {
+        albumIds: [albumL, own.id],
+        assetIds: [theirs.id, mine.id],
+      });
+      expect(res.shareableAssetCount).toBe(1);
+      expect(res.albums).toEqual(
+        expect.arrayContaining([
+          { albumId: albumL, acceptedAssetCount: 2 },
+          { albumId: own.id, acceptedAssetCount: 1 },
+        ]),
+      );
+      expect(res.albums).toHaveLength(2);
+    });
+
+    it('space Viewer gets no targets for a non-owned photo (no AlbumAssetCreate on the linked album)', async () => {
+      const res = await targets.getAddTargets(authOf('spaceViewer'), { albumIds: [albumL], assetIds: [assetCarol] });
+      expect(res).toEqual({ albums: [], shareableAssetCount: 0 });
+    });
+
+    it('Hidden and other-space assets are not counted', async () => {
+      const res = await targets.getAddTargets(authOf('spaceEditor'), {
+        albumIds: [albumL],
+        assetIds: [assetHidden, assetOnlyInT],
+      });
+      expect(res).toEqual({ albums: [], shareableAssetCount: 0 });
     });
   });
 
@@ -479,6 +622,64 @@ describe('AlbumService — cross-owner contribution permission matrix (#764)', (
   // FACE MATCH ENQUEUE (P1-7 / D3) — a successful contribution enqueues a targeted per-asset face
   // match job so a contribution's faces reach space People without waiting for a coarse reconcile.
   // ===============================================================================================
+  // ===============================================================================================
+  // COVER — a contribution can be the album cover, and keeps it while it is live (#1153)
+  // ===============================================================================================
+  describe('COVER (#1153)', () => {
+    // eslint-disable-next-line unicorn/consistent-function-scoping -- closes over the shared fixture (db, albumL)
+    const coverOf = async () => {
+      const album = await db
+        .selectFrom('album')
+        .select('albumThumbnailAssetId')
+        .where('id', '=', albumL)
+        .executeTakeFirstOrThrow();
+      return album.albumThumbnailAssetId;
+    };
+
+    // eslint-disable-next-line unicorn/consistent-function-scoping -- closes over the shared fixture (sut, actors, spaceS, albumL)
+    const contributeFresh = async () => {
+      const { ctx } = setup();
+      const { asset } = await ctx.newAsset({ ownerId: actors.carol.id, visibility: AssetVisibility.Timeline });
+      await ctx.newSharedSpaceAsset({ spaceId: spaceS, assetId: asset.id, addedById: actors.carol.id });
+      const [res] = await sut.addAssets(authOf('albumOwner'), albumL, { ids: [asset.id] });
+      expect(res.success).toBe(true);
+      expect(await isContributionRow(asset.id)).toBeTruthy();
+      return asset.id;
+    };
+
+    it('the album owner (a space Editor) sets a contributed photo as the cover, and it survives the thumbnail refresh', async () => {
+      const assetId = await contributeFresh();
+
+      const updated = await sut.update(authOf('albumOwner'), albumL, { albumThumbnailAssetId: assetId });
+      expect(updated.albumThumbnailAssetId).toBe(assetId);
+
+      // get() runs updateThumbnails first, which used to reset any cover without an album_asset row.
+      const album = await sut.get(authOf('albumOwner'), albumL);
+      expect(album.albumThumbnailAssetId).toBe(assetId);
+      expect(await coverOf()).toBe(assetId);
+    });
+
+    it('a photo that is not in the album is still rejected as the cover', async () => {
+      await expect(sut.update(authOf('albumOwner'), albumL, { albumThumbnailAssetId: assetOnlyInT })).rejects.toThrow(
+        'Invalid album thumbnail',
+      );
+    });
+
+    it('unlinking the album from the space lets the thumbnail refresh replace the contributed cover', async () => {
+      const assetId = await contributeFresh();
+      await sut.update(authOf('albumOwner'), albumL, { albumThumbnailAssetId: assetId });
+      const albumRepo = setup().ctx.get(AlbumRepository);
+
+      await spaceRepo.removeAlbum(spaceS, albumL);
+      try {
+        await albumRepo.updateThumbnails();
+        expect(await coverOf()).not.toBe(assetId);
+      } finally {
+        await spaceRepo.addAlbum({ spaceId: spaceS, albumId: albumL, addedById: actors.spaceOwner.id });
+      }
+    });
+  });
+
   describe('FACE MATCH ENQUEUE (P1-7 / D3)', () => {
     it('a successful contribution enqueues SharedSpaceFaceMatch for its (spaceId, assetId) when the space has face recognition on', async () => {
       const { ctx: freshCtx, sut: freshSut } = setup();

@@ -1,16 +1,21 @@
 name: Docs build
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/*']
   pull_request:
   release:
     types: [published]
+  # gallery-fork: a published Gallery release starts this, so the compatibility table follows it
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions: {}
+
+env:
+  MISE_ENV: ci
 
 jobs:
   pre-job:
@@ -22,12 +27,13 @@ jobs:
     steps:
       - name: Check what should run
         id: check
-        uses: immich-app/devtools/actions/pre-job@91f342bb4477c4bc10c576ae739da875d85aa164 # pre-job-action-v2.0.4
+        uses: immich-app/devtools/actions/pre-job@75493d49052d536863fc96100086782c5279b145 # pre-job-action-v2.1.1
         with:
           github-token: ${{ github.token }}
           filters: |
             docs:
               - 'docs/**'
+              - 'deployment/**'
             open-api:
               - 'open-api/immich-openapi-specs.json'
           force-filters: |
@@ -48,27 +54,40 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
 
       - name: Setup Mise
-        uses: immich-app/devtools/actions/use-mise@3bca63ca3c15020293b36b51737a3ee2c773340b # use-mise-action-v3.1.0
+        uses: immich-app/devtools/actions/use-mise@e92a4508ccceb1df90266909c3d6a11346af1ca3 # use-mise-action-v3.2.5
         with:
           github_token: ${{ github.token }}
 
       - name: Run install
         run: pnpm install
 
+      # gallery-fork: the committed table is only older, never wrong, so a GitHub hiccup must not fail the docs
+      - name: Update the Immich compatibility table
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node ../.github/scripts/immich-compatibility.mjs || echo "::warning::Could not update the compatibility table"
+
       - name: Check formatting
         run: pnpm format
+
+      - name: Lint
+        # Gallery's own pages are written in title case and use words outside upstream's vocabulary: 357 findings when
+        # upstream added this lint (immich-33700, immich-33701).
+        if: false
+        run: mise //docs:lint
 
       - name: Run build
         run: pnpm build
 
       - name: Upload build output
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: docs-build-output
           path: docs/build/

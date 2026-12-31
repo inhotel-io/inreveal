@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:auto_route/auto_route.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
@@ -5,32 +6,38 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/album/album.model.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
-import 'package:immich_mobile/extensions/translate_extensions.dart';
+import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/presentation/widgets/images/thumbnail.widget.dart';
 import 'package:immich_mobile/providers/infrastructure/album.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/asset.provider.dart';
 import 'package:immich_mobile/providers/user.provider.dart';
 import 'package:immich_mobile/utils/space_link_album_candidates.dart';
 
-/// Space Link-Album Picker — Surface 4 of the Phase-2B design.
+/// Space Link-Album Picker.
+///
+/// Layout: "Surfaces > 4 — Link picker" in
+/// `specs/2026-06-15-space-albums-phase2-mobile-design.md`.
 ///
 /// Pushed via [SpaceLinkAlbumRoute(spaceId, linkedAlbumIds)].
 ///
 /// Shows the albums the current user **owns or can edit** that are **not yet**
 /// linked to the space. The user selects one or more, then taps "Link (N)" to
 /// confirm. The page returns the selected ids via [onAlbumsPicked] and
-/// [context.maybePop(List<String>)] — it does NOT call the link API (that is
-/// B6's responsibility).
+/// [context.maybePop(List<String>)] — it does NOT call the link API. That is the
+/// caller's job ([SpaceDetailPage], which owns the PUT loop and the sync-nudge),
+/// so this page stays a pure picker and can be widget-tested without a server.
 ///
 /// Searchable multi-select: checkbox + cover thumbnail + name + asset count.
 /// Empty state shown when no candidates are available.
 @RoutePage()
 class SpaceLinkAlbumPage extends HookConsumerWidget {
+  // ignore: unused-code
   final String spaceId;
   final List<String> linkedAlbumIds;
 
-  /// Called with the selected album ids when the user confirms.
-  /// No-op by default; B6 replaces with the PUT loop + sync-nudge.
+  /// Called with the selected album ids when the user confirms. Defaults to a
+  /// no-op so the page can be pumped standalone; the caller supplies the PUT
+  /// loop and the sync-nudge.
   final void Function(List<String> ids) onAlbumsPicked;
 
   const SpaceLinkAlbumPage({
@@ -82,20 +89,20 @@ class SpaceLinkAlbumPage extends HookConsumerWidget {
       // Use AutoRouter's maybePop when available (normal app), fall back to
       // Navigator for test environments that wrap with plain MaterialApp.
       try {
-        context.maybePop(ids);
+        unawaited(context.maybePop(ids));
       } catch (_) {
-        Navigator.of(context).maybePop(ids);
+        unawaited(Navigator.of(context).maybePop(ids));
       }
     }
 
     final selectedCount = selectedIds.value.length;
     final confirmLabel = selectedCount > 0
-        ? 'space_link_album_confirm_count'.t(context: context, args: {'count': selectedCount})
-        : 'link'.t(context: context);
+        ? context.t.space_link_album_confirm_count(count: selectedCount)
+        : context.t.link;
 
     return Scaffold(
       appBar: AppBar(
-        title: Text('space_link_album_page_title'.t(context: context)),
+        title: Text(context.t.space_link_album_page_title),
         centerTitle: false,
         leading: IconButton(icon: const Icon(Icons.close_rounded), onPressed: () => context.maybePop()),
         actions: [
@@ -121,12 +128,12 @@ class SpaceLinkAlbumPage extends HookConsumerWidget {
             child: TextField(
               controller: queryController,
               decoration: InputDecoration(
-                hintText: 'search_albums'.t(context: context),
+                hintText: context.t.search_albums,
                 prefixIcon: const Icon(Icons.search_rounded),
                 border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
                 filled: true,
                 fillColor: context.colorScheme.surfaceContainerHigh,
-                contentPadding: const EdgeInsets.symmetric(vertical: 0),
+                contentPadding: EdgeInsets.zero,
               ),
             ),
           ),
@@ -145,7 +152,7 @@ class SpaceLinkAlbumPage extends HookConsumerWidget {
                         ),
                         const SizedBox(height: 12),
                         Text(
-                          'spaces_linked_albums_no_albums'.t(context: context),
+                          context.t.spaces_linked_albums_no_albums,
                           style: context.textTheme.titleMedium?.copyWith(color: context.colorScheme.onSurfaceVariant),
                         ),
                       ],
@@ -195,7 +202,7 @@ class _AlbumRow extends StatelessWidget {
         style: const TextStyle(fontWeight: FontWeight.w500),
       ),
       subtitle: Text(
-        'space_album_photo_count'.t(context: context, args: {'count': album.assetCount.toString()}),
+        context.t.space_album_photo_count(count: album.assetCount),
         style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12),
       ),
       trailing: Checkbox(value: isSelected, onChanged: (_) => onTap(), shape: const CircleBorder()),
@@ -229,7 +236,9 @@ class _AlbumCover extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final cs = context.colorScheme;
     final thumbnailId = album.thumbnailAssetId;
-    if (thumbnailId == null) return _buildFallback(cs);
+    if (thumbnailId == null) {
+      return _buildFallback(cs);
+    }
     return SizedBox(
       width: 52,
       height: 52,

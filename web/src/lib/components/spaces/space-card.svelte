@@ -1,10 +1,11 @@
 <script lang="ts">
-  import UserAvatar from '$lib/components/shared-components/UserAvatar.svelte';
-  import SpaceCollage from '$lib/components/spaces/space-collage.svelte';
-  import { Route } from '$lib/route';
+  import UserAvatar from '#lib/components/shared-components/UserAvatar.svelte';
+  import SpaceCollage from '#lib/components/spaces/space-collage.svelte';
+  import { Route } from '#lib/route.ts';
+  import { mediaQueryManager } from '#lib/stores/media-query-manager.svelte.ts';
   import { UserAvatarColor, type SharedSpaceResponseDto } from '@immich/sdk';
-  import { mdiDotsVertical, mdiPin, mdiPinOff } from '@mdi/js';
   import { Icon } from '@immich/ui';
+  import { mdiDotsVertical, mdiPin, mdiPinOff } from '@mdi/js';
   import { t } from 'svelte-i18n';
 
   interface Props {
@@ -62,13 +63,14 @@
   href={Route.viewSpace({ id: space.id })}
   class="group relative rounded-2xl border border-transparent p-5 hover:border-gray-200 hover:bg-gray-100 dark:hover:border-gray-800 dark:hover:bg-gray-900"
   data-testid="space-card"
-  onmouseenter={() => (showMenu = true)}
+  data-motion-lift-group
+  onmouseenter={() => (showMenu = !mediaQueryManager.pointerCoarse)}
   onmouseleave={() => {
     showMenu = false;
     showDropdown = false;
   }}
 >
-  <div class="relative">
+  <div class="relative rounded-xl" data-motion-lift>
     <SpaceCollage assets={collageAssets} {gradientClass} {preload} />
 
     {#if isPinned}
@@ -166,13 +168,13 @@
     {/if}
 
     <span class="flex gap-2 text-sm dark:text-immich-dark-fg" data-testid="space-details">
-      {#if space.assetCount != null}
+      {#if space.assetCount !== undefined}
         <p>{space.assetCount} {$t('photos')}</p>
       {/if}
-      {#if space.assetCount != null && space.memberCount != null}
+      {#if space.assetCount !== undefined && space.memberCount !== undefined}
         <p>&middot;</p>
       {/if}
-      {#if space.memberCount != null}
+      {#if space.memberCount !== undefined}
         <p>{space.memberCount} {$t('members')}</p>
       {/if}
     </span>

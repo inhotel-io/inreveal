@@ -12,14 +12,15 @@
 //      updates these assertions. The `PRE-FIX` markers below are the ones Slice 15
 //      rewrites.
 import { Kysely } from 'kysely';
-import { AssetVisibility, TimeBucketSize } from 'src/enum';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { DB } from 'src/schema';
-import { BaseService } from 'src/services/base.service';
-import { newMediumService } from 'test/medium.factory';
-import { getKyselyDB } from 'test/utils';
+import { AssetVisibility, TimeBucketSize } from 'src/enum.js';
+import { AssetRepository } from 'src/repositories/asset.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { DB } from 'src/schema/index.js';
+import { BaseService } from 'src/services/base.service.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { factory } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
@@ -34,6 +35,7 @@ const setup = () => {
 
 type Ctx = ReturnType<typeof setup>['ctx'];
 
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const timelineAsset = async (ctx: Ctx, ownerId: string, when: Date, options: Record<string, unknown> = {}) => {
   const { asset } = await ctx.newAsset({
     ownerId,
@@ -50,12 +52,15 @@ const timelineAsset = async (ctx: Ctx, ownerId: string, when: Date, options: Rec
 };
 
 const yearBucketCount = async (asset: AssetRepository, spaceId: string): Promise<number> => {
-  const buckets = await asset.getTimeBuckets({
-    spaceId,
-    visibility: AssetVisibility.Timeline,
-    bucketSize: TimeBucketSize.Year,
-  });
-  return buckets.reduce((sum, b) => sum + Number(b.count), 0);
+  const buckets = await asset.getTimeBuckets(
+    {
+      spaceId,
+      visibility: AssetVisibility.Timeline,
+      bucketSize: TimeBucketSize.Year,
+    },
+    factory.auth(),
+  );
+  return buckets.reduce((sum, b) => sum + b.count, 0);
 };
 
 beforeAll(async () => {

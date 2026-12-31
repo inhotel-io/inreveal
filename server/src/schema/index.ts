@@ -4,14 +4,17 @@ import {
   asset_face_source_type,
   asset_visibility_enum,
   assets_status_enum,
-} from 'src/schema/enums';
+  person_user_role_enum,
+} from 'src/schema/enums.js';
 import {
   album_user_after_insert,
+  album_user_delete,
   album_user_delete_audit,
   asset_delete_audit,
   asset_face_audit,
   asset_metadata_audit,
   asset_ocr_delete_audit,
+  asset_ocr_set_is_pending_reset,
   f_concat_ws,
   f_unaccent,
   immich_uuid_v7,
@@ -20,109 +23,85 @@ import {
   memory_delete_audit,
   partner_delete_audit,
   person_delete_audit,
+  person_group_delete_audit,
   stack_delete_audit,
   updated_at,
   user_delete_audit,
   user_metadata_audit,
-} from 'src/schema/functions';
-import { ActivityTable } from 'src/schema/tables/activity.table';
-import { AlbumAssetAuditTable } from 'src/schema/tables/album-asset-audit.table';
-import { AlbumAssetTable } from 'src/schema/tables/album-asset.table';
-import { AlbumAuditTable } from 'src/schema/tables/album-audit.table';
-import { AlbumSpaceAssetAuditTable } from 'src/schema/tables/album-space-asset-audit.table';
-import { AlbumSpaceAssetTable } from 'src/schema/tables/album-space-asset.table';
-import { AlbumUserAuditTable } from 'src/schema/tables/album-user-audit.table';
-import { AlbumUserTable } from 'src/schema/tables/album-user.table';
-import { AlbumTable } from 'src/schema/tables/album.table';
-import { ApiKeyTable } from 'src/schema/tables/api-key.table';
-import { AssetAuditTable } from 'src/schema/tables/asset-audit.table';
-import { AssetAudioTable, AssetKeyframeTable, AssetVideoTable } from 'src/schema/tables/asset-av.table';
-import { AssetDerivedFileTable } from 'src/schema/tables/asset-derived-file.table';
-import { AssetDuplicateChecksumTable } from 'src/schema/tables/asset-duplicate-checksum.table';
-import { AssetEditAuditTable } from 'src/schema/tables/asset-edit-audit.table';
-import { AssetEditTable } from 'src/schema/tables/asset-edit.table';
-import { AssetExifTable } from 'src/schema/tables/asset-exif.table';
-import { AssetFaceAuditTable } from 'src/schema/tables/asset-face-audit.table';
-import { AssetFaceTable } from 'src/schema/tables/asset-face.table';
-import { AssetFileTable } from 'src/schema/tables/asset-file.table';
-import { AssetJobStatusTable } from 'src/schema/tables/asset-job-status.table';
-import { AssetMetadataAuditTable } from 'src/schema/tables/asset-metadata-audit.table';
-import { AssetMetadataTable } from 'src/schema/tables/asset-metadata.table';
-import { AssetOcrAuditTable } from 'src/schema/tables/asset-ocr-audit.table';
-import { AssetOcrTable } from 'src/schema/tables/asset-ocr.table';
-import { AssetTable } from 'src/schema/tables/asset.table';
-import { FaceIdentityFaceTable } from 'src/schema/tables/face-identity-face.table';
-import { FaceIdentityTable } from 'src/schema/tables/face-identity.table';
-import { FacePersonVerdictTable } from 'src/schema/tables/face-person-verdict.table';
-import { FaceRepairDeclineTable } from 'src/schema/tables/face-repair-decline.table';
-import { FaceRepairScanFlaggedFaceTable } from 'src/schema/tables/face-repair-scan-flagged-face.table';
-import { FaceRepairScanTable } from 'src/schema/tables/face-repair-scan.table';
-import { FaceSearchTable } from 'src/schema/tables/face-search.table';
-import { GeodataPlacesTable } from 'src/schema/tables/geodata-places.table';
-import { IntegrityReportTable } from 'src/schema/tables/integrity-report.table';
-import { LibraryAssetAuditTable } from 'src/schema/tables/library-asset-audit.table';
-import { LibraryAuditTable } from 'src/schema/tables/library-audit.table';
-import { LibraryUserTable } from 'src/schema/tables/library-user.table';
-import { LibraryTable } from 'src/schema/tables/library.table';
-import { MemoryAssetAuditTable } from 'src/schema/tables/memory-asset-audit.table';
-import { MemoryAssetTable } from 'src/schema/tables/memory-asset.table';
-import { MemoryAuditTable } from 'src/schema/tables/memory-audit.table';
-import { MemoryTable } from 'src/schema/tables/memory.table';
-import { MoveTable } from 'src/schema/tables/move.table';
-import { NaturalEarthCountriesTable } from 'src/schema/tables/natural-earth-countries.table';
-import { NotificationTable } from 'src/schema/tables/notification.table';
-import { OcrSearchTable } from 'src/schema/tables/ocr-search.table';
-import { PartnerAuditTable } from 'src/schema/tables/partner-audit.table';
-import { PartnerTable } from 'src/schema/tables/partner.table';
-import { PersonAuditTable } from 'src/schema/tables/person-audit.table';
-import { PersonTable } from 'src/schema/tables/person.table';
-import { PluginMethodTable } from 'src/schema/tables/plugin-method.table';
-import { PluginTable } from 'src/schema/tables/plugin.table';
-import { SessionTable } from 'src/schema/tables/session.table';
-import { SharedLinkAssetTable } from 'src/schema/tables/shared-link-asset.table';
-import { SharedLinkTable } from 'src/schema/tables/shared-link.table';
-import { SharedSpaceActivityTable } from 'src/schema/tables/shared-space-activity.table';
-import { SharedSpaceAlbumAssetAuditTable } from 'src/schema/tables/shared-space-album-asset-audit.table';
-import { SharedSpaceAlbumAuditTable } from 'src/schema/tables/shared-space-album-audit.table';
-import { SharedSpaceAlbumUserAuditTable } from 'src/schema/tables/shared-space-album-user-audit.table';
-import { SharedSpaceAlbumUserTable } from 'src/schema/tables/shared-space-album-user.table';
-import { SharedSpaceAlbumTable } from 'src/schema/tables/shared-space-album.table';
-import { SharedSpaceAssetAuditTable } from 'src/schema/tables/shared-space-asset-audit.table';
-import { SharedSpaceAssetTable } from 'src/schema/tables/shared-space-asset.table';
-import { SharedSpaceAuditTable } from 'src/schema/tables/shared-space-audit.table';
-import { SharedSpaceFaceMatchBackfillTargetTable } from 'src/schema/tables/shared-space-face-match-backfill-target.table';
-import { SharedSpaceLibraryAssetAuditTable } from 'src/schema/tables/shared-space-library-asset-audit.table';
-import { SharedSpaceLibraryAuditTable } from 'src/schema/tables/shared-space-library-audit.table';
-import { SharedSpaceLibraryTable } from 'src/schema/tables/shared-space-library.table';
-import { SharedSpaceMemberAuditTable } from 'src/schema/tables/shared-space-member-audit.table';
-import { SharedSpaceMemberTable } from 'src/schema/tables/shared-space-member.table';
-import { SharedSpacePersonAliasTable } from 'src/schema/tables/shared-space-person-alias.table';
-import { SharedSpacePersonFaceTable } from 'src/schema/tables/shared-space-person-face.table';
-import { SharedSpacePersonTable } from 'src/schema/tables/shared-space-person.table';
-import { SharedSpaceTable } from 'src/schema/tables/shared-space.table';
-import { SmartSearchTable } from 'src/schema/tables/smart-search.table';
-import { StackAuditTable } from 'src/schema/tables/stack-audit.table';
-import { StackTable } from 'src/schema/tables/stack.table';
-import { StorageMigrationLogTable } from 'src/schema/tables/storage-migration-log.table';
-import { SessionSyncCheckpointTable } from 'src/schema/tables/sync-checkpoint.table';
-import { SystemMetadataTable } from 'src/schema/tables/system-metadata.table';
-import { TagAssetTable } from 'src/schema/tables/tag-asset.table';
-import { TagClosureTable } from 'src/schema/tables/tag-closure.table';
-import { TagTable } from 'src/schema/tables/tag.table';
-import { UserAuditTable } from 'src/schema/tables/user-audit.table';
-import { UserGroupMemberTable } from 'src/schema/tables/user-group-member.table';
-import { UserGroupTable } from 'src/schema/tables/user-group.table';
-import { UserMetadataAuditTable } from 'src/schema/tables/user-metadata-audit.table';
-import { UserMetadataTable } from 'src/schema/tables/user-metadata.table';
-import { UserTable } from 'src/schema/tables/user.table';
-import { VersionHistoryTable } from 'src/schema/tables/version-history.table';
+} from 'src/schema/functions.js';
+import { GalleryDB, galleryTables } from 'src/schema/gallery.js';
+import { ActivityTable } from 'src/schema/tables/activity.table.js';
+import { AlbumAssetAuditTable } from 'src/schema/tables/album-asset-audit.table.js';
+import { AlbumAssetTable } from 'src/schema/tables/album-asset.table.js';
+import { AlbumAuditTable } from 'src/schema/tables/album-audit.table.js';
+import { AlbumUserAuditTable } from 'src/schema/tables/album-user-audit.table.js';
+import { AlbumUserTable } from 'src/schema/tables/album-user.table.js';
+import { AlbumTable } from 'src/schema/tables/album.table.js';
+import { ApiKeyTable } from 'src/schema/tables/api-key.table.js';
+import { AssetAuditTable } from 'src/schema/tables/asset-audit.table.js';
+import { AssetAudioTable, AssetKeyframeTable, AssetVideoTable } from 'src/schema/tables/asset-av.table.js';
+import { AssetEditAuditTable } from 'src/schema/tables/asset-edit-audit.table.js';
+import { AssetEditTable } from 'src/schema/tables/asset-edit.table.js';
+import { AssetExifTable } from 'src/schema/tables/asset-exif.table.js';
+import { AssetFaceAuditTable } from 'src/schema/tables/asset-face-audit.table.js';
+import { AssetFaceTable } from 'src/schema/tables/asset-face.table.js';
+import { AssetFileTable } from 'src/schema/tables/asset-file.table.js';
+import { AssetJobStatusTable } from 'src/schema/tables/asset-job-status.table.js';
+import { AssetMetadataAuditTable } from 'src/schema/tables/asset-metadata-audit.table.js';
+import { AssetMetadataTable } from 'src/schema/tables/asset-metadata.table.js';
+import { AssetOcrAuditTable } from 'src/schema/tables/asset-ocr-audit.table.js';
+import { AssetOcrTable } from 'src/schema/tables/asset-ocr.table.js';
+import { AssetUploadTable } from 'src/schema/tables/asset-upload.table.js';
+import { AssetTable } from 'src/schema/tables/asset.table.js';
+import { AuthChallengeTable } from 'src/schema/tables/auth-challenge.table.js';
+import { ClusterGroupRequestTable } from 'src/schema/tables/cluster-group-request.table.js';
+import { ClusterGroupTable } from 'src/schema/tables/cluster-group.table.js';
+import { FaceSearchTable } from 'src/schema/tables/face-search.table.js';
+import { GeodataPlacesTable } from 'src/schema/tables/geodata-places.table.js';
+import { IntegrityReportTable } from 'src/schema/tables/integrity-report.table.js';
+import { LibraryTable } from 'src/schema/tables/library.table.js';
+import { MemoryAssetAuditTable } from 'src/schema/tables/memory-asset-audit.table.js';
+import { MemoryAssetTable } from 'src/schema/tables/memory-asset.table.js';
+import { MemoryAuditTable } from 'src/schema/tables/memory-audit.table.js';
+import { MemoryTable } from 'src/schema/tables/memory.table.js';
+import { MoveTable } from 'src/schema/tables/move.table.js';
+import { NaturalEarthCountriesTable } from 'src/schema/tables/natural-earth-countries.table.js';
+import { NotificationTable } from 'src/schema/tables/notification.table.js';
+import { OcrSearchTable } from 'src/schema/tables/ocr-search.table.js';
+import { PartnerAuditTable } from 'src/schema/tables/partner-audit.table.js';
+import { PartnerTable } from 'src/schema/tables/partner.table.js';
+import { PasskeyTable } from 'src/schema/tables/passkey.table.js';
+import { PersonAuditTable } from 'src/schema/tables/person-audit.table.js';
+import { PersonGroupAuditTable } from 'src/schema/tables/person-group-audit.table.js';
+import { PersonGroupTable } from 'src/schema/tables/person-group.table.js';
+import { PersonUserTable } from 'src/schema/tables/person-user.table.js';
+import { PersonTable } from 'src/schema/tables/person.table.js';
+import { PluginMethodTable } from 'src/schema/tables/plugin-method.table.js';
+import { PluginTable } from 'src/schema/tables/plugin.table.js';
+import { SessionTable } from 'src/schema/tables/session.table.js';
+import { SharedLinkAssetTable } from 'src/schema/tables/shared-link-asset.table.js';
+import { SharedLinkTable } from 'src/schema/tables/shared-link.table.js';
+import { SmartSearchTable } from 'src/schema/tables/smart-search.table.js';
+import { StackAuditTable } from 'src/schema/tables/stack-audit.table.js';
+import { StackTable } from 'src/schema/tables/stack.table.js';
+import { SessionSyncCheckpointTable } from 'src/schema/tables/sync-checkpoint.table.js';
+import { SystemMetadataTable } from 'src/schema/tables/system-metadata.table.js';
+import { TagAssetTable } from 'src/schema/tables/tag-asset.table.js';
+import { TagClosureTable } from 'src/schema/tables/tag-closure.table.js';
+import { TagTable } from 'src/schema/tables/tag.table.js';
+import { UserAuditTable } from 'src/schema/tables/user-audit.table.js';
+import { UserMetadataAuditTable } from 'src/schema/tables/user-metadata-audit.table.js';
+import { UserMetadataTable } from 'src/schema/tables/user-metadata.table.js';
+import { UserTable } from 'src/schema/tables/user.table.js';
+import { VersionHistoryTable } from 'src/schema/tables/version-history.table.js';
 import {
   VideoStreamSegmentTable,
   VideoStreamSessionTable,
   VideoStreamVariantTable,
-} from 'src/schema/tables/video-stream.table';
-import { WorkflowStepTable } from 'src/schema/tables/workflow-step.table';
-import { WorkflowTable } from 'src/schema/tables/workflow.table';
+} from 'src/schema/tables/video-stream.table.js';
+import { WorkflowLogTable } from 'src/schema/tables/workflow-log.table.js';
+import { WorkflowStepTable } from 'src/schema/tables/workflow-step.table.js';
+import { WorkflowTable } from 'src/schema/tables/workflow.table.js';
 
 @Extensions(['uuid-ossp', 'unaccent', 'cube', 'earthdistance', 'pg_trgm', 'plpgsql'])
 @Database({ name: 'immich' })
@@ -131,40 +110,32 @@ export class ImmichDatabase {
     ActivityTable,
     AlbumAssetTable,
     AlbumAssetAuditTable,
-    AlbumSpaceAssetTable,
-    AlbumSpaceAssetAuditTable,
     AlbumAuditTable,
     AlbumUserAuditTable,
     AlbumUserTable,
     AlbumTable,
     ApiKeyTable,
     AssetAuditTable,
-    AssetDuplicateChecksumTable,
     AssetEditTable,
     AssetEditAuditTable,
     AssetFaceTable,
     AssetFaceAuditTable,
     AssetMetadataTable,
+    AssetUploadTable,
     AssetMetadataAuditTable,
     AssetJobStatusTable,
     AssetOcrTable,
     AssetOcrAuditTable,
     AssetTable,
+    AuthChallengeTable,
     AssetFileTable,
-    AssetDerivedFileTable,
     AssetExifTable,
-    FaceIdentityTable,
-    FaceIdentityFaceTable,
-    FaceRepairDeclineTable,
-    FaceRepairScanFlaggedFaceTable,
-    FaceRepairScanTable,
+    ClusterGroupTable,
+    ClusterGroupRequestTable,
     FaceSearchTable,
     GeodataPlacesTable,
     IntegrityReportTable,
     LibraryTable,
-    LibraryAuditTable,
-    LibraryUserTable,
-    LibraryAssetAuditTable,
     MemoryTable,
     MemoryAuditTable,
     MemoryAssetTable,
@@ -175,37 +146,18 @@ export class ImmichDatabase {
     OcrSearchTable,
     PartnerAuditTable,
     PartnerTable,
+    PasskeyTable,
     PersonTable,
     PersonAuditTable,
-    FacePersonVerdictTable,
+    PersonUserTable,
+    PersonGroupTable,
+    PersonGroupAuditTable,
     SessionTable,
     SharedLinkAssetTable,
     SharedLinkTable,
-    SharedSpaceTable,
-    SharedSpaceAuditTable,
-    SharedSpaceMemberTable,
-    SharedSpaceMemberAuditTable,
-    SharedSpaceAssetTable,
-    SharedSpaceAssetAuditTable,
-    SharedSpaceFaceMatchBackfillTargetTable,
-    SharedSpaceAlbumTable,
-    SharedSpaceAlbumAuditTable,
-    SharedSpaceAlbumAssetAuditTable,
-    SharedSpaceAlbumUserTable,
-    SharedSpaceAlbumUserAuditTable,
-    SharedSpaceLibraryTable,
-    SharedSpaceLibraryAuditTable,
-    SharedSpaceLibraryAssetAuditTable,
-    SharedSpaceActivityTable,
-    SharedSpacePersonTable,
-    SharedSpacePersonFaceTable,
-    SharedSpacePersonAliasTable,
-    UserGroupTable,
-    UserGroupMemberTable,
     SmartSearchTable,
     StackTable,
     StackAuditTable,
-    StorageMigrationLogTable,
     SessionSyncCheckpointTable,
     SystemMetadataTable,
     TagTable,
@@ -223,6 +175,7 @@ export class ImmichDatabase {
     PluginMethodTable,
     WorkflowTable,
     WorkflowStepTable,
+    ...galleryTables,
   ];
 
   functions = [
@@ -240,13 +193,22 @@ export class ImmichDatabase {
     memory_asset_delete_audit,
     stack_delete_audit,
     person_delete_audit,
+    person_group_delete_audit,
     user_metadata_audit,
     asset_metadata_audit,
     asset_face_audit,
     asset_ocr_delete_audit,
+    asset_ocr_set_is_pending_reset,
+    album_user_delete,
   ];
 
-  enum = [album_user_role_enum, assets_status_enum, asset_face_source_type, asset_visibility_enum];
+  enum = [
+    album_user_role_enum,
+    assets_status_enum,
+    asset_face_source_type,
+    asset_visibility_enum,
+    person_user_role_enum,
+  ];
 }
 
 export interface Migrations {
@@ -255,7 +217,7 @@ export interface Migrations {
   timestamp: Int8;
 }
 
-export interface DB {
+export interface DB extends GalleryDB {
   kysely_migrations: { timestamp: string; name: string };
 
   activity: ActivityTable;
@@ -264,8 +226,6 @@ export interface DB {
   album_audit: AlbumAuditTable;
   album_asset: AlbumAssetTable;
   album_asset_audit: AlbumAssetAuditTable;
-  album_space_asset: AlbumSpaceAssetTable;
-  album_space_asset_audit: AlbumSpaceAssetAuditTable;
   album_user: AlbumUserTable;
   album_user_audit: AlbumUserAuditTable;
 
@@ -273,39 +233,31 @@ export interface DB {
 
   asset: AssetTable;
   asset_audit: AssetAuditTable;
-  asset_duplicate_checksum: AssetDuplicateChecksumTable;
+  auth_challenge: AuthChallengeTable;
   asset_edit: AssetEditTable;
   asset_edit_audit: AssetEditAuditTable;
   asset_exif: AssetExifTable;
   asset_face: AssetFaceTable;
   asset_face_audit: AssetFaceAuditTable;
   asset_file: AssetFileTable;
-  asset_derived_file: AssetDerivedFileTable;
   asset_metadata: AssetMetadataTable;
   asset_metadata_audit: AssetMetadataAuditTable;
   asset_job_status: AssetJobStatusTable;
   asset_ocr: AssetOcrTable;
   asset_ocr_audit: AssetOcrAuditTable;
+  asset_upload: AssetUploadTable;
   asset_audio: AssetAudioTable;
   asset_video: AssetVideoTable;
   asset_keyframe: AssetKeyframeTable;
   ocr_search: OcrSearchTable;
 
   face_search: FaceSearchTable;
-  face_identity: FaceIdentityTable;
-  face_identity_face: FaceIdentityFaceTable;
-  face_repair_decline: FaceRepairDeclineTable;
-  face_repair_scan_flagged_face: FaceRepairScanFlaggedFaceTable;
-  face_repair_scan: FaceRepairScanTable;
 
   geodata_places: GeodataPlacesTable;
 
   integrity_report: IntegrityReportTable;
 
   library: LibraryTable;
-  library_audit: LibraryAuditTable;
-  library_user: LibraryUserTable;
-  library_asset_audit: LibraryAssetAuditTable;
 
   memory: MemoryTable;
   memory_audit: MemoryAuditTable;
@@ -323,9 +275,16 @@ export interface DB {
   partner: PartnerTable;
   partner_audit: PartnerAuditTable;
 
+  passkey: PasskeyTable;
+
   person: PersonTable;
   person_audit: PersonAuditTable;
-  face_person_verdict: FacePersonVerdictTable;
+  person_user: PersonUserTable;
+  person_group: PersonGroupTable;
+  person_group_audit: PersonGroupAuditTable;
+
+  cluster_group: ClusterGroupTable;
+  cluster_group_request: ClusterGroupRequestTable;
 
   session: SessionTable;
   session_sync_checkpoint: SessionSyncCheckpointTable;
@@ -333,35 +292,10 @@ export interface DB {
   shared_link: SharedLinkTable;
   shared_link_asset: SharedLinkAssetTable;
 
-  shared_space: SharedSpaceTable;
-  shared_space_audit: SharedSpaceAuditTable;
-  shared_space_member: SharedSpaceMemberTable;
-  shared_space_member_audit: SharedSpaceMemberAuditTable;
-  shared_space_asset: SharedSpaceAssetTable;
-  shared_space_asset_audit: SharedSpaceAssetAuditTable;
-  shared_space_face_match_backfill_target: SharedSpaceFaceMatchBackfillTargetTable;
-  shared_space_album: SharedSpaceAlbumTable;
-  shared_space_album_audit: SharedSpaceAlbumAuditTable;
-  shared_space_album_asset_audit: SharedSpaceAlbumAssetAuditTable;
-  shared_space_album_user: SharedSpaceAlbumUserTable;
-  shared_space_album_user_audit: SharedSpaceAlbumUserAuditTable;
-  shared_space_library: SharedSpaceLibraryTable;
-  shared_space_library_audit: SharedSpaceLibraryAuditTable;
-  shared_space_library_asset_audit: SharedSpaceLibraryAssetAuditTable;
-  shared_space_activity: SharedSpaceActivityTable;
-  shared_space_person: SharedSpacePersonTable;
-  shared_space_person_face: SharedSpacePersonFaceTable;
-  shared_space_person_alias: SharedSpacePersonAliasTable;
-
-  user_group: UserGroupTable;
-  user_group_member: UserGroupMemberTable;
-
   smart_search: SmartSearchTable;
 
   stack: StackTable;
   stack_audit: StackAuditTable;
-
-  storage_migration_log: StorageMigrationLogTable;
 
   system_metadata: SystemMetadataTable;
 
@@ -385,4 +319,5 @@ export interface DB {
 
   workflow: WorkflowTable;
   workflow_step: WorkflowStepTable;
+  workflow_log: WorkflowLogTable;
 }

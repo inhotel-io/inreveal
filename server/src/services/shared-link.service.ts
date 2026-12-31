@@ -1,20 +1,24 @@
 import { BadRequestException, ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { PostgresError } from 'postgres';
-import { AssetIdErrorReason, AssetIdsResponseDto } from 'src/dtos/asset-ids.response.dto';
-import { AssetIdsDto } from 'src/dtos/asset.dto';
-import { AuthDto } from 'src/dtos/auth.dto';
+import { SharedLink } from 'src/database.js';
+import { AssetIdErrorReason, AssetIdsResponseDto } from 'src/dtos/asset-ids.response.dto.js';
+import { AssetIdsDto } from 'src/dtos/asset.dto.js';
+import { AuthDto } from 'src/dtos/auth.dto.js';
 import {
-  mapSharedLink,
   SharedLinkCreateDto,
   SharedLinkEditDto,
   SharedLinkLoginDto,
   SharedLinkResponseDto,
   SharedLinkSearchDto,
-} from 'src/dtos/shared-link.dto';
-import { Permission, SharedLinkType, SharedSpaceRole } from 'src/enum';
-import { BaseService } from 'src/services/base.service';
-import { getExternalDomain, OpenGraphTags } from 'src/utils/misc';
-import { sharedLinkPublisherRoles } from 'src/utils/shared-link-space-tether';
+  mapSharedLink,
+} from 'src/dtos/shared-link.dto.js';
+import { Permission, SharedLinkType, SharedSpaceRole } from 'src/enum.js';
+import { AlbumMetadataScope, sharedLinkAlbumMetadataScope } from 'src/gallery/utils/album-metadata-scope.js';
+import { Resource } from 'src/resource-paths.js';
+import { BaseService } from 'src/services/base.service.js';
+import { asDateTimeString } from 'src/utils/date.js';
+import { OpenGraphTags, findOrFail, getExternalDomain } from 'src/utils/misc.js';
+import { sharedLinkPublisherRoles } from 'src/utils/shared-link-space-tether.js';
 
 @Injectable()
 export class SharedLinkService extends BaseService {
@@ -22,7 +26,7 @@ export class SharedLinkService extends BaseService {
     return this.sharedLinkRepository
       .getAll({ userId: auth.user.id, id, albumId })
 
-      .then((links) => links.map((link) => mapSharedLink(link, { stripAssetMetadata: false })));
+      .then((links) => links.map((link) => mapSharedLink(link, { auth })));
   }
 
   async login(auth: AuthDto, dto: SharedLinkLoginDto) {
@@ -43,10 +47,11 @@ export class SharedLinkService extends BaseService {
 
     return {
       // Anonymous visitor path — redact who owns what (#1018).
-      sharedLink: mapSharedLink(sharedLink, {
-        stripAssetMetadata: !sharedLink.showExif,
-        redactAssetOwners: true,
-      }),
+      sharedLink: await this.mapWithAlbumMetadata(
+        sharedLink,
+        { auth, redactAssetOwners: true },
+        sharedLinkAlbumMetadataScope(auth.sharedLink),
+      ),
       token: this.asToken({ id, password }),
     };
   }
@@ -64,12 +69,21 @@ export class SharedLinkService extends BaseService {
     }
 
     // Anonymous visitor path — redact who owns what (#1018).
-    return mapSharedLink(sharedLink, { stripAssetMetadata: !sharedLink.showExif, redactAssetOwners: true });
+    return this.mapWithAlbumMetadata(
+      sharedLink,
+      { auth, redactAssetOwners: true },
+      sharedLinkAlbumMetadataScope(auth.sharedLink),
+    );
   }
 
   async get(auth: AuthDto, id: string): Promise<SharedLinkResponseDto> {
     const sharedLink = await this.findOrFail(auth.user.id, id);
-    return mapSharedLink(sharedLink, { stripAssetMetadata: false });
+    const spaceId = await this.spaceAlbumRepository.getSharedLinkSpaceId(id);
+    return this.mapWithAlbumMetadata(
+      sharedLink,
+      { auth },
+      sharedLinkAlbumMetadataScope({ userId: sharedLink.userId, spaceId }),
+    );
   }
 
   async create(auth: AuthDto, dto: SharedLinkCreateDto): Promise<SharedLinkResponseDto> {
@@ -110,7 +124,7 @@ export class SharedLinkService extends BaseService {
           // linked library, linked album, cross-owner contribution). Deliberately NOT unioned
           // with `AssetShare`: a link that claims to come from a space must contain only that
           // space's assets, or the tether on the read side would have nothing to re-derive.
-          const allowed = await this.accessRepository.asset.checkSpaceAccessForSpace(
+          const allowed = await this.accessRepository.spaceAsset.checkSpaceAccessForSpace(
             auth.user.id,
             dto.spaceId,
             new Set(dto.assetIds),
@@ -137,24 +151,32 @@ export class SharedLinkService extends BaseService {
         description: dto.description || null,
         password: dto.password,
         expiresAt: dto.expiresAt || null,
-        allowUpload: dto.allowUpload ?? true,
-        allowDownload: dto.showMetadata === false ? false : (dto.allowDownload ?? true),
+        allowUpload: dto.allowUpload ?? false,
+        allowDownload: dto.showMetadata !== false && (dto.allowDownload ?? true),
         showExif: dto.showMetadata ?? true,
         slug: dto.slug || null,
         spaceId: dto.spaceId || null,
       });
+      this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.sharedLinks()] });
+      if (sharedLink.albumId) {
+        const userIds = await this.albumRepository.getUserIds(sharedLink.albumId);
+        this.resourceRepository.send({
+          userIds,
+          changed: [Resource.album({ id: sharedLink.albumId }), Resource.albumStatistics()],
+        });
+      }
 
-      return mapSharedLink(sharedLink, { stripAssetMetadata: false });
+      return mapSharedLink(sharedLink, { auth });
     } catch (error) {
       this.handleError(error);
     }
   }
 
   /**
-   * #1018: only a space Owner/Editor may publish a link that reaches other members' photos.
-   * Rejects BEFORE any asset or album lookup, so a Viewer never learns what a space contains
-   * from the shape of the error.
-   */
+  #1018: only a space Owner/Editor may publish a link that reaches other members' photos.
+  Rejects BEFORE any asset or album lookup, so a Viewer never learns what a space contains
+  from the shape of the error.
+  */
   private async requireSpaceEditor(auth: AuthDto, spaceId: string): Promise<void> {
     const member = await this.sharedSpaceRepository.getMember(spaceId, auth.user.id);
     if (!member || !sharedLinkPublisherRoles.includes(member.role as SharedSpaceRole)) {
@@ -184,7 +206,8 @@ export class SharedLinkService extends BaseService {
         showExif: dto.showMetadata,
         slug: dto.slug || null,
       });
-      return mapSharedLink(sharedLink, { stripAssetMetadata: false });
+      this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.sharedLink({ id })] });
+      return mapSharedLink(sharedLink, { auth });
     } catch (error) {
       this.handleError(error);
     }
@@ -193,15 +216,21 @@ export class SharedLinkService extends BaseService {
   async remove(auth: AuthDto, id: string): Promise<void> {
     const sharedLink = await this.findOrFail(auth.user.id, id);
     await this.sharedLinkRepository.remove(sharedLink.id);
+    this.resourceRepository.send({ userIds: [auth.user.id], deleted: [Resource.sharedLink({ id })] });
+    if (!sharedLink.albumId) {
+      return;
+    }
+
+    const userIds = await this.albumRepository.getUserIds(sharedLink.albumId);
+    this.resourceRepository.send({
+      userIds,
+      changed: [Resource.album({ id: sharedLink.albumId }), Resource.albumStatistics()],
+    });
   }
 
   // TODO: replace `userId` with permissions and access control checks
-  private async findOrFail(userId: string, id: string) {
-    const sharedLink = await this.sharedLinkRepository.get(userId, id);
-    if (!sharedLink) {
-      throw new BadRequestException('Shared link not found');
-    }
-    return sharedLink;
+  private findOrFail(userId: string, id: string) {
+    return findOrFail(() => this.sharedLinkRepository.get(userId, id), 'Shared link');
   }
 
   async addAssets(auth: AuthDto, id: string, dto: AssetIdsDto): Promise<AssetIdsResponseDto[]> {
@@ -235,10 +264,11 @@ export class SharedLinkService extends BaseService {
       results.push({ assetId, success: true });
     }
 
-    await this.sharedLinkRepository.update({
-      ...sharedLink,
-      assetIds: results.filter(({ success }) => success).map(({ assetId }) => assetId),
-    });
+    const addedAssetIds = results.filter(({ success }) => success).map(({ assetId }) => assetId);
+    await this.sharedLinkRepository.update({ ...sharedLink, assetIds: addedAssetIds });
+    if (addedAssetIds.length > 0) {
+      this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.sharedLink({ id })] });
+    }
 
     return results;
   }
@@ -265,6 +295,9 @@ export class SharedLinkService extends BaseService {
     }
 
     await this.sharedLinkRepository.update(sharedLink);
+    if (removedAssetIds.length > 0) {
+      this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.sharedLink({ id })] });
+    }
 
     return results;
   }
@@ -277,7 +310,13 @@ export class SharedLinkService extends BaseService {
     const config = await this.getConfig({ withCache: true });
     const sharedLink = await this.findOrFail(auth.sharedLink.userId, auth.sharedLink.id);
     const assetId = sharedLink.album?.albumThumbnailAssetId || sharedLink.assets[0]?.id;
-    const assetCount = sharedLink.assets.length > 0 ? sharedLink.assets.length : sharedLink.album?.assets?.length || 0;
+    const [albumMetadata] = sharedLink.album
+      ? await this.albumRepository.getMetadataForIds(
+          [sharedLink.album.id],
+          sharedLinkAlbumMetadataScope(auth.sharedLink),
+        )
+      : [];
+    const assetCount = sharedLink.assets.length > 0 ? sharedLink.assets.length : albumMetadata?.assetCount || 0;
     const imagePath = assetId
       ? `/api/assets/${assetId}/thumbnail?key=${sharedLink.key.toString('base64url')}`
       : '/feature-panel.png';
@@ -287,6 +326,22 @@ export class SharedLinkService extends BaseService {
       description: sharedLink.description || `${assetCount} shared photos & videos`,
       imageUrl: new URL(imagePath, getExternalDomain(config.server, defaultDomain)).href,
     };
+  }
+
+  private async mapWithAlbumMetadata(
+    sharedLink: SharedLink,
+    options: Parameters<typeof mapSharedLink>[1],
+    scope: AlbumMetadataScope,
+  ) {
+    const response = mapSharedLink(sharedLink, options);
+    if (response.album) {
+      const [metadata] = await this.albumRepository.getMetadataForIds([response.album.id], scope);
+      response.album.startDate = asDateTimeString(metadata?.startDate ?? undefined);
+      response.album.endDate = asDateTimeString(metadata?.endDate ?? undefined);
+      response.album.assetCount = metadata?.assetCount ?? 0;
+    }
+
+    return response;
   }
 
   private asToken(sharedLink: { id: string; password: string }) {

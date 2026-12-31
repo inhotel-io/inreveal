@@ -1,22 +1,24 @@
 import { Kysely } from 'kysely';
-import { SourceType } from 'src/enum';
-import { ConfigRepository } from 'src/repositories/config.repository';
-import { DatabaseRepository } from 'src/repositories/database.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository';
-import { FaceRepairDeclineRepository } from 'src/repositories/face-repair-decline.repository';
-import { FaceRepairScanRepository } from 'src/repositories/face-repair-scan.repository';
-import { FaceRepairRepository } from 'src/repositories/face-repair.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { SearchRepository } from 'src/repositories/search.repository';
-import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
-import { DB } from 'src/schema';
-import { FaceRepairService } from 'src/services/face-repair.service';
-import { newMediumService } from 'test/medium.factory';
-import { getKyselyDB } from 'test/utils';
-import { Mocked } from 'vitest';
+import { SourceType } from 'src/enum.js';
+import { FaceSearchRepository } from 'src/gallery/repositories/face-search.repository.js';
+import { ConfigRepository } from 'src/repositories/config.repository.js';
+import { DatabaseRepository } from 'src/repositories/database.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository.js';
+import { FaceRepairDeclineRepository } from 'src/repositories/face-repair-decline.repository.js';
+import { FaceRepairScanRepository } from 'src/repositories/face-repair-scan.repository.js';
+import { FaceRepairRepository } from 'src/repositories/face-repair.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { SearchRepository } from 'src/repositories/search.repository.js';
+import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+import { DB } from 'src/schema/index.js';
+import { FaceRepairService } from 'src/services/face-repair.service.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { getKyselyDB } from 'test/utils.js';
+
+const VIEWER_ID = '00000000-0000-4000-a000-000000000001';
 
 let db: Kysely<DB>;
 
@@ -30,6 +32,7 @@ const setup = () => {
       FacePersonVerdictRepository,
       FaceIdentityRepository,
       SearchRepository,
+      FaceSearchRepository,
       PersonRepository,
       ConfigRepository,
       DatabaseRepository,
@@ -37,7 +40,7 @@ const setup = () => {
     ],
     mock: [LoggingRepository, JobRepository],
   });
-  const jobMock = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobMock = ctx.getMock(JobRepository);
   jobMock.isActive.mockResolvedValue(false);
   jobMock.queueAll.mockResolvedValue();
   return {
@@ -55,7 +58,7 @@ const seedFace = async (ctx: Ctx, ownerId: string, personId: string): Promise<st
   const { asset } = await ctx.newAsset({ ownerId });
   const { assetFace } = await ctx.newAssetFace({
     assetId: asset.id,
-    personId,
+    personGroupId: personId,
     sourceType: SourceType.MachineLearning,
   });
   return assetFace.id;
@@ -87,13 +90,13 @@ describe('FaceRepairService.listResolutions', () => {
     const { person: ownerA } = await ctx.newPerson({ ownerId: user.id, name: 'Alice' });
     const { person: ownerB } = await ctx.newPerson({ ownerId: user.id, name: 'Bob' });
     const { person: source } = await ctx.newPerson({ ownerId: user.id, name: 'Jane' });
-    const fromCleanup = await seedFace(ctx, user.id, source.id);
-    const fromSuggestion = await seedFace(ctx, user.id, source.id);
+    const fromCleanup = await seedFace(ctx, user.id, source.personGroupId);
+    const fromSuggestion = await seedFace(ctx, user.id, source.personGroupId);
 
-    await verdictRepo.markRejected(ownerA.id, fromCleanup, { source: 'cleanup', actorId: user.id });
-    await verdictRepo.markIgnored(ownerB.id, fromSuggestion, { source: 'suggestion', actorId: user.id });
+    await verdictRepo.markRejected(ownerA.personGroupId, fromCleanup, { source: 'cleanup', actorId: user.id });
+    await verdictRepo.markIgnored(ownerB.personGroupId, fromSuggestion, { source: 'suggestion', actorId: user.id });
 
-    const { resolutions } = await sut.listResolutions({ page: 1, size: 50 });
+    const { resolutions } = await sut.listResolutions({ page: 1, size: 50 }, VIEWER_ID);
     expect(resolutions).toHaveLength(2);
 
     const cleanupRow = resolutions.find((r) => r.source === 'cleanup');
@@ -103,7 +106,7 @@ describe('FaceRepairService.listResolutions', () => {
       assetFaceId: fromCleanup,
       status: 'rejected',
       source: 'cleanup',
-      personId: ownerA.id,
+      personId: ownerA.personGroupId,
       personName: 'Alice',
       actorId: user.id,
     });
@@ -114,7 +117,7 @@ describe('FaceRepairService.listResolutions', () => {
       assetFaceId: fromSuggestion,
       status: 'ignored',
       source: 'suggestion',
-      personId: ownerB.id,
+      personId: ownerB.personGroupId,
       personName: 'Bob',
     });
   });
@@ -124,8 +127,8 @@ describe('FaceRepairService.listResolutions', () => {
     const { user } = await ctx.newUser();
     const { space } = await ctx.newSharedSpace({ createdById: user.id, name: 'Family Trip' });
     const { person: source } = await ctx.newPerson({ ownerId: user.id, name: 'Jane' });
-    const faceId = await seedFace(ctx, user.id, source.id);
-    const reprFaceId = await seedFace(ctx, user.id, source.id);
+    const faceId = await seedFace(ctx, user.id, source.personGroupId);
+    const reprFaceId = await seedFace(ctx, user.id, source.personGroupId);
 
     const spacePerson = await db
       .insertInto('shared_space_person')
@@ -141,7 +144,7 @@ describe('FaceRepairService.listResolutions', () => {
 
     await verdictRepo.markRejectedForSpacePerson(spacePerson.id, faceId, { source: 'cleanup', actorId: user.id });
 
-    const { resolutions } = await sut.listResolutions({ page: 1, size: 50 });
+    const { resolutions } = await sut.listResolutions({ page: 1, size: 50 }, VIEWER_ID);
     expect(resolutions).toHaveLength(1);
     expect(resolutions[0]).toMatchObject({
       assetFaceId: faceId,
@@ -159,10 +162,10 @@ describe('FaceRepairService.listResolutions', () => {
     const { user } = await ctx.newUser();
     const { person: ownerA } = await ctx.newPerson({ ownerId: user.id, name: 'Alice' });
     const { person: source } = await ctx.newPerson({ ownerId: user.id, name: 'Jane' });
-    const faceId = await seedFace(ctx, user.id, source.id);
+    const faceId = await seedFace(ctx, user.id, source.personGroupId);
 
-    const identity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(ownerA.id);
-    await verdictRepo.markRejected(ownerA.id, faceId, {
+    const identity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(ownerA.personGroupId);
+    await verdictRepo.markRejected(ownerA.personGroupId, faceId, {
       identityId: identity.id,
       source: 'cleanup',
       actorId: user.id,
@@ -172,10 +175,13 @@ describe('FaceRepairService.listResolutions', () => {
     // independently degraded away too (identityId SET NULL) — the row is now "fully orphaned" (no target, no
     // identity), unreachable by every scan predicate (§ table comment), but the unscoped admin listing is
     // not target-filtered and must still surface it without breaking.
-    await ctx.get(PersonRepository).delete([ownerA.id]);
+    // #30739 moved the verdict's person FK onto person_group.id, so the SET NULL fires when the group
+    // goes; `removeAllPersonGroups` sweeps the emptied group right after the delete.
+    await ctx.get(PersonRepository).delete([ownerA.personGroupId]);
+    await ctx.get(PersonRepository).deleteEmptyGroups();
     await db.deleteFrom('face_identity').where('id', '=', identity.id).execute();
 
-    const { resolutions } = await sut.listResolutions({ page: 1, size: 50 });
+    const { resolutions } = await sut.listResolutions({ page: 1, size: 50 }, VIEWER_ID);
     expect(resolutions).toHaveLength(1);
     expect(resolutions[0]).toMatchObject({
       assetFaceId: faceId,
@@ -191,20 +197,20 @@ describe('FaceRepairService.listResolutions', () => {
     const { sut, ctx } = setup();
     const { user } = await ctx.newUser();
     const { person: source } = await ctx.newPerson({ ownerId: user.id, name: 'Jane' });
-    const faceId = await seedFace(ctx, user.id, source.id);
+    const faceId = await seedFace(ctx, user.id, source.personGroupId);
 
-    const identity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(source.id);
+    const identity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(source.personGroupId);
     await ctx
       .get(FaceIdentityRepository)
       .replaceFaceIdentity({ assetFaceId: faceId, identityId: identity.id, source: 'manual' });
 
-    const { resolutions } = await sut.listResolutions({ page: 1, size: 50 });
+    const { resolutions } = await sut.listResolutions({ page: 1, size: 50 }, VIEWER_ID);
     expect(resolutions).toEqual([]);
   });
 
   it('returns an empty list when there is nothing recorded', async () => {
     const { sut } = setup();
-    const { resolutions } = await sut.listResolutions({ page: 1, size: 50 });
+    const { resolutions } = await sut.listResolutions({ page: 1, size: 50 }, VIEWER_ID);
     expect(resolutions).toEqual([]);
   });
 
@@ -216,15 +222,15 @@ describe('FaceRepairService.listResolutions', () => {
     const { person: ownerA } = await ctx.newPerson({ ownerId: user.id, name: 'Alice' });
     const { person: source } = await ctx.newPerson({ ownerId: user.id, name: 'Jane' });
     for (let index = 0; index < 3; index++) {
-      const faceId = await seedFace(ctx, user.id, source.id);
-      await verdictRepo.markRejected(ownerA.id, faceId, { source: 'cleanup', actorId: user.id });
+      const faceId = await seedFace(ctx, user.id, source.personGroupId);
+      await verdictRepo.markRejected(ownerA.personGroupId, faceId, { source: 'cleanup', actorId: user.id });
     }
 
-    const page1 = await sut.listResolutions({ page: 1, size: 2 });
+    const page1 = await sut.listResolutions({ page: 1, size: 2 }, VIEWER_ID);
     expect(page1.total).toBe(3);
     expect(page1.resolutions).toHaveLength(2);
 
-    const page2 = await sut.listResolutions({ page: 2, size: 2 });
+    const page2 = await sut.listResolutions({ page: 2, size: 2 }, VIEWER_ID);
     expect(page2.total).toBe(3);
     expect(page2.resolutions).toHaveLength(1);
   });
@@ -236,14 +242,14 @@ describe('FaceRepairService.removeResolutions', () => {
     const { user } = await ctx.newUser();
     const { person: ownerA } = await ctx.newPerson({ ownerId: user.id, name: '' });
     const { person: source } = await ctx.newPerson({ ownerId: user.id, name: '' });
-    const f1 = await seedFace(ctx, user.id, source.id);
-    await verdictRepo.markRejected(ownerA.id, f1, { source: 'cleanup', actorId: user.id });
+    const f1 = await seedFace(ctx, user.id, source.personGroupId);
+    await verdictRepo.markRejected(ownerA.personGroupId, f1, { source: 'cleanup', actorId: user.id });
 
-    const [row] = await sut.listResolutions({ page: 1, size: 50 }).then((r) => r.resolutions);
+    const [row] = await sut.listResolutions({ page: 1, size: 50 }, VIEWER_ID).then((r) => r.resolutions);
     expect(row.id).toMatch(UUID_V7_RE);
 
     const before = await verdictRepo.getNegativeVerdictTokens([f1]);
-    expect(before.get(f1)).toContain(`person:${ownerA.id}`);
+    expect(before.get(f1)).toContain(`person:${ownerA.personGroupId}`);
 
     expect(await sut.removeResolutions({ verdictIds: [row.id] })).toEqual({ removed: 1 });
 
@@ -258,13 +264,13 @@ describe('FaceRepairService.removeResolutions', () => {
     const { person: ownerA } = await ctx.newPerson({ ownerId: user.id, name: '' });
     const { person: source } = await ctx.newPerson({ ownerId: user.id, name: '' });
     await declineRepo.createClusterMutes({
-      persons: [{ personId: source.id, suspectedOwnerIds: [ownerA.id] }],
+      persons: [{ personId: source.personGroupId, suspectedOwnerIds: [ownerA.personGroupId] }],
       declinedBy: user.id,
     });
 
-    const [mute] = await declineRepo.listDeclines();
+    const [mute] = await declineRepo.listDeclines(VIEWER_ID);
     expect(await sut.removeResolutions({ clusterMuteIds: [mute.id] })).toEqual({ removed: 1 });
-    expect(await declineRepo.listDeclines()).toHaveLength(0);
+    expect(await declineRepo.listDeclines(VIEWER_ID)).toHaveLength(0);
   });
 
   it('removes a verdict and a cluster mute in the same call and sums the counts', async () => {
@@ -272,21 +278,21 @@ describe('FaceRepairService.removeResolutions', () => {
     const { user } = await ctx.newUser();
     const { person: ownerA } = await ctx.newPerson({ ownerId: user.id, name: '' });
     const { person: source } = await ctx.newPerson({ ownerId: user.id, name: '' });
-    const f1 = await seedFace(ctx, user.id, source.id);
-    await verdictRepo.markRejected(ownerA.id, f1, { source: 'cleanup', actorId: user.id });
+    const f1 = await seedFace(ctx, user.id, source.personGroupId);
+    await verdictRepo.markRejected(ownerA.personGroupId, f1, { source: 'cleanup', actorId: user.id });
     await declineRepo.createClusterMutes({
-      persons: [{ personId: source.id, suspectedOwnerIds: [ownerA.id] }],
+      persons: [{ personId: source.personGroupId, suspectedOwnerIds: [ownerA.personGroupId] }],
       declinedBy: user.id,
     });
 
-    const [verdict] = await sut.listResolutions({ page: 1, size: 50 }).then((r) => r.resolutions);
-    const [mute] = await declineRepo.listDeclines();
+    const [verdict] = await sut.listResolutions({ page: 1, size: 50 }, VIEWER_ID).then((r) => r.resolutions);
+    const [mute] = await declineRepo.listDeclines(VIEWER_ID);
 
     expect(await sut.removeResolutions({ verdictIds: [verdict.id], clusterMuteIds: [mute.id] })).toEqual({
       removed: 2,
     });
-    expect(await sut.listResolutions({ page: 1, size: 50 }).then((r) => r.resolutions)).toHaveLength(0);
-    expect(await declineRepo.listDeclines()).toHaveLength(0);
+    expect(await sut.listResolutions({ page: 1, size: 50 }, VIEWER_ID).then((r) => r.resolutions)).toHaveLength(0);
+    expect(await declineRepo.listDeclines(VIEWER_ID)).toHaveLength(0);
   });
 
   it('is a no-op (removed: 0) when called with nothing to remove', async () => {
@@ -300,10 +306,10 @@ describe('FaceRepairService.unconfirmFaces', () => {
     const { sut, ctx } = setup();
     const { user } = await ctx.newUser();
     const { person: source } = await ctx.newPerson({ ownerId: user.id, name: 'Jane' });
-    const faceId = await seedFace(ctx, user.id, source.id);
+    const faceId = await seedFace(ctx, user.id, source.personGroupId);
     const identityRepo = ctx.get(FaceIdentityRepository);
 
-    const identity = await identityRepo.ensurePersonIdentity(source.id);
+    const identity = await identityRepo.ensurePersonIdentity(source.personGroupId);
     await identityRepo.replaceFaceIdentity({ assetFaceId: faceId, identityId: identity.id, source: 'manual' });
     const linkedBefore = await identityRepo.getManualLinkedFaceIds([faceId]);
     expect(linkedBefore.has(faceId)).toBe(true);
@@ -327,7 +333,7 @@ describe('FaceRepairService.unconfirmFaces', () => {
     const { sut, ctx } = setup();
     const { user } = await ctx.newUser();
     const { person: source } = await ctx.newPerson({ ownerId: user.id, name: 'Jane' });
-    const faceId = await seedFace(ctx, user.id, source.id);
+    const faceId = await seedFace(ctx, user.id, source.personGroupId);
 
     expect(await sut.unconfirmFaces([])).toEqual({ removed: 0 });
     expect(await sut.unconfirmFaces([faceId])).toEqual({ removed: 0 });

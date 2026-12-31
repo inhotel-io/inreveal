@@ -1,10 +1,10 @@
 import { ConflictException, ForbiddenException } from '@nestjs/common';
-import { IdentityMergePropagationPlan } from 'src/services/identity-merge-propagation.service';
+import { IdentityMergePropagationPlan } from 'src/services/identity-merge-propagation.service.js';
 import {
+  CROSS_OWNER_MERGE_ERROR_CODE,
   assertDestructiveCollapseAllowed,
   createCrossOwnerMergeAuthorizer,
-  CROSS_OWNER_MERGE_ERROR_CODE,
-} from 'src/utils/merge-policy';
+} from 'src/utils/merge-policy.js';
 
 const makePlan = (overrides: Partial<IdentityMergePropagationPlan> = {}): IdentityMergePropagationPlan => ({
   actorUserId: 'actor',
@@ -12,6 +12,7 @@ const makePlan = (overrides: Partial<IdentityMergePropagationPlan> = {}): Identi
   targetIdentityId: 'identity-t',
   sourceIdentityIds: ['identity-s'],
   personalProfileMerges: [],
+  manualLinkPersonIds: [],
   spaceProfileMerges: [],
   profileIdentityUpdates: [],
   affectedOwnerIds: [],

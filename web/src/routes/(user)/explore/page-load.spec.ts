@@ -1,4 +1,4 @@
-import { sdkMock } from '$lib/__mocks__/sdk.mock';
+import { sdkMock } from '#lib/gallery/__mocks__/sdk.mock.ts';
 import { load } from './+page';
 
 const { authenticate, getFormatter } = vi.hoisted(() => ({
@@ -6,8 +6,13 @@ const { authenticate, getFormatter } = vi.hoisted(() => ({
   getFormatter: vi.fn(),
 }));
 
-vi.mock('$lib/utils/auth', () => ({ authenticate }));
-vi.mock('$lib/utils/i18n', () => ({ getFormatter }));
+vi.mock('#lib/utils/auth.js', () => ({ authenticate }));
+// Partial mock: upstream's loader pulls in the memory manager, which pulls in `$lib/utils` ->
+// `preferences.store` -> `getPreferredLocale`. Replacing the whole module would drop it.
+vi.mock(import('#lib/utils/i18n.js'), async (importOriginal) => ({
+  ...(await importOriginal()),
+  getFormatter,
+}));
 
 describe('explore page load', () => {
   beforeEach(() => {
@@ -15,6 +20,8 @@ describe('explore page load', () => {
     getFormatter.mockResolvedValue((key: string) => key);
     sdkMock.getExploreData.mockResolvedValue([]);
     sdkMock.getAllPeople.mockResolvedValue({ people: [], total: 0, hidden: 0, hasNextPage: false });
+    sdkMock.searchMemories.mockResolvedValue([]);
+    sdkMock.memoriesStatistics.mockResolvedValue({ total: 0 });
   });
 
   it('loads visible global people with shared-space identities', async () => {
@@ -23,7 +30,10 @@ describe('explore page load', () => {
     await load({ url } as never);
 
     expect(authenticate).toHaveBeenCalledWith(url);
-    expect(sdkMock.getExploreData).toHaveBeenCalledWith();
-    expect(sdkMock.getAllPeople).toHaveBeenCalledWith({ withHidden: false, withSharedSpaces: true });
+    expect(sdkMock.getExploreData).toHaveBeenCalledOnce();
+    expect(sdkMock.getAllPeople).toHaveBeenCalledWith(
+      { withHidden: false, withSharedSpaces: true },
+      { signal: expect.any(AbortSignal) },
+    );
   });
 });

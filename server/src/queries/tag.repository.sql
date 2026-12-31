@@ -27,23 +27,49 @@ where
   "userId" = $1
   and "value" = $2
 
+-- TagRepository.getAssetIdsByTagId
+select distinct
+  "tag_asset"."assetId"
+from
+  "tag_closure"
+  inner join "tag_asset" on "tag_asset"."tagId" = "tag_closure"."id_descendant"
+where
+  "tag_closure"."id_ancestor" = $1
+
 -- TagRepository.upsertValue
-begin
-insert into
-  "tag" ("userId", "value", "parentId")
-values
-  ($1, $2, $3)
-on conflict ("userId", "value") do update
-set
-  "parentId" = $4
-returning
-  "tag"."id",
-  "tag"."value",
-  "tag"."createdAt",
-  "tag"."updatedAt",
-  "tag"."color",
-  "tag"."parentId"
-rollback
+with
+  "created_tag" as (
+    insert into
+      "tag" ("userId", "value", "parentId")
+    values
+      ($1, $2, $3)
+    on conflict ("userId", "value") do update
+    set
+      "parentId" = $4
+    returning
+      *
+  ),
+  "created_tag_closures" as (
+    insert into
+      "tag_closure" ("id_ancestor", "id_descendant")
+    select
+      "created_tag"."id" as "id_ancestor",
+      "created_tag"."id" as "id_descendant"
+    from
+      "created_tag"
+    union all
+    select
+      "tag_closure"."id_ancestor",
+      "created_tag"."id" as "id_descendant"
+    from
+      "created_tag"
+      inner join "tag_closure" on "tag_closure"."id_descendant" = "created_tag"."parentId"
+    on conflict do nothing
+  )
+select
+  *
+from
+  "created_tag"
 
 -- TagRepository.getAll
 select
@@ -52,7 +78,8 @@ select
   "tag"."createdAt",
   "tag"."updatedAt",
   "tag"."color",
-  "tag"."parentId"
+  "tag"."parentId",
+  "tag"."userId"
 from
   "tag"
 where
@@ -63,63 +90,128 @@ where
       from
         "tag_asset"
         inner join "asset" on "asset"."id" = "tag_asset"."assetId"
-        inner join "shared_space_asset" on "shared_space_asset"."assetId" = "asset"."id"
-        inner join "shared_space_member" on "shared_space_member"."spaceId" = "shared_space_asset"."spaceId"
       where
         "tag_asset"."tagId" = "tag"."id"
-        and "asset"."deletedAt" is null
-        and "shared_space_member"."userId" = $2::uuid
-        and "asset"."visibility" in ($3, $4)
-    )
-    or exists (
-      select
-      from
-        "tag_asset"
-        inner join "asset" on "asset"."id" = "tag_asset"."assetId"
-        inner join "shared_space_library" on "shared_space_library"."libraryId" = "asset"."libraryId"
-        inner join "shared_space_member" on "shared_space_member"."spaceId" = "shared_space_library"."spaceId"
-      where
-        "tag_asset"."tagId" = "tag"."id"
-        and "asset"."deletedAt" is null
-        and "shared_space_member"."userId" = $5::uuid
-        and "asset"."visibility" in ($6, $7)
-    )
-    or exists (
-      select
-      from
-        "tag_asset"
-        inner join "asset" on "asset"."id" = "tag_asset"."assetId"
-        inner join "album_asset" on "album_asset"."assetId" = "asset"."id"
-        inner join "shared_space_album" on "shared_space_album"."albumId" = "album_asset"."albumId"
-        inner join "album" on "album"."id" = "shared_space_album"."albumId"
-        and "album"."deletedAt" is null
-        inner join "shared_space_member" on "shared_space_member"."spaceId" = "shared_space_album"."spaceId"
-      where
-        "tag_asset"."tagId" = "tag"."id"
-        and "asset"."deletedAt" is null
-        and "shared_space_member"."userId" = $8::uuid
-        and "asset"."visibility" in ($9, $10)
+        and (
+          "asset"."visibility" in ($2, $3)
+          and "asset"."deletedAt" is null
+          and (
+            exists (
+              select
+                1 as "exists"
+              from
+                "shared_space_asset"
+                inner join "shared_space_member" on "shared_space_member"."spaceId" = "shared_space_asset"."spaceId"
+              where
+                "shared_space_member"."userId" = $4::uuid
+                and "shared_space_asset"."assetId" = "asset"."id"
+            )
+            or exists (
+              select
+                1 as "exists"
+              from
+                "shared_space_library"
+                inner join "shared_space_member" on "shared_space_member"."spaceId" = "shared_space_library"."spaceId"
+              where
+                "shared_space_member"."userId" = $5::uuid
+                and "shared_space_library"."libraryId" = "asset"."libraryId"
+            )
+            or (
+              exists (
+                select
+                  1 as "exists"
+                from
+                  "shared_space_album"
+                  inner join "album_asset" on "album_asset"."albumId" = "shared_space_album"."albumId"
+                  inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+                  and "linked_album"."deletedAt" is null
+                  inner join "shared_space_member" on "shared_space_member"."spaceId" = "shared_space_album"."spaceId"
+                where
+                  "shared_space_member"."userId" = $6::uuid
+                  and "album_asset"."assetId" = "asset"."id"
+              )
+              or exists (
+                select
+                  1 as "exists"
+                from
+                  "shared_space_album"
+                  inner join "album_space_asset" on "album_space_asset"."albumId" = "shared_space_album"."albumId"
+                  and "album_space_asset"."spaceId" = "shared_space_album"."spaceId"
+                  inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+                  and "linked_album"."deletedAt" is null
+                  inner join "shared_space_member" on "shared_space_member"."spaceId" = "shared_space_album"."spaceId"
+                where
+                  "shared_space_member"."userId" = $7::uuid
+                  and "album_space_asset"."assetId" = "asset"."id"
+              )
+            )
+          )
+        )
     )
   )
 order by
   "value"
 
+-- TagRepository.getIdsForAssets
+select
+  "tagId",
+  array_agg("assetId") as "assetIds"
+from
+  "tag_asset"
+where
+  "assetId" in ($1)
+group by
+  "tagId"
+
 -- TagRepository.create
-insert into
-  "tag" ("userId", "color", "value")
-values
-  ($1, $2, $3)
-returning
+with
+  "created_tag" as (
+    insert into
+      "tag" ("userId", "color", "value")
+    values
+      ($1, $2, $3)
+    returning
+      *
+  ),
+  "created_tag_closures" as (
+    insert into
+      "tag_closure" ("id_ancestor", "id_descendant")
+    select
+      "created_tag"."id" as "id_ancestor",
+      "created_tag"."id" as "id_descendant"
+    from
+      "created_tag"
+    union all
+    select
+      "tag_closure"."id_ancestor",
+      "created_tag"."id" as "id_descendant"
+    from
+      "created_tag"
+      inner join "tag_closure" on "tag_closure"."id_descendant" = "created_tag"."parentId"
+    on conflict do nothing
+  )
+select
   *
+from
+  "created_tag"
 
 -- TagRepository.update
+begin
+select
+  "value"
+from
+  "tag"
+where
+  "id" = $1
 update "tag"
 set
-  "color" = $1
+  "value" = $1,
+  "color" = $2
 where
-  "id" = $2
+  "id" = $3
 returning
   *
+rollback
 
 -- TagRepository.delete
 delete from "tag"
@@ -140,10 +232,18 @@ where
 
 -- TagRepository.upsertAssetIds
 insert into
-  "tag_asset" ("assetId", "tagIds")
+  "tag_asset" ("assetId", "tagId")
 values
   ($1, $2)
 on conflict do nothing
+returning
+  *
+
+-- TagRepository.deleteAssetIds
+delete from "tag_asset"
+where
+  "tagId" = any ($1::uuid[])
+  and "assetId" = any ($2::uuid[])
 returning
   *
 
@@ -152,6 +252,15 @@ begin
 delete from "tag_asset"
 where
   "assetId" = $1
+  and "tagId" in (
+    select
+      "tag"."id"
+    from
+      "tag"
+      inner join "asset" on "asset"."ownerId" = "tag"."userId"
+    where
+      "asset"."id" = $2
+  )
 insert into
   "tag_asset" ("tagId", "assetId")
 values

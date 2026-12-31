@@ -1,13 +1,11 @@
 <script lang="ts">
-  import { createUrl, getPeopleThumbnailUrl } from '$lib/utils';
+  import { getGlobalPersonThumbnailUrl } from '#lib/utils/global-person-route.ts';
   import {
     liveTypedSearchChoiceValue,
     type LiveTypedSearchChoice,
-    type LiveTypedSearchKey,
     type LiveTypedSearchPersonPreview,
     type LiveTypedSearchStatus,
-  } from '$lib/utils/typed-search/typed-search-live-suggestions';
-  import type { PersonResponseDto } from '@immich/sdk';
+  } from '#lib/utils/typed-search/typed-search-live-suggestions.ts';
   import { Command } from 'bits-ui';
   import { t, type Translations } from 'svelte-i18n';
 
@@ -22,33 +20,9 @@
       ? ('cmdk_filter_match_tag' as Translations)
       : (`cmdk_filter_match_${status.key}` as Translations),
   );
-  const entity = $derived(status.status === 'idle' ? '' : status.key);
-
-  function pluralEntity(key: LiveTypedSearchKey) {
-    if (key === 'person') {
-      return 'people';
-    }
-    if (key === 'country') {
-      return 'countries';
-    }
-    if (key === 'city') {
-      return 'cities';
-    }
-    return 'tags';
-  }
 
   function getPersonPreview(choice: LiveTypedSearchChoice): LiveTypedSearchPersonPreview | null {
     return choice.preview?.kind === 'person' ? choice.preview.data : null;
-  }
-
-  function getPersonThumbUrl(person: LiveTypedSearchPersonPreview) {
-    if (person.primaryProfile?.type === 'space-person' && person.primaryProfile.spaceId) {
-      return createUrl(`/shared-spaces/${person.primaryProfile.spaceId}/people/${person.primaryProfile.id}/thumbnail`, {
-        updatedAt: person.updatedAt,
-      });
-    }
-
-    return getPeopleThumbnailUrl({ ...person, id: person.primaryProfile?.id ?? person.id } as PersonResponseDto);
   }
 </script>
 
@@ -62,7 +36,7 @@
     <Command.GroupItems>
       {#if status.status === 'ok'}
         {#each status.items as choice (choice.id)}
-          {@const personPreview = getPersonPreview(choice)}
+          {const personPreview = $derived(getPersonPreview(choice))}
           <Command.Item
             value={liveTypedSearchChoiceValue(choice)}
             onSelect={() => onSelect(choice)}
@@ -81,7 +55,7 @@
             >
               {#if personPreview}
                 <img
-                  src={getPersonThumbUrl(personPreview)}
+                  src={getGlobalPersonThumbnailUrl(personPreview)}
                   alt=""
                   class="size-8 shrink-0 rounded-full object-cover"
                   loading="lazy"
@@ -99,19 +73,19 @@
         {/each}
       {:else if status.status === 'loading'}
         <div class="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">
-          {$t('cmdk_filter_match_loading', { values: { entity } })}
+          {$t('cmdk_filter_match_loading')}
         </div>
       {:else if status.status === 'empty'}
         <div class="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">
-          {$t('cmdk_filter_match_none', { values: { entity: pluralEntity(status.key) } })}
+          {$t('cmdk_filter_match_none')}
         </div>
       {:else if status.status === 'timeout'}
         <div class="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">
-          {$t('cmdk_filter_match_timeout', { values: { entity } })}
+          {$t('cmdk_filter_match_timeout')}
         </div>
       {:else}
         <div class="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">
-          {$t('cmdk_filter_match_error', { values: { entity } })}
+          {$t('cmdk_filter_match_error')}
         </div>
       {/if}
     </Command.GroupItems>

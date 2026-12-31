@@ -1,20 +1,21 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { Kysely } from 'kysely';
-import { AssetVisibility, SharedSpaceRole, SystemMetadataKey } from 'src/enum';
-import { ConfigRepository } from 'src/repositories/config.repository';
-import { DatabaseRepository } from 'src/repositories/database.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
-import { DB } from 'src/schema';
-import { SharedSpaceService } from 'src/services/shared-space.service';
-import { newMediumService } from 'test/medium.factory';
-import { factory } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
 import { vi } from 'vitest';
+import { AssetVisibility, SharedSpaceRole, SystemMetadataKey } from 'src/enum.js';
+import { ConfigRepository } from 'src/repositories/config.repository.js';
+import { DatabaseRepository } from 'src/repositories/database.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+import { DB } from 'src/schema/index.js';
+import { SharedSpaceService } from 'src/services/shared-space.service.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { factory } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
@@ -22,6 +23,7 @@ beforeAll(async () => {
   defaultDatabase = await getKyselyDB();
 });
 
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const setup = (db?: Kysely<DB>) =>
   newMediumService(SharedSpaceService, {
     database: db || defaultDatabase,
@@ -32,9 +34,13 @@ const setup = (db?: Kysely<DB>) =>
       ConfigRepository,
       SystemMetadataRepository,
       // Slice 5 (F10): confirmSpacePersonFaceSuggestion wraps its writes in
-      // this.databaseRepository.transaction(...) — without this, databaseRepository is undefined on the sut
+      // this.databaseRepository.runInTransaction(...) — without this, databaseRepository is undefined on the sut
       // and every confirm call throws.
       DatabaseRepository,
+      // Spec §6.3.1 (REVISED 2026-08-25): attach/detach now propagate into the OWNER's layer via
+      // personRepository.getOrCreateOwnerPersonForIdentity / setFaceOwnerPerson — without this the
+      // repository is undefined on the sut and every attach throws.
+      PersonRepository,
     ],
     mock: [LoggingRepository, JobRepository],
   });
@@ -72,7 +78,7 @@ const createSuggestionFixture = async (
   });
   const { asset } = await ctx.newAsset({ ownerId: assetOwner.id, visibility: AssetVisibility.Timeline });
   await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
-  const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: null });
+  const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: null });
   const spacePerson = await ctx.database
     .insertInto('shared_space_person')
     .values({ spaceId: space.id, name: 'Alice', type: 'person', isHidden: false, identityId: null })
@@ -149,9 +155,13 @@ describe('SharedSpaceService space face suggestions', () => {
     expect(person.identityId).toBeNull();
   });
 
-  it('confirm creates a missing space identity, links the candidate face, and keeps asset_face ownership unchanged (edges 26 and 31)', async () => {
+  it('confirm creates a missing space identity, links the candidate face, and propagates to the owner without changing asset ownership (edges 26 and 31)', async () => {
     const { ctx, sut } = setup();
     const fx = await createSuggestionFixture(ctx);
+    // Propagation into the owner's layer needs the asset owner to be a member of the space (spec §3,
+    // revised 2026-10-05). The fixture adds the asset without its owner joining, which is the
+    // non-member case, so join them here for the propagating one.
+    await ctx.newSharedSpaceMember({ spaceId: fx.space.id, userId: fx.assetOwner.id, role: SharedSpaceRole.Viewer });
 
     await sut.confirmSpacePersonFaceSuggestion(authFor(fx.reviewer), fx.space.id, fx.spacePerson.id, fx.assetFace.id);
 
@@ -172,11 +182,23 @@ describe('SharedSpaceService space face suggestions', () => {
     const face = await ctx.database
       .selectFrom('asset_face')
       .innerJoin('asset', 'asset.id', 'asset_face.assetId')
-      .select(['asset_face.personId', 'asset.ownerId'])
+      .select(['asset_face.personGroupId', 'asset.ownerId'])
       .where('asset_face.id', '=', fx.assetFace.id)
       .executeTakeFirstOrThrow();
-    expect(face.personId).toBeNull();
+    // Since §6.3.1 was revised (2026-08-25) a confirm propagates into the owner's layer, so
+    // personGroupId is now SET -- to a person in the asset owner's own library carrying the space
+    // person's name. Edge 31 is unchanged and is the point of the ownerId assertion: propagating a
+    // face never transfers the ASSET.
+    expect(face.personGroupId).not.toBeNull();
     expect(face.ownerId).toBe(fx.assetOwner.id);
+
+    const ownerPerson = await ctx.database
+      .selectFrom('person')
+      .selectAll()
+      .where('personGroupId', '=', face.personGroupId!)
+      .executeTakeFirstOrThrow();
+    expect(ownerPerson.ownerId).toBe(fx.assetOwner.id);
+    expect(ownerPerson.name).toBe('Alice');
   });
 
   it('confirm clears other pending personal and space suggestions for the same face (edge 28)', async () => {
@@ -185,7 +207,7 @@ describe('SharedSpaceService space face suggestions', () => {
     const { person } = await ctx.newPerson({ ownerId: fx.assetOwner.id, name: 'Personal Alice' });
     await ctx.database
       .insertInto('face_person_verdict')
-      .values({ personId: person.id, assetFaceId: fx.assetFace.id, distance: 0.61 })
+      .values({ personGroupId: person.personGroupId, assetFaceId: fx.assetFace.id, distance: 0.61 })
       .execute();
     const otherSpacePerson = await ctx.database
       .insertInto('shared_space_person')
@@ -204,7 +226,7 @@ describe('SharedSpaceService space face suggestions', () => {
     // link written on the space person's identity, not a status here.
     const rows = await ctx.database
       .selectFrom('face_person_verdict')
-      .select(['personId', 'spacePersonId', 'status'])
+      .select(['personGroupId', 'spacePersonId', 'status'])
       .where('assetFaceId', '=', fx.assetFace.id)
       .execute();
     expect(rows).toEqual([]);
@@ -228,7 +250,7 @@ describe('SharedSpaceService space face suggestions', () => {
     const faceIdentityRepository = ctx.get(FaceIdentityRepository);
     const fx = await createSuggestionFixture(ctx);
     const { person: oldPerson } = await ctx.newPerson({ ownerId: fx.assetOwner.id, name: 'Old' });
-    const oldIdentity = await faceIdentityRepository.ensurePersonIdentity(oldPerson.id);
+    const oldIdentity = await faceIdentityRepository.ensurePersonIdentity(oldPerson.personGroupId);
     await faceIdentityRepository.replaceFaceIdentity({
       assetFaceId: fx.assetFace.id,
       identityId: oldIdentity.id,
@@ -261,7 +283,7 @@ describe('SharedSpaceService space face suggestions', () => {
 
     // Positive control, same fixture: a DIFFERENT, not-yet-linked face on the same space person confirms
     // normally — the no-op above is specific to the pre-existing manual link, not a broken confirm path.
-    const { assetFace: freshFace } = await ctx.newAssetFace({ assetId: fx.asset.id, personId: null });
+    const { assetFace: freshFace } = await ctx.newAssetFace({ assetId: fx.asset.id, personGroupId: null });
     await ctx.database
       .insertInto('face_person_verdict')
       .values({ spacePersonId: fx.spacePerson.id, assetFaceId: freshFace.id, distance: 0.6 })

@@ -1,16 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { ContainerDirectoryItem, ExifDateTime, Tags } from 'exiftool-vendored';
 import { Insertable } from 'kysely';
-import _ from 'lodash';
+import { isUndefined, omitBy, pick } from 'lodash-es';
 import { DateTime, Duration, FixedOffsetZone } from 'luxon';
 import { Stats } from 'node:fs';
-import { constants } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { isAbsolute, join, parse } from 'node:path';
-import { JOBS_ASSET_PAGINATION_SIZE } from 'src/constants';
-import { StorageCore } from 'src/cores/storage.core';
-import { Asset, AssetFile } from 'src/database';
-import { OnEvent, OnJob } from 'src/decorators';
+import { join, parse } from 'node:path';
+import { Asset, AssetFile } from 'src/database.js';
+import { OnEvent, OnJob } from 'src/decorators.js';
 import {
   AssetFileType,
   AssetType,
@@ -23,31 +19,33 @@ import {
   JobStatus,
   QueueName,
   SourceType,
-  StorageFolder,
-} from 'src/enum';
-import { ArgOf } from 'src/repositories/event.repository';
-import { ReverseGeocodeResult } from 'src/repositories/map.repository';
-import { ImmichTags } from 'src/repositories/metadata.repository';
-import { AssetExifTable } from 'src/schema/tables/asset-exif.table';
-import { AssetFaceTable } from 'src/schema/tables/asset-face.table';
-import { PersonTable } from 'src/schema/tables/person.table';
-import { BaseService } from 'src/services/base.service';
-import { StorageService } from 'src/services/storage.service';
-import { JobItem, JobOf } from 'src/types';
-import { getAssetFiles } from 'src/utils/asset.util';
-import { isAssetChecksumConstraint } from 'src/utils/database';
-import { mergeTimeZone } from 'src/utils/date';
-import { parseDurationToSeconds } from 'src/utils/duration';
-import { mimeTypes } from 'src/utils/mime-types';
-import { isFaceImportEnabled } from 'src/utils/misc';
-import { upsertTags } from 'src/utils/tag';
-import { Tasks } from 'src/utils/tasks';
+} from 'src/enum.js';
+import { withoutClearedLocation } from 'src/gallery/utils/cleared-location.js';
+import { resolveAssumedUtcVideoZone, resolveDatelessFileDates } from 'src/gallery/utils/metadata-time-zone.js';
+import { isExtractedMotionPath } from 'src/gallery/utils/motion-path.js';
+import { recountSpacePeopleAfter } from 'src/gallery/utils/space-person-recount.js';
+import { getMotionVideoPath } from 'src/gallery/utils/storage-keys.js';
+import type { ArgOf } from 'src/repositories/event.repository.js';
+import { ReverseGeocodeResult } from 'src/repositories/map.repository.js';
+import { ImmichTags } from 'src/repositories/metadata.repository.js';
+import { AssetExifTable } from 'src/schema/tables/asset-exif.table.js';
+import { AssetFaceTable } from 'src/schema/tables/asset-face.table.js';
+import { BaseService } from 'src/services/base.service.js';
+import type { JobOf } from 'src/types.js';
+import { getAssetFiles } from 'src/utils/asset.util.js';
+import { isAssetChecksumConstraint } from 'src/utils/database.js';
+import { mergeTimeZone } from 'src/utils/date.js';
+import { parseDurationToSeconds } from 'src/utils/duration.js';
+import { mimeTypes } from 'src/utils/mime-types.js';
+import { batched, isFaceImportEnabled } from 'src/utils/misc.js';
+import { upsertTags } from 'src/utils/tag.js';
+import { Tasks } from 'src/utils/tasks.js';
 
 const POSTGRES_INT_MAX = 2_147_483_647;
 const POSTGRES_INT_MIN = -2_147_483_648;
 
 /** look for a date from these tags (in order) */
-const EXIF_DATE_TAGS: Array<keyof ImmichTags> = [
+export const EXIF_DATE_TAGS: Array<keyof ImmichTags> = [
   'SubSecDateTimeOriginal',
   'SubSecCreateDate',
   'DateTimeOriginal',
@@ -59,7 +57,7 @@ const EXIF_DATE_TAGS: Array<keyof ImmichTags> = [
   'DateTimeUTC',
   'SonyDateTime2',
   // Undocumented, non-standard tag from insta360 in xmp.GPano namespace
-  'SourceImageCreateTime' as keyof ImmichTags,
+  'SourceImageCreateTime',
 ];
 
 export function firstDateTime(tags: ImmichTags) {
@@ -88,17 +86,17 @@ export function firstDateTime(tags: ImmichTags) {
 }
 
 /**
- * Recover a UTC offset for a zone-less EXIF capture time (issue #607).
- *
- * Android cameras commonly omit `OffsetTimeOriginal`, so the EXIF wall-clock
- * time has no timezone and would otherwise be assumed to be UTC. Clients upload
- * `fileCreatedAt` derived from the true capture instant, so the gap between the
- * wall clock (read as UTC) and that instant is the original offset.
- *
- * Returns a Luxon fixed-offset zone string (e.g. `UTC+2`, `UTC-4`) or null when
- * the gap is zero or does not resolve to a real-world offset — in which case
- * the caller keeps the existing UTC behaviour.
- */
+Recover a UTC offset for a zone-less EXIF capture time (issue #607).
+
+Android cameras commonly omit `OffsetTimeOriginal`, so the EXIF wall-clock
+time has no timezone and would otherwise be assumed to be UTC. Clients upload
+`fileCreatedAt` derived from the true capture instant, so the gap between the
+wall clock (read as UTC) and that instant is the original offset.
+
+Returns a Luxon fixed-offset zone string (e.g. `UTC+2`, `UTC-4`) or null when
+the gap is zero or does not resolve to a real-world offset — in which case
+the caller keeps the existing UTC behaviour.
+*/
 const deriveTimeZoneFromUploadedInstant = (exifLocalAsUtc: DateTime, fileCreatedAt: Date): string | null => {
   if (!exifLocalAsUtc.isValid || Number.isNaN(fileCreatedAt.getTime())) {
     return null;
@@ -140,7 +138,7 @@ const validateRange = (value: number | undefined, min: number, max: number): Non
   const val = validate(value);
 
   // check if the value is within the range
-  if (val == null || val < min || val > max) {
+  if (val === null || val < min || val > max) {
     return null;
   }
 
@@ -148,7 +146,9 @@ const validateRange = (value: number | undefined, min: number, max: number): Non
 };
 
 const getLensModel = (exifTags: ImmichTags): string | null => {
-  const lensModel = (exifTags.LensID ?? exifTags.LensType ?? exifTags.LensSpec ?? exifTags.LensModel ?? '').trim();
+  const lensModel = String(
+    exifTags.LensID ?? exifTags.LensType ?? exifTags.LensSpec ?? exifTags.LensModel ?? '',
+  ).trim();
   if (lensModel === '----') {
     return null;
   }
@@ -247,17 +247,12 @@ export class MetadataService extends BaseService {
   async handleQueueMetadataExtraction(job: JobOf<JobName.AssetExtractMetadataQueueAll>): Promise<JobStatus> {
     const { force } = job;
 
-    let queue: { name: JobName.AssetExtractMetadata; data: { id: string } }[] = [];
-    for await (const asset of this.assetJobRepository.streamForMetadataExtraction(force)) {
-      queue.push({ name: JobName.AssetExtractMetadata, data: { id: asset.id } });
-
-      if (queue.length >= JOBS_ASSET_PAGINATION_SIZE) {
-        await this.jobRepository.queueAll(queue);
-        queue = [];
-      }
+    for await (const assets of batched(this.assetJobRepository.streamForMetadataExtraction(force))) {
+      await this.jobRepository.queueAll(
+        assets.map((asset) => ({ name: JobName.AssetExtractMetadata, data: { id: asset.id } })),
+      );
     }
 
-    await this.jobRepository.queueAll(queue);
     return JobStatus.Success;
   }
 
@@ -272,214 +267,203 @@ export class MetadataService extends BaseService {
       return;
     }
 
-    const { localPath: localOriginal, cleanup: cleanupOriginal } = await this.ensureLocalFile(asset.originalPath);
-    try {
-      // Download sidecar to temp if it's an S3 path
-      const { sidecarFile } = getAssetFiles(asset.files);
-      let localSidecar: { localPath: string; cleanup: () => Promise<void> } | undefined;
-      if (sidecarFile && !isAbsolute(sidecarFile.path)) {
-        localSidecar = await this.ensureLocalFile(sidecarFile.path);
+    await using localOriginal = await this.backendMedia.ensureLocalFile(asset.originalPath);
+    const { sidecarFile } = getAssetFiles(asset.files);
+    await using localSidecar = sidecarFile ? await this.backendMedia.ensureLocalFile(sidecarFile.path) : undefined;
+
+    const isRaw = asset.type === AssetType.Image && mimeTypes.isRaw(asset.originalPath);
+    const [exifResult, stats, dimensions] = await Promise.all([
+      this.getExifTags(asset, localOriginal.localPath, localSidecar?.localPath),
+      this.storageRepository.stat(localOriginal.localPath),
+      // The EXIF dimensions of RAW files are unreliable as they can hold the size of a preview or padding
+      isRaw ? this.mediaRepository.getImageMetadata(localOriginal.localPath).catch(() => null) : null,
+    ]);
+    const { tags: exifTags, audio, video, packets, format } = exifResult;
+    this.logger.verbose('Exif Tags', exifTags);
+
+    const dates = this.getDates(asset, exifTags, stats);
+
+    const { width, height } = dimensions ?? { width: exifTags.ImageWidth, height: exifTags.ImageHeight };
+    let geo: ReverseGeocodeResult = { country: null, state: null, city: null },
+      latitude: number | null = null,
+      longitude: number | null = null;
+    if (this.hasGeo(exifTags)) {
+      latitude = Number(exifTags.GPSLatitude);
+      longitude = Number(exifTags.GPSLongitude);
+      if (reverseGeocoding.enabled) {
+        geo = await this.mapRepository.reverseGeocode({ latitude, longitude });
       }
-
-      try {
-        const [exifResult, stats] = await Promise.all([
-          this.getExifTags(asset, localOriginal, localSidecar?.localPath),
-          this.storageRepository.stat(localOriginal),
-        ]);
-        const { tags: exifTags, audio, video, packets, format } = exifResult;
-        this.logger.verbose('Exif Tags', exifTags);
-
-        const dates = this.getDates(asset, exifTags, stats);
-
-        const { width, height } = this.getImageDimensions(exifTags);
-        let geo: ReverseGeocodeResult = { country: null, state: null, city: null },
-          latitude: number | null = null,
-          longitude: number | null = null;
-        if (this.hasGeo(exifTags)) {
-          latitude = Number(exifTags.GPSLatitude);
-          longitude = Number(exifTags.GPSLongitude);
-          if (reverseGeocoding.enabled) {
-            geo = await this.mapRepository.reverseGeocode({ latitude, longitude });
-          }
-        }
-
-        const tags = this.getTagList(exifTags);
-
-        const exifData: Insertable<AssetExifTable> = {
-          assetId: asset.id,
-
-          // dates
-          dateTimeOriginal: dates.dateTimeOriginal,
-          modifyDate: stats.mtime,
-          timeZone: dates.timeZone,
-
-          // gps
-          latitude,
-          longitude,
-          country: geo.country,
-          state: geo.state,
-          city: geo.city,
-
-          // image/file
-          fileSizeInByte: stats.size,
-          exifImageHeight: validate(height),
-          exifImageWidth: validate(width),
-          orientation: validate(exifTags.Orientation)?.toString() ?? null,
-          projectionType: exifTags.ProjectionType ? exifTags.ProjectionType.toUpperCase() : null,
-          bitsPerSample: this.getBitsPerSample(exifTags),
-          colorspace: exifTags.ColorSpace === undefined ? null : String(exifTags.ColorSpace),
-
-          // camera
-          make:
-            exifTags.Make ??
-            exifTags.Device?.Manufacturer ??
-            exifTags.AndroidMake ??
-            (exifTags.DeviceManufacturer || null),
-          model:
-            exifTags.Model ?? exifTags.Device?.ModelName ?? exifTags.AndroidModel ?? (exifTags.DeviceModelName || null),
-          fps: video?.frameRate ?? validate(Number(exifTags.VideoFrameRate!)),
-          iso: validate(exifTags.ISO) as number,
-          exposureTime: exifTags.ExposureTime ?? null,
-          lensModel: getLensModel(exifTags),
-          fNumber: validate(exifTags.FNumber),
-          focalLength: validate(exifTags.FocalLength),
-
-          // comments
-          description: String(exifTags.ImageDescription || exifTags.Description || '').trim(),
-          profileDescription: exifTags.ProfileDescription || null,
-          rating: exifTags.Rating === 0 ? null : validateRange(exifTags.Rating, 1, 5),
-
-          // grouping
-          livePhotoCID: (exifTags.ContentIdentifier || exifTags.MediaGroupUUID) ?? null,
-          autoStackId: this.getAutoStackId(exifTags),
-
-          tags: tags.length > 0 ? tags : null,
-        };
-
-        const audioData =
-          format && audio?.codecName
-            ? {
-                assetId: asset.id,
-                bitrate: audio.bitrate,
-                index: audio.index,
-                profile: audio.profile,
-                codecName: audio.codecName,
-              }
-            : undefined;
-
-        const videoData =
-          format?.formatName && format.formatLongName && video?.codecName && video.timeBase
-            ? {
-                assetId: asset.id,
-                bitrate: video.bitrate,
-                frameCount: video.frameCount,
-                timeBase: video.timeBase,
-                index: video.index,
-                profile: video.profile,
-                level: video.level,
-                colorPrimaries: video.colorPrimaries,
-                colorTransfer: video.colorTransfer,
-                colorMatrix: video.colorMatrix,
-                dvProfile: video.dvProfile,
-                dvLevel: video.dvLevel,
-                dvBlSignalCompatibilityId: video.dvBlSignalCompatibilityId,
-                codecName: video.codecName,
-                formatName: format.formatName,
-                formatLongName: format.formatLongName,
-                pixelFormat: video.pixelFormat,
-              }
-            : undefined;
-
-        const keyframeData =
-          packets && packets.keyframePts.length > 0
-            ? {
-                assetId: asset.id,
-                totalDuration: packets.totalDuration,
-                packetCount: packets.packetCount,
-                outputFrames: packets.outputFrames,
-                pts: packets.keyframePts,
-                accDuration: packets.keyframeAccDuration,
-                ownDuration: packets.keyframeOwnDuration,
-              }
-            : undefined;
-
-        const isSidewards = exifTags.Orientation && this.isOrientationSidewards(exifTags.Orientation);
-        const assetWidth = validate(isSidewards ? height : width);
-        const assetHeight = validate(isSidewards ? width : height);
-
-        const tasks = new Tasks();
-
-        tasks.push(
-          () =>
-            this.assetRepository.update({
-              id: asset.id,
-              duration: this.getDuration(exifTags),
-              localDateTime: dates.localDateTime,
-              fileCreatedAt: dates.dateTimeOriginal ?? undefined,
-              fileModifiedAt: stats.mtime,
-
-              // Keep unedited assets in sync with the file on disk, but don't overwrite edited dimensions.
-              width: !asset.isEdited || asset.width == null ? assetWidth : undefined,
-              height: !asset.isEdited || asset.height == null ? assetHeight : undefined,
-            }),
-          async () => {
-            await this.assetRepository.upsertExif({
-              exif: exifData,
-              audio: audioData,
-              video: videoData,
-              keyframes: keyframeData,
-              lockedPropertiesBehavior: 'skip',
-            });
-            await this.applyTagList(asset);
-          },
-        );
-
-        if (this.isMotionPhoto(asset, exifTags)) {
-          tasks.push(() => this.applyMotionPhotos(asset, exifTags, dates, stats, localOriginal));
-        }
-
-        if (isFaceImportEnabled(metadata) && this.hasTaggedFaces(exifTags)) {
-          tasks.push(() => this.applyTaggedFaces(asset, exifTags));
-        }
-
-        await tasks.all();
-
-        if (exifData.livePhotoCID) {
-          await this.linkLivePhotos(asset, exifData);
-        }
-
-        await this.assetRepository.upsertJobStatus({ assetId: asset.id, metadataExtractedAt: new Date() });
-
-        await this.eventRepository.emit('AssetMetadataExtracted', {
-          assetId: asset.id,
-          userId: asset.ownerId,
-          source: data.source,
-        });
-      } finally {
-        await localSidecar?.cleanup();
-      }
-    } finally {
-      await cleanupOriginal();
     }
+
+    const tags = this.getTagList(exifTags);
+
+    const exifData: Insertable<AssetExifTable> = {
+      assetId: asset.id,
+
+      // dates
+      dateTimeOriginal: dates.dateTimeOriginal,
+      modifyDate: stats.mtime,
+      timeZone: dates.timeZone,
+
+      // gps
+      latitude,
+      longitude,
+      country: geo.country,
+      state: geo.state,
+      city: geo.city,
+
+      // image/file
+      fileSizeInByte: stats.size,
+      exifImageHeight: validate(height),
+      exifImageWidth: validate(width),
+      orientation: validate(exifTags.Orientation)?.toString() ?? null,
+      projectionType: exifTags.ProjectionType ? exifTags.ProjectionType.toUpperCase() : null,
+      bitsPerSample: this.getBitsPerSample(exifTags),
+      colorspace: exifTags.ColorSpace === undefined ? null : String(exifTags.ColorSpace),
+
+      // camera
+      make:
+        exifTags.Make ??
+        exifTags.Device?.Manufacturer ??
+        exifTags.AndroidMake ??
+        exifTags.DeviceManufacturer ??
+        (exifTags.SamsungModel ? 'Samsung' : null),
+      model:
+        exifTags.Model ??
+        exifTags.Device?.ModelName ??
+        exifTags.AndroidModel ??
+        exifTags.DeviceModelName ??
+        exifTags.Author ??
+        null,
+      fps: video?.frameRate ?? validate(Number(exifTags.VideoFrameRate!)),
+      iso: validate(exifTags.RecommendedExposureIndex || exifTags.StandardOutputSensitivity || exifTags.ISO) as number,
+      exposureTime: exifTags.ExposureTime ?? null,
+      lensModel: getLensModel(exifTags),
+      fNumber: validate(exifTags.FNumber),
+      focalLength: validate(exifTags.FocalLength),
+
+      // comments
+      description: String(exifTags.ImageDescription || exifTags.Description || '').trim(),
+      profileDescription: exifTags.ProfileDescription || null,
+      rating: exifTags.Rating === 0 ? null : validateRange(exifTags.Rating, 1, 5),
+
+      // grouping
+      livePhotoCID: (exifTags.ContentIdentifier || exifTags.MediaGroupUUID) ?? null,
+      autoStackId: this.getAutoStackId(exifTags),
+
+      tags: tags.length > 0 ? tags : null,
+    };
+
+    const audioData =
+      format && audio?.codecName
+        ? {
+            assetId: asset.id,
+            bitrate: audio.bitrate,
+            index: audio.index,
+            profile: audio.profile,
+            codecName: audio.codecName,
+          }
+        : undefined;
+
+    const videoData =
+      format?.formatName && format.formatLongName && video?.codecName && video?.timeBase && video.timeBaseNum
+        ? {
+            assetId: asset.id,
+            bitrate: video.bitrate,
+            frameCount: video.frameCount,
+            timeBase: video.timeBase,
+            timeBaseNum: video.timeBaseNum,
+            index: video.index,
+            profile: video.profile,
+            level: video.level,
+            colorPrimaries: video.colorPrimaries,
+            colorTransfer: video.colorTransfer,
+            colorMatrix: video.colorMatrix,
+            dvProfile: video.dvProfile,
+            dvLevel: video.dvLevel,
+            dvBlSignalCompatibilityId: video.dvBlSignalCompatibilityId,
+            codecName: video.codecName,
+            formatName: format.formatName,
+            formatLongName: format.formatLongName,
+            isFragmented: format.isFragmented,
+            pixelFormat: video.pixelFormat,
+          }
+        : undefined;
+
+    const keyframeData =
+      packets && packets.keyframePts.length > 0
+        ? {
+            assetId: asset.id,
+            totalDuration: packets.totalDuration,
+            packetCount: packets.packetCount,
+            outputFrames: packets.outputFrames,
+            pts: packets.keyframePts,
+            accDuration: packets.keyframeAccDuration,
+            ownDuration: packets.keyframeOwnDuration,
+          }
+        : undefined;
+
+    const isSidewards = exifTags.Orientation && this.isOrientationSidewards(exifTags.Orientation);
+    const assetWidth = validate(isSidewards ? height : width);
+    const assetHeight = validate(isSidewards ? width : height);
+
+    const tasks = new Tasks();
+
+    tasks.push(
+      () =>
+        this.assetRepository.update({
+          id: asset.id,
+          duration: this.getDuration(exifTags),
+          localDateTime: dates.localDateTime,
+          fileCreatedAt: dates.dateTimeOriginal ?? undefined,
+          fileModifiedAt: stats.mtime,
+
+          // Keep unedited assets in sync with the file on disk, but don't overwrite edited dimensions.
+          width: !asset.isEdited || asset.width === null ? assetWidth : undefined,
+          height: !asset.isEdited || asset.height === null ? assetHeight : undefined,
+        }),
+      async () => {
+        await this.assetRepository.upsertExif({
+          exif: exifData,
+          audio: audioData,
+          video: videoData,
+          keyframes: keyframeData,
+          lockedPropertiesBehavior: 'skip',
+        });
+        await this.applyTagList(asset);
+      },
+    );
+
+    if (this.isMotionPhoto(asset, exifTags)) {
+      tasks.push(() => this.applyMotionPhotos(asset, exifTags, dates, stats, localOriginal.localPath));
+    }
+
+    if (isFaceImportEnabled(metadata) && this.hasTaggedFaces(exifTags)) {
+      tasks.push(() => this.applyTaggedFaces(asset, exifTags));
+    }
+
+    await tasks.all();
+
+    if (exifData.livePhotoCID) {
+      await this.linkLivePhotos(asset, exifData);
+    }
+
+    await this.assetRepository.upsertJobStatus({ assetId: asset.id, metadataExtractedAt: new Date() });
+
+    await this.eventRepository.emit('AssetMetadataExtracted', {
+      assetId: asset.id,
+      userId: asset.ownerId,
+      source: data.source,
+    });
   }
 
   @OnJob({ name: JobName.SidecarQueueAll, queue: QueueName.Sidecar })
   async handleQueueSidecar({ force }: JobOf<JobName.SidecarQueueAll>): Promise<JobStatus> {
-    let jobs: JobItem[] = [];
-    const queueAll = async () => {
-      await this.jobRepository.queueAll(jobs);
-      jobs = [];
-    };
-
-    const assets = this.assetJobRepository.streamForSidecar(force);
-    for await (const asset of assets) {
-      jobs.push({ name: JobName.SidecarCheck, data: { id: asset.id } });
-      if (jobs.length >= JOBS_ASSET_PAGINATION_SIZE) {
-        await queueAll();
-      }
+    for await (const assets of batched(this.assetJobRepository.streamForSidecar(force))) {
+      await this.jobRepository.queueAll(
+        assets.map((asset) => ({ name: JobName.SidecarCheck, data: { id: asset.id } })),
+      );
     }
-
-    await queueAll();
 
     return JobStatus.Success;
   }
@@ -493,14 +477,8 @@ export class MetadataService extends BaseService {
 
     let sidecarPath = null;
     for (const candidate of this.getSidecarCandidates(asset)) {
-      let exists: boolean;
-      if (isAbsolute(candidate)) {
-        exists = await this.storageRepository.checkFileExists(candidate, constants.R_OK);
-      } else {
-        const backend = StorageService.resolveBackendForKey(candidate);
-        exists = await backend.exists(candidate);
-      }
-      if (!exists) {
+      const isExists = await this.backendMedia.exists(candidate, { readable: true });
+      if (!isExists) {
         continue;
       }
 
@@ -510,7 +488,7 @@ export class MetadataService extends BaseService {
 
     const { sidecarFile } = getAssetFiles(asset.files);
 
-    const isChanged = sidecarPath !== sidecarFile?.path;
+    const isChanged = sidecarPath !== (sidecarFile?.path ?? null);
 
     if (sidecarFile?.path || sidecarPath) {
       this.logger.debug(
@@ -524,9 +502,11 @@ export class MetadataService extends BaseService {
       return JobStatus.Skipped;
     }
 
-    await (sidecarPath === null
-      ? this.assetRepository.deleteFile({ assetId: asset.id, type: AssetFileType.Sidecar })
-      : this.assetRepository.upsertFile({ assetId: asset.id, type: AssetFileType.Sidecar, path: sidecarPath }));
+    await this.galleryAssetRepository.saveSidecarCheck({
+      assetId: asset.id,
+      readPath: sidecarFile?.path ?? null,
+      foundPath: sidecarPath,
+    });
 
     return JobStatus.Success;
   }
@@ -554,7 +534,7 @@ export class MetadataService extends BaseService {
     const { sidecarFile } = getAssetFiles(asset.files);
     const sidecarPath = sidecarFile?.path || `${asset.originalPath}.xmp`;
 
-    const { description, dateTimeOriginal, latitude, longitude, rating, tags, timeZone } = _.pick(
+    const { description, dateTimeOriginal, latitude, longitude, rating, tags, timeZone } = pick(
       {
         description: asset.exifInfo.description,
         dateTimeOriginal: asset.exifInfo.dateTimeOriginal,
@@ -567,7 +547,7 @@ export class MetadataService extends BaseService {
       lockedProperties,
     );
 
-    const exif = _.omitBy(
+    const exif = omitBy(
       <Tags>{
         Description: description,
         ImageDescription: description,
@@ -577,45 +557,14 @@ export class MetadataService extends BaseService {
         Rating: rating,
         TagsList: tags,
       },
-      _.isUndefined,
+      isUndefined,
     );
 
     if (Object.keys(exif).length === 0) {
       return JobStatus.Skipped;
     }
 
-    if (isAbsolute(sidecarPath)) {
-      await this.metadataRepository.writeTags(sidecarPath, exif);
-    } else {
-      // S3 mode: work against a local temp file, then always upload the result to S3.
-      // If an existing sidecar is in S3, download it first so we preserve its contents;
-      // otherwise exiftool will create a fresh XMP at the temp path.
-      const backend = StorageService.resolveBackendForKey(sidecarPath);
-      const sidecarExists = await backend.exists(sidecarPath);
-      let localSidecar: { localPath: string; cleanup: () => Promise<void> };
-      if (sidecarExists) {
-        localSidecar = await this.ensureLocalFile(sidecarPath);
-      } else {
-        const tempPath = join(tmpdir(), `immich-sidecar-${this.cryptoRepository.randomUUID()}.xmp`);
-        localSidecar = {
-          localPath: tempPath,
-          cleanup: async () => {
-            try {
-              await this.storageRepository.unlink(tempPath);
-            } catch {
-              // ignore — file may never have been created if writeTags failed
-            }
-          },
-        };
-      }
-      try {
-        await this.metadataRepository.writeTags(localSidecar.localPath, exif);
-        const stream = this.storageRepository.createPlainReadStream(localSidecar.localPath);
-        await backend.put(sidecarPath, stream, { contentType: 'application/xml' });
-      } finally {
-        await localSidecar.cleanup();
-      }
-    }
+    await this.backendMedia.writeSidecar(sidecarPath, (path) => this.metadataRepository.writeTags(path, exif));
 
     if (asset.files.length === 0) {
       await this.assetRepository.upsertFile({ assetId: id, type: AssetFileType.Sidecar, path: sidecarPath });
@@ -644,22 +593,6 @@ export class MetadataService extends BaseService {
     );
 
     return candidates;
-  }
-
-  private getImageDimensions(exifTags: ImmichTags): { width?: number; height?: number } {
-    /*
-     * The "true" values for width and height are a bit hidden, depending on the camera model and file format.
-     * For RAW images in the CR2 or RAF format, the "ImageSize" value seems to be correct,
-     * but ImageWidth and ImageHeight are not correct (they contain the dimensions of the preview image).
-     */
-    let [width, height] =
-      exifTags.ImageSize?.toString()
-        ?.split('x')
-        ?.map((dim) => Number.parseInt(dim) || undefined) ?? [];
-    if (!width || !height) {
-      [width, height] = [exifTags.ImageWidth, exifTags.ImageHeight];
-    }
-    return { width, height };
   }
 
   private async getExifTags(
@@ -692,7 +625,7 @@ export class MetadataService extends BaseService {
         //
         // this is especially important in the case of UTC+0 where exiftool-vendored does not return tz/zone fields
         // and as such the tags aren't overwritten when returning all tags.
-        for (const tag of ['zone', 'tz', 'tzSource'] as const) {
+        for (const tag of ['zone', 'tz', 'zoneSource'] as const) {
           delete mediaTags[tag];
         }
       }
@@ -719,7 +652,7 @@ export class MetadataService extends BaseService {
     }
 
     return {
-      tags: { ...mediaTags, ...videoResult?.tags, ...sidecarTags },
+      tags: withoutClearedLocation({ ...mediaTags, ...videoResult?.tags, ...sidecarTags }, sidecarTags),
       audio: videoResult?.audio,
       video: videoResult?.video,
       packets: videoResult?.packets,
@@ -738,7 +671,7 @@ export class MetadataService extends BaseService {
         ? String(tag)
         : tag
             .split('|')
-            .map((t) => t.replaceAll('/', '|'))
+            .map((tag) => tag.replaceAll('/', '|'))
             .join('/'),
     );
 
@@ -801,7 +734,6 @@ export class MetadataService extends BaseService {
     this.logger.debug(`Starting motion photo video extraction for asset ${asset.id}: ${asset.originalPath}`);
 
     const effectiveOriginalPath = localOriginal || asset.originalPath;
-    const isS3Asset = !isAbsolute(asset.originalPath);
 
     try {
       const position = stats.size - length - padding;
@@ -817,15 +749,13 @@ export class MetadataService extends BaseService {
       }
       // Default video extraction
       else {
-        // Corrupted Samsung motion-photo metadata can report length + padding
-        // larger than the file, yielding a negative read position that throws
-        // RangeError. Skip extraction for these assets instead.
-        if (position < 0) {
+        if (length <= 0 || padding < 0 || position < 0) {
           this.logger.warn(
-            `Skipping motion photo extraction for ${asset.id}: ${asset.originalPath}: computed negative read position (${position})`,
+            `Skipping motion photo video extraction for asset ${asset.id}: video range is outside the file`,
           );
           return;
         }
+
         video = await this.storageRepository.readFile(effectiveOriginalPath, {
           buffer: Buffer.alloc(length),
           position,
@@ -841,9 +771,6 @@ export class MetadataService extends BaseService {
       if (!motionAsset) {
         try {
           const motionAssetId = this.cryptoRepository.randomUUID();
-          const motionPath = isS3Asset
-            ? StorageCore.getRelativeNestedPath(StorageFolder.EncodedVideo, asset.ownerId, `${motionAssetId}-MP.mp4`)
-            : StorageCore.getAndroidMotionPath(asset, motionAssetId);
           motionAsset = await this.assetRepository.create({
             id: motionAssetId,
             libraryId: asset.libraryId,
@@ -854,7 +781,7 @@ export class MetadataService extends BaseService {
             checksum,
             checksumAlgorithm: ChecksumAlgorithm.sha1File,
             ownerId: asset.ownerId,
-            originalPath: motionPath,
+            originalPath: getMotionVideoPath(asset, motionAssetId),
             originalFileName: `${parse(asset.originalFileName).name}.mp4`,
             visibility: AssetVisibility.Hidden,
           });
@@ -893,8 +820,8 @@ export class MetadataService extends BaseService {
         this.logger.log(`Hid unlinked motion photo video asset (${motionAsset.id})`);
       }
 
-      // motion bypass: route through the same AssetHide handler the other motion paths use so the
-      // #757 space purge fires for a motion video hidden via extraction (asset.service.onAssetHide).
+      // motion bypass: route through the same AssetHide handler the other motion paths use so the #757
+      // space purge fires for a motion video hidden via extraction (AssetVisibilityTransitionService.onAssetHide).
       // M3: emit whenever the motion asset ends up Hidden here — not only on the write that performed
       // the Timeline->Hidden transition — so a re-extract on an already-Hidden motion asset (e.g. a
       // retry after a prior emit failed) still re-affirms the purge. Idempotent tombstones make
@@ -912,37 +839,24 @@ export class MetadataService extends BaseService {
         // (if it did, getByChecksum() would've returned a motionAsset with the same ID as livePhotoVideoId)
         // note asset.livePhotoVideoId is not motionAsset.id yet
         if (asset.livePhotoVideoId) {
+          // the old motion may be the user's own file (linked by livePhotoCID or manually), only remove ones Immich extracted
+          const oldMotion = await this.assetRepository.getById(asset.livePhotoVideoId);
+          const deleteOnDisk = !!oldMotion && isExtractedMotionPath(oldMotion.originalPath);
           await this.jobRepository.queue({
             name: JobName.AssetDelete,
-            data: { id: asset.livePhotoVideoId, deleteOnDisk: true },
+            data: { id: asset.livePhotoVideoId, deleteOnDisk },
           });
           this.logger.log(`Removed old motion photo video asset (${asset.livePhotoVideoId})`);
         }
       }
 
-      // write extracted motion video to storage
-      if (isAbsolute(motionAsset.originalPath)) {
-        // Disk mode
-        const existsOnDisk = await this.storageRepository.checkFileExists(motionAsset.originalPath);
-        if (!existsOnDisk) {
-          this.storageCore.ensureFolders(motionAsset.originalPath);
-          await this.storageRepository.createFile(motionAsset.originalPath, video);
-          this.logger.log(`Wrote motion photo video to ${motionAsset.originalPath}`);
+      // write extracted motion video to disk, especially if the encoded-video folder has been deleted
+      const isWritten = await this.backendMedia.writeFileIfMissing(motionAsset.originalPath, video, 'video/mp4');
+      if (isWritten) {
+        this.logger.log(`Wrote motion photo video to ${motionAsset.originalPath}`);
 
-          await this.handleMetadataExtraction({ id: motionAsset.id });
-          await this.jobRepository.queue({ name: JobName.AssetEncodeVideo, data: { id: motionAsset.id } });
-        }
-      } else {
-        // S3 mode — upload via backend
-        const backend = StorageService.resolveBackendForKey(motionAsset.originalPath);
-        const exists = await backend.exists(motionAsset.originalPath);
-        if (!exists) {
-          await backend.put(motionAsset.originalPath, video, { contentType: 'video/mp4' });
-          this.logger.log(`Uploaded motion photo video to ${motionAsset.originalPath}`);
-
-          await this.handleMetadataExtraction({ id: motionAsset.id });
-          await this.jobRepository.queue({ name: JobName.AssetEncodeVideo, data: { id: motionAsset.id } });
-        }
+        await this.handleMetadataExtraction({ id: motionAsset.id });
+        await this.jobRepository.queue({ name: JobName.AssetEncodeVideo, data: { id: motionAsset.id } });
       }
 
       this.logger.debug(`Finished motion photo video extraction for asset ${asset.id}: ${asset.originalPath}`);
@@ -1037,18 +951,26 @@ export class MetadataService extends BaseService {
   }
 
   private async applyTaggedFaces(
-    asset: { id: string; ownerId: string; faces: { id: string; sourceType: SourceType }[]; originalPath: string },
+    asset: {
+      id: string;
+      ownerId: string;
+      clusterGroupId: string;
+      faces: { id: string; sourceType: SourceType; personGroupId: string | null }[];
+      originalPath: string;
+    },
     tags: ImmichTags,
   ) {
     if (!tags.RegionInfo?.AppliedToDimensions || tags.RegionInfo.RegionList.length === 0) {
       return;
     }
 
-    const facesToAdd: (Insertable<AssetFaceTable> & { id: string; assetId: string; personId: string })[] = [];
+    const facesToAdd: (Insertable<AssetFaceTable> & { id: string; assetId: string; personGroupId: string })[] = [];
     const existingNames = await this.personRepository.getDistinctNames(asset.ownerId, { withHidden: true });
-    const existingNameMap = new Map(existingNames.map(({ id, name }) => [name.toLowerCase(), id]));
-    const missing: (Insertable<PersonTable> & { ownerId: string })[] = [];
-    const missingWithFaceAsset: { id: string; ownerId: string; faceAssetId: string }[] = [];
+    const existingNameMap = new Map(
+      existingNames.map(({ personGroupId, name }) => [name.toLowerCase(), personGroupId]),
+    );
+    const missing: { name: string; ownerId: string; personGroupId: string; clusterGroupId: string }[] = [];
+    const missingWithFaceAsset: { personGroupId: string; ownerId: string; faceAssetId: string }[] = [];
 
     const adjustedRegionInfo = this.orientRegionInfo(tags.RegionInfo, tags.Orientation);
     const imageWidth = adjustedRegionInfo.AppliedToDimensions.W;
@@ -1060,7 +982,7 @@ export class MetadataService extends BaseService {
       }
 
       const loweredName = region.Name.toLowerCase();
-      const personId = existingNameMap.get(loweredName) || this.cryptoRepository.randomUUID();
+      const personGroupId = existingNameMap.get(loweredName) || this.cryptoRepository.randomUUID();
 
       const X = Number(region.Area.X);
       const Y = Number(region.Area.Y);
@@ -1069,7 +991,7 @@ export class MetadataService extends BaseService {
 
       const face = {
         id: this.cryptoRepository.randomUUID(),
-        personId,
+        personGroupId,
         assetId: asset.id,
         imageWidth,
         imageHeight,
@@ -1081,16 +1003,32 @@ export class MetadataService extends BaseService {
       };
 
       facesToAdd.push(face);
-      if (!existingNameMap.has(loweredName)) {
-        missing.push({ id: personId, ownerId: asset.ownerId, name: region.Name });
-        missingWithFaceAsset.push({ id: personId, ownerId: asset.ownerId, faceAssetId: face.id });
+      if (existingNameMap.has(loweredName)) {
+        continue;
       }
+
+      missing.push({
+        personGroupId,
+        ownerId: asset.ownerId,
+        clusterGroupId: asset.clusterGroupId,
+        name: region.Name,
+      });
+      missingWithFaceAsset.push({ personGroupId, ownerId: asset.ownerId, faceAssetId: face.id });
     }
 
     if (missing.length > 0) {
-      this.logger.debugFn(() => `Creating missing persons: ${missing.map((p) => `${p.name}/${p.id}`)}`);
-      const newPersonIds = await this.personRepository.createAll(missing);
-      const jobs = newPersonIds.map((id) => ({ name: JobName.PersonGenerateThumbnail, data: { id } }) as const);
+      this.logger.debugFn(() => `Creating missing persons: ${missing.map((p) => `${p.name}/${p.personGroupId}`)}`);
+      await this.personRepository.createGroups(
+        missing.map((item) => ({ id: item.personGroupId, clusterGroupId: asset.clusterGroupId })),
+      );
+      await this.personRepository.createAll(
+        missing.map(({ name, ownerId, personGroupId }) => ({ name, ownerId, personGroupId })),
+      );
+
+      const jobs = missing.map(
+        ({ personGroupId, ownerId }) =>
+          ({ name: JobName.PersonGenerateThumbnail, data: { personGroupId, ownerId } }) as const,
+      );
       await this.jobRepository.queueAll(jobs);
     }
 
@@ -1106,16 +1044,26 @@ export class MetadataService extends BaseService {
     }
 
     if (facesToRemove.length > 0 || facesToAdd.length > 0) {
-      await this.personRepository.refreshFaces(facesToAdd, facesToRemove);
+      // Somebody who is still named is counted by the match that follows.
+      const named = new Set<string | null>(facesToAdd.map((face) => face.personGroupId));
+      const facesNoLongerNamed = asset.faces
+        .filter((face) => face.sourceType === SourceType.Exif && !named.has(face.personGroupId))
+        .map((face) => face.id);
+      await recountSpacePeopleAfter(
+        { sharedSpaceRepository: this.sharedSpaceRepository, logger: this.logger },
+        facesNoLongerNamed,
+        () => this.personRepository.refreshFaces(facesToAdd, facesToRemove),
+      );
     }
 
     if (missingWithFaceAsset.length > 0) {
       await this.personRepository.updateAll(missingWithFaceAsset);
     }
 
+    // eslint-disable-next-line unicorn/prefer-early-return
     if (facesToAdd.length > 0) {
       for (const face of facesToAdd) {
-        const identity = await this.faceIdentityRepository.ensurePersonIdentity(face.personId);
+        const identity = await this.faceIdentityRepository.ensurePersonIdentity(face.personGroupId);
         await this.faceIdentityRepository.replaceFaceIdentity({
           assetFaceId: face.id,
           identityId: identity.id,
@@ -1153,11 +1101,12 @@ export class MetadataService extends BaseService {
 
     // timezone
     let timeZone = exifTags.zone ?? null;
-    if (timeZone == null && (dateTime?.rawValue?.endsWith('Z') || dateTime?.rawValue?.endsWith('+00:00'))) {
+    if (timeZone === null && (dateTime?.rawValue?.endsWith('Z') || dateTime?.rawValue?.endsWith('+00:00'))) {
       // exiftool-vendored returns "no timezone" information even though "+00:00" might be set explicitly
       // https://github.com/photostructure/exiftool-vendored.js/issues/203
       timeZone = 'UTC+0';
     }
+    timeZone = resolveAssumedUtcVideoZone(exifTags, dateTime?.rawValue, timeZone);
 
     if (timeZone) {
       this.logger.verbose(
@@ -1177,7 +1126,7 @@ export class MetadataService extends BaseService {
       // OffsetTimeOriginal, unlike iOS). Recover the original offset from the
       // upload-supplied fileCreatedAt instant so the timestamp is not shifted
       // into UTC on sync. Issue #607.
-      if (timeZone == null) {
+      if (timeZone === null) {
         const derived = deriveTimeZoneFromUploadedInstant(dateTimeOriginal, asset.fileCreatedAt);
         if (derived) {
           timeZone = derived;
@@ -1207,7 +1156,7 @@ export class MetadataService extends BaseService {
       this.logger.debug(
         `No exif date time found, falling back on ${earliestDate.toISO()}, earliest of file creation and modification for asset ${asset.id}: ${asset.originalPath}`,
       );
-      dateTimeOriginal = localDateTime = earliestDate;
+      ({ timeZone, dateTimeOriginal, localDateTime } = resolveDatelessFileDates(earliestDate, timeZone));
     }
 
     this.logger.verbose(`Found local date time ${localDateTime.toISO()} for asset ${asset.id}: ${asset.originalPath}`);

@@ -1,64 +1,49 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { shuffle } from 'lodash-es';
 import { DateTime } from 'luxon';
-import { SystemConfig } from 'src/config';
-import { Memory } from 'src/database';
-import { OnJob } from 'src/decorators';
-import { BulkIdResponseDto, BulkIdsDto } from 'src/dtos/asset-ids.response.dto';
-import { AuthDto } from 'src/dtos/auth.dto';
-import { MemoryCreateDto, MemoryResponseDto, MemorySearchDto, MemoryUpdateDto, mapMemory } from 'src/dtos/memory.dto';
-import { DatabaseLock, JobName, MemoryType, Permission, QueueName, SystemMetadataKey } from 'src/enum';
-import { BaseService } from 'src/services/base.service';
-import { MemoryRule, MemoryRuleCandidate } from 'src/services/memory-rules/memory-rule.interface';
+import { Memory } from 'src/database.js';
+import { OnJob } from 'src/decorators.js';
+import { BulkIdResponseDto, BulkIdsDto } from 'src/dtos/asset-ids.response.dto.js';
+import { AuthDto } from 'src/dtos/auth.dto.js';
+import {
+  MemoryCreateDto,
+  MemoryResponseDto,
+  MemorySearchDto,
+  MemoryUpdateDto,
+  mapMemory,
+} from 'src/dtos/memory.dto.js';
+import { DatabaseLock, JobName, MemoryType, Permission, QueueName, SystemMetadataKey } from 'src/enum.js';
 import {
   getAdminAvailableMemoryTypeKeys,
-  getMemoryTypeKeyForMemory,
-  getMemoryTypeMetadata,
-  isMemoryTypeEnabledForUser,
-} from 'src/services/memory-rules/memory-type.metadata';
-import { createMemoryRules } from 'src/services/memory-rules/memory-type.registry';
-import { MemoryThemeSearchAdapter } from 'src/services/memory-rules/theme-search.adapter';
-import { ThemeSearchPort } from 'src/services/memory-rules/theme-search.port';
-import { addAssets, removeAssets } from 'src/utils/asset.util';
-import { getPreferences } from 'src/utils/preferences';
+  isMemoryTypeVisible,
+} from 'src/gallery/services/memory-rules/memory-type.metadata.js';
+import { getOnThisDayUsers } from 'src/gallery/services/rule-memory.service.js';
+import { GallerySyncStreams } from 'src/gallery/utils/gallery-sync.streams.js';
+import { type YearMonthDay } from 'src/repositories/asset.repository.js';
+import { Resource } from 'src/resource-paths.js';
+import { BaseService } from 'src/services/base.service.js';
+import { addAssets, removeAssets } from 'src/utils/asset.util.js';
+import { findOrFail } from 'src/utils/misc.js';
+import { getPreferences } from 'src/utils/preferences.js';
 
 const DAYS = 3;
-/**
- * Cap on rule memories *visible* on a given day, so a multi-day recap holds its slot for its
- * whole window. Sized from the worst-case overlap of the current rules: the calendar-fixed
- * windows only ever overlap two deep (e.g. `person_throwback` 13–19 and `favorites_throwback`
- * 15–21), plus `recent_trip` and `trip_anniversary`, which can start on any day — four lingering
- * cards. The remaining two slots keep the date-anchored 1-day rules (`birthday` above all, since
- * a missed one waits a year) from ever being crowded out.
- */
-export const RULE_DAILY_LIMIT = 6;
+const DAYS_UNTIL_BIRTHDAY = 3;
+const BIRTHDAY_MEMORY_ASSETS_PER_YEAR = 5;
+const MEMORY_ASSET_LIMIT = 25;
 
 @Injectable()
 export class MemoryService extends BaseService {
   @OnJob({ name: JobName.MemoryGenerate, queue: QueueName.BackgroundTask })
   async onMemoriesCreate() {
     const users = await this.userRepository.getList({ withDeleted: false });
+    // Gallery: on-this-day honours the memory-type toggles; rule memories are their own job (RuleMemoryService).
     const config = await this.getConfig({ withCache: false });
-
-    const availableTypes = getAdminAvailableMemoryTypeKeys(config.memories);
-    const userTypesById = new Map(users.map((user) => [user.id, getPreferences(user.metadata ?? []).memories.types]));
-    const enabledRuleKeysById = new Map(
-      users.map((user) => [
-        user.id,
-        [...availableTypes].filter(
-          (key) =>
-            getMemoryTypeMetadata(key)?.kind === 'rule' && isMemoryTypeEnabledForUser(userTypesById.get(user.id), key),
-        ),
-      ]),
-    );
-    const onThisDayUsers = availableTypes.has('on_this_day')
-      ? users.filter((user) => isMemoryTypeEnabledForUser(userTypesById.get(user.id), 'on_this_day'))
-      : [];
+    const onThisDayUsers = getOnThisDayUsers(users, config.memories);
 
     await this.databaseRepository.withLock(DatabaseLock.MemoryCreation, async () => {
-      const state = (await this.systemMetadataRepository.get(SystemMetadataKey.MemoriesState)) ?? {};
-      const nextState = { ...state };
+      const state = await this.systemMetadataRepository.get(SystemMetadataKey.MemoriesState);
       const start = DateTime.utc().startOf('day').minus({ days: DAYS });
-      const lastOnThisDayDate = nextState.lastOnThisDayDate ? DateTime.fromISO(nextState.lastOnThisDayDate) : start;
+      const lastOnThisDayDate = state?.lastOnThisDayDate ? DateTime.fromISO(state.lastOnThisDayDate) : start;
 
       // generate a memory +/- X days from today
       for (let i = 0; i <= DAYS * 2; i++) {
@@ -69,37 +54,26 @@ export class MemoryService extends BaseService {
 
         this.logger.log(`Creating memories for ${target.toISO()}`);
         try {
-          await Promise.all(onThisDayUsers.map((owner) => this.createOnThisDayMemories(owner.id, target)));
+          await Promise.all(
+            users.map((owner) =>
+              Promise.all([
+                onThisDayUsers.includes(owner) && this.createOnThisDayMemories(owner.id, target),
+                this.createBirthdayMemories(owner.id, target),
+              ]),
+            ),
+          );
         } catch (error) {
           this.logger.error(`Failed to create memories for ${target.toISO()}: ${error}`);
         }
         // update system metadata even when there is an error to minimize the chance of duplicates
-        nextState.lastOnThisDayDate = target.toISO()!;
         await this.systemMetadataRepository.set(SystemMetadataKey.MemoriesState, {
-          ...nextState,
+          ...state,
+          lastOnThisDayDate: target.toISO(),
         });
       }
-
-      const today = DateTime.utc().startOf('day');
-      const lastRuleDate = nextState.lastRuleDate
-        ? DateTime.fromISO(nextState.lastRuleDate).startOf('day')
-        : today.minus({ days: 1 });
-
-      for (let target = lastRuleDate.plus({ days: 1 }); target <= today; target = target.plus({ days: 1 })) {
-        this.logger.log(`Creating rule memories for ${target.toISO()}`);
-        try {
-          await Promise.all(
-            users.map((owner) => this.createRuleMemories(owner.id, target, enabledRuleKeysById.get(owner.id) ?? [])),
-          );
-          nextState.lastRuleDate = target.toISO()!;
-          await this.systemMetadataRepository.set(SystemMetadataKey.MemoriesState, {
-            ...nextState,
-          });
-        } catch (error) {
-          this.logger.error(`Failed to create rule memories for ${target.toISO()}: ${error}`);
-        }
-      }
     });
+
+    await this.jobRepository.queue({ name: JobName.MemoryRuleGenerate });
   }
 
   private async createOnThisDayMemories(ownerId: string, target: DateTime) {
@@ -123,136 +97,66 @@ export class MemoryService extends BaseService {
     );
   }
 
-  private themeSearchPort?: ThemeSearchPort;
-
-  /** Overridable seam: the medium test subclasses MemoryService to inject a stub. */
-  protected createThemeSearchPort(): ThemeSearchPort {
-    return new MemoryThemeSearchAdapter(
-      this.machineLearningRepository,
-      this.searchRepository,
-      () => this.getConfig({ withCache: true }),
-      this.logger,
-    );
-  }
-
-  /**
-   * Memoized per-service-instance: the adapter holds the embedding cache, so a theme is encoded
-   * once per process rather than once per user per night.
-   */
-  private getThemeSearchPort(): ThemeSearchPort {
-    this.themeSearchPort ??= this.createThemeSearchPort();
-    return this.themeSearchPort;
-  }
-
-  private getMemoryRules(enabledKeys: Iterable<string>, memories: SystemConfig['memories']): MemoryRule[] {
-    return createMemoryRules(enabledKeys, {
-      personRepository: this.personRepository,
-      assetRepository: this.assetRepository,
-      memoryRepository: this.memoryRepository,
-      themeSearchPort: this.getThemeSearchPort(),
-      memories,
-    });
-  }
-
-  private async createRuleMemories(ownerId: string, target: DateTime, enabledRuleKeys: Iterable<string>) {
-    const existingRuleMemories = await this.memoryRepository.search(ownerId, {
-      type: MemoryType.Rule,
-      for: target.toJSDate(),
-    });
-    const remainingSlots = Math.max(0, RULE_DAILY_LIMIT - existingRuleMemories.length);
-
-    if (remainingSlots === 0) {
+  private async createBirthdayMemories(ownerId: string, target: DateTime) {
+    const people = await this.personRepository.forBirthdayMemories(ownerId, target);
+    if (people.length === 0) {
       return;
     }
 
-    const startOfDay = target.startOf('day');
-    const showAt = startOfDay.toJSDate();
-    const seenDedupeKeys = new Set<string>();
-    // A multi-day (recap) rule may occupy at most one slot per trigger day. Without this, a
-    // single recap type that qualifies for several past years could take BOTH daily slots and
-    // hold them for its whole 7–10-day window, monthly starving the 1-day rules. 1-day rules
-    // are unaffected and may still fill every remaining slot on their own day.
-    const insertedMultiDayRuleIds = new Set<string>();
-    const evaluatedCandidates = await this.evaluateRuleCandidates(ownerId, target, enabledRuleKeys);
-    const candidates = evaluatedCandidates.toSorted((left, right) => right.score - left.score);
-    let inserted = 0;
+    const showAt = target.minus({ days: DAYS_UNTIL_BIRTHDAY }).startOf('day').toISO();
+    const hideAt = target.endOf('day').toISO();
 
-    for (const candidate of candidates) {
-      if (inserted >= remainingSlots) {
-        break;
-      }
+    await Promise.all(
+      people.map(async ({ personGroupId, name: personName, birthDate }) => {
+        const assets = await this.getBirthdayAssets(ownerId, personGroupId, birthDate, target);
+        if (assets.length === 0) {
+          return;
+        }
 
-      if (seenDedupeKeys.has(candidate.dedupeKey)) {
-        continue;
-      }
-
-      seenDedupeKeys.add(candidate.dedupeKey);
-
-      const isMultiDay = (candidate.visibleForDays ?? 1) > 1;
-      if (isMultiDay && insertedMultiDayRuleIds.has(candidate.ruleId)) {
-        continue;
-      }
-
-      if (await this.memoryRepository.hasRuleMemory(ownerId, candidate.ruleId, candidate.dedupeKey)) {
-        continue;
-      }
-
-      const hideAt = startOfDay
-        .plus({ days: Math.max(1, candidate.visibleForDays ?? 1) - 1 })
-        .endOf('day')
-        .toJSDate();
-
-      await this.memoryRepository.create(
-        {
-          ownerId,
-          type: MemoryType.Rule,
-          data: {
-            ruleId: candidate.ruleId,
-            dedupeKey: candidate.dedupeKey,
-            title: candidate.title,
-            subtitle: candidate.subtitle,
-            score: candidate.score,
-            context: candidate.context,
+        await this.memoryRepository.create(
+          {
+            ownerId,
+            type: MemoryType.Birthday,
+            data: { personId: personGroupId, personName, year: birthDate.year },
+            memoryAt: target.startOf('day').toISO()!,
+            showAt,
+            hideAt,
           },
-          memoryAt: candidate.memoryAt.toJSDate(),
-          showAt,
-          hideAt,
-        },
-        new Set(candidate.assetIds),
-      );
-      // A card that stands in for the day's plain "N years ago" memory replaces it rather than
-      // sitting beside it — the two hold substantially the same photos. Safe to run after the
-      // insert: the on-this-day loop writes up to DAYS ahead and runs first inside this lock,
-      // so that memory already exists, and its cursor only ever moves forward, so it is never
-      // recreated afterwards. (Resetting MemoriesState can bring the pair back for a few days;
-      // retention clears it.)
-      for (const year of candidate.supersedesOnThisDayYears ?? []) {
-        await this.memoryRepository.deleteOnThisDay({ ownerId, year, showAt });
-      }
-      if (isMultiDay) {
-        insertedMultiDayRuleIds.add(candidate.ruleId);
-      }
-      inserted++;
-    }
+          new Set(assets.map(({ id }) => id)),
+        );
+      }),
+    );
   }
 
-  private async evaluateRuleCandidates(
+  private async getBirthdayAssets(
     ownerId: string,
-    target: DateTime,
-    enabledRuleKeys: Iterable<string>,
-  ): Promise<MemoryRuleCandidate[]> {
-    const candidates: MemoryRuleCandidate[] = [];
-    const { memories } = await this.getConfig({ withCache: true });
-
-    for (const rule of this.getMemoryRules(enabledRuleKeys, memories)) {
-      try {
-        candidates.push(...(await rule.evaluate({ ownerId, target })));
-      } catch (error) {
-        this.logger.error(`Failed to evaluate memory rule ${rule.id} for ${ownerId} on ${target.toISO()}: ${error}`);
-      }
+    personGroupId: string,
+    birthDate: YearMonthDay,
+    until: YearMonthDay,
+  ) {
+    const years = await this.memoryRepository.getPersonBirthdayYears(ownerId, personGroupId, birthDate, until);
+    if (years.length === 0) {
+      return [];
     }
 
-    return candidates;
+    let birthdayYears = years;
+    let assetsPerYear = Math.min(BIRTHDAY_MEMORY_ASSETS_PER_YEAR, Math.floor(MEMORY_ASSET_LIMIT / years.length));
+
+    // Select random birthdays if there are more than 25 birthdays with assets
+    if (years.length > MEMORY_ASSET_LIMIT) {
+      birthdayYears = shuffle(years)
+        .slice(0, MEMORY_ASSET_LIMIT)
+        .sort((a, b) => b - a);
+      assetsPerYear = 1;
+    }
+
+    const assets = await Promise.all(
+      birthdayYears.map((year) =>
+        this.memoryRepository.getPersonAssetsByDate(ownerId, personGroupId, { ...birthDate, year }, assetsPerYear),
+      ),
+    );
+
+    return assets.flat();
   }
 
   @OnJob({ name: JobName.MemoryCleanup, queue: QueueName.BackgroundTask })
@@ -262,7 +166,15 @@ export class MemoryService extends BaseService {
   }
 
   async search(auth: AuthDto, dto: MemorySearchDto) {
-    const memories = await this.memoryRepository.searchAccessible(auth.user.id, dto);
+    const { hiddenScope, visibleSpaceIds } = await this.resolveViewerScope(auth, 'memories');
+    // Gallery: a stock or third-party client gets only the memory types it can decode, as on sync.
+    const memories = await this.memoryRepository.searchAccessible(
+      auth.user.id,
+      dto,
+      hiddenScope,
+      visibleSpaceIds,
+      GallerySyncStreams.syncedMemoryTypes(!auth.stockClient, !auth.legacyGalleryApp),
+    );
     const assetIds = memories.flatMap((memory) => memory.assets.map((asset) => asset.id));
     const allowedAssetIds = await this.checkAccess({ auth, permission: Permission.AssetView, ids: assetIds });
 
@@ -271,7 +183,7 @@ export class MemoryService extends BaseService {
     const userTypes = getPreferences((await this.userRepository.getMetadata(auth.user.id)) ?? []).memories.types;
 
     return memories
-      .filter((memory) => this.isMemoryTypeVisible(memory, availableTypes, userTypes))
+      .filter((memory) => isMemoryTypeVisible(memory, availableTypes, userTypes))
       .map((memory) => ({
         ...memory,
         assets: memory.assets.filter((asset) => allowedAssetIds.has(asset.id)),
@@ -280,43 +192,29 @@ export class MemoryService extends BaseService {
       .map((memory: Memory) => mapMemory(memory, auth));
   }
 
-  /**
-   * A memory is visible unless its type maps to a KNOWN registry key that is currently
-   * unavailable (admin) or disabled (user). Saved memories and memories whose type key is
-   * unknown/underivable are always shown.
-   */
-  private isMemoryTypeVisible(
-    memory: { type: MemoryType; data: unknown; isSaved: boolean },
-    availableTypes: Set<string>,
-    userTypes: Record<string, boolean>,
-  ): boolean {
-    if (memory.isSaved) {
-      return true;
-    }
-    const key = getMemoryTypeKeyForMemory(memory.type, memory.data);
-    if (key === undefined || getMemoryTypeMetadata(key) === undefined) {
-      return true;
-    }
-    return availableTypes.has(key) && isMemoryTypeEnabledForUser(userTypes, key);
-  }
-
   statistics(auth: AuthDto, dto: MemorySearchDto) {
-    return this.memoryRepository.statisticsAccessible(auth.user.id, dto);
+    return this.memoryRepository.statisticsAccessible(
+      auth.user.id,
+      dto,
+      GallerySyncStreams.syncedMemoryTypes(!auth.stockClient, !auth.legacyGalleryApp),
+    );
   }
 
   async get(auth: AuthDto, id: string): Promise<MemoryResponseDto> {
     await this.requireAccess({ auth, permission: Permission.MemoryRead, ids: [id] });
-    const memory = await this.findOrFail(id);
+    const memory = await this.findOrFail(auth, id);
+    // Gallery: a stock client cannot decode a rule memory. Gallery clients keep reading any type by id.
+    if (auth.stockClient && !GallerySyncStreams.syncedMemoryTypes(false, true).includes(memory.type)) {
+      throw new BadRequestException('Memory not found');
+    }
     return mapMemory(memory, auth);
   }
 
   async create(auth: AuthDto, dto: MemoryCreateDto) {
-    // TODO validate type/data combination
-
     const assetIds = dto.assetIds || [];
     const allowedAssetIds = await this.checkAccess({
       auth,
-      permission: Permission.AssetShare,
+      permission: Permission.AssetUpdate,
       ids: assetIds,
     });
     const memory = await this.memoryRepository.create(
@@ -331,7 +229,9 @@ export class MemoryService extends BaseService {
         seenAt: dto.seenAt,
       },
       allowedAssetIds,
+      auth.user.id,
     );
+    this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.memories()] });
 
     return mapMemory(memory, auth);
   }
@@ -339,11 +239,16 @@ export class MemoryService extends BaseService {
   async update(auth: AuthDto, id: string, dto: MemoryUpdateDto): Promise<MemoryResponseDto> {
     await this.requireAccess({ auth, permission: Permission.MemoryUpdate, ids: [id] });
 
-    const memory = await this.memoryRepository.update(id, {
-      isSaved: dto.isSaved,
-      memoryAt: dto.memoryAt,
-      seenAt: dto.seenAt,
-    });
+    const memory = await this.memoryRepository.update(
+      id,
+      {
+        isSaved: dto.isSaved,
+        memoryAt: dto.memoryAt,
+        seenAt: dto.seenAt,
+      },
+      auth.user.id,
+    );
+    this.sendMemoryChange(auth, id);
 
     return mapMemory(memory, auth);
   }
@@ -351,17 +256,23 @@ export class MemoryService extends BaseService {
   async remove(auth: AuthDto, id: string): Promise<void> {
     await this.requireAccess({ auth, permission: Permission.MemoryDelete, ids: [id] });
     await this.memoryRepository.delete(id);
+    this.resourceRepository.send({ userIds: [auth.user.id], deleted: [Resource.memory({ id })] });
   }
 
   async addAssets(auth: AuthDto, id: string, dto: BulkIdsDto): Promise<BulkIdResponseDto[]> {
     await this.requireAccess({ auth, permission: Permission.MemoryRead, ids: [id] });
 
     const repos = { access: this.accessRepository, bulk: this.memoryRepository };
-    const results = await addAssets(auth, repos, { parentId: id, assetIds: dto.ids });
+    const results = await addAssets(auth, repos, {
+      parentId: id,
+      assetIds: dto.ids,
+      permission: Permission.AssetUpdate,
+    });
 
     const hasSuccess = results.some(({ success }) => success);
     if (hasSuccess) {
       await this.memoryRepository.update(id, { updatedAt: new Date() });
+      this.sendMemoryChange(auth, id);
     }
 
     return results;
@@ -380,16 +291,20 @@ export class MemoryService extends BaseService {
     const hasSuccess = results.some(({ success }) => success);
     if (hasSuccess) {
       await this.memoryRepository.update(id, { id, updatedAt: new Date() });
+      this.sendMemoryChange(auth, id);
     }
 
     return results;
   }
 
-  private async findOrFail(id: string) {
-    const memory = await this.memoryRepository.get(id);
-    if (!memory) {
-      throw new BadRequestException('Memory not found');
-    }
-    return memory;
+  private sendMemoryChange(auth: AuthDto, id: string) {
+    this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.memory({ id })] });
+  }
+
+  private async findOrFail(auth: AuthDto, id: string) {
+    // #1041 §4: leave the memory's assets hidden from a viewer's own timeline immediately, not just
+    // after the next generation pass — see the repository doc comment.
+    const { hiddenScope, visibleSpaceIds } = await this.resolveViewerScope(auth, 'memories');
+    return findOrFail(() => this.memoryRepository.get(id, auth.user.id, hiddenScope, visibleSpaceIds), 'Memory');
   }
 }

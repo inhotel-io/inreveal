@@ -1,10 +1,14 @@
+import 'dart:async';
+
 import 'package:auto_route/auto_route.dart';
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/space_album.model.dart';
-import 'package:immich_mobile/extensions/translate_extensions.dart';
+import 'package:immich_mobile/gallery/search/search_scope.dart';
+import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/presentation/widgets/spaces/space_album_bottom_sheet.widget.dart';
+import 'package:immich_mobile/presentation/widgets/spaces/space_album_empty_state.widget.dart';
 import 'package:immich_mobile/presentation/widgets/spaces/space_album_kebab.widget.dart';
 import 'package:immich_mobile/presentation/widgets/timeline/timeline.widget.dart';
 import 'package:immich_mobile/presentation/widgets/timeline/timeline_route_scope.dart';
@@ -16,6 +20,11 @@ import 'package:immich_mobile/repositories/shared_space_api.repository.dart';
 import 'package:immich_mobile/routing/router.dart';
 import 'package:immich_mobile/widgets/common/immich_toast.dart';
 
+/// The editor's "Create link to share" target (#1387). The link names the space, so the server checks the
+/// caller's space role (Owner/Editor) instead of album membership, and includes the space's contributions.
+SharedLinkEditRoute spaceAlbumSharedLinkRoute(String albumId, String spaceId) =>
+    SharedLinkEditRoute(albumId: albumId, spaceId: spaceId);
+
 /// Space Album detail page — pushes a `TimelineRouteScope + Timeline` scoped
 /// to a single shared-space album.
 ///
@@ -25,8 +34,8 @@ import 'package:immich_mobile/widgets/common/immich_toast.dart';
 ///   [canEdit]  — true for Owner/Editor role; drives kebab and bottom-sheet
 ///                gating (space role, NOT album ownership — see D3).
 ///
-/// B6: mutations (Add photos, Show/Hide in timeline, Unlink) are wired to the
-/// real REST calls via [SpaceAlbumActions] + sync-nudge.
+/// Mutations (Add photos, Show/Hide in timeline, Unlink) go through
+/// [SpaceAlbumActions] to the real REST calls, followed by a sync-nudge.
 @RoutePage()
 class SpaceAlbumDetailPage extends ConsumerStatefulWidget {
   final String spaceId;
@@ -45,7 +54,7 @@ class _SpaceAlbumDetailPageState extends ConsumerState<SpaceAlbumDetailPage> {
   @override
   void initState() {
     super.initState();
-    _loadSpaceName();
+    unawaited(_loadSpaceName());
   }
 
   Future<void> _loadSpaceName() async {
@@ -68,30 +77,30 @@ class _SpaceAlbumDetailPageState extends ConsumerState<SpaceAlbumDetailPage> {
   /// with no local `remote_album` row — does not hit the junction FK and
   /// surface a false "Failed to add photos" toast (mobile F1).
   Future<void> _addPhotos() async {
-    final newAssets = await context.pushRoute<Set<BaseAsset>>(DriftAssetSelectionTimelineRoute());
-    if (newAssets == null || newAssets.isEmpty) return;
+    final newAssets = await context.pushRoute<Set<BaseAsset>>(AssetSelectionTimelineRoute());
+    if (newAssets == null || newAssets.isEmpty) {
+      return;
+    }
 
     // Filter to remote assets only (local assets can't be added to a space
     // album via the REST endpoint — the server requires remote asset ids).
     final remoteAssetIds = newAssets.whereType<RemoteAsset>().map((a) => a.id).toList();
-    if (remoteAssetIds.isEmpty) return;
+    if (remoteAssetIds.isEmpty) {
+      return;
+    }
 
     try {
       final count = await ref.read(spaceAlbumActionsProvider).addAssets(widget.albumId, remoteAssetIds);
-      if (context.mounted && count > 0) {
+      if (mounted && count > 0) {
         ImmichToast.show(
           context: context,
-          msg: 'space_album_add_photos_success'.t(context: context, args: {'count': count.toString()}),
+          msg: context.t.space_album_add_photos_success(count: count),
           toastType: ToastType.success,
         );
       }
     } catch (_) {
-      if (context.mounted) {
-        ImmichToast.show(
-          context: context,
-          msg: 'space_album_add_photos_failed'.t(context: context),
-          toastType: ToastType.error,
-        );
+      if (mounted) {
+        ImmichToast.show(context: context, msg: context.t.space_album_add_photos_failed, toastType: ToastType.error);
       }
     }
   }
@@ -99,26 +108,26 @@ class _SpaceAlbumDetailPageState extends ConsumerState<SpaceAlbumDetailPage> {
   Future<void> _toggleTimeline() async {
     final albumsAsync = ref.read(spaceAlbumsProvider(widget.spaceId));
     final album = albumsAsync.valueOrNull?.where((a) => a.id == widget.albumId).firstOrNull;
-    if (album == null) return;
+    if (album == null) {
+      return;
+    }
 
     try {
       await ref
           .read(spaceAlbumActionsProvider)
           .toggleTimeline(widget.spaceId, widget.albumId, current: album.showInTimeline);
-      if (context.mounted) {
+      if (mounted) {
         ImmichToast.show(
           context: context,
-          msg: album.showInTimeline
-              ? 'space_album_timeline_hidden'.t(context: context)
-              : 'space_album_timeline_shown'.t(context: context),
+          msg: album.showInTimeline ? context.t.space_album_timeline_hidden : context.t.space_album_timeline_shown,
           toastType: ToastType.success,
         );
       }
     } catch (_) {
-      if (context.mounted) {
+      if (mounted) {
         ImmichToast.show(
           context: context,
-          msg: 'space_album_timeline_update_failed'.t(context: context),
+          msg: context.t.space_album_timeline_update_failed,
           toastType: ToastType.error,
         );
       }
@@ -129,39 +138,34 @@ class _SpaceAlbumDetailPageState extends ConsumerState<SpaceAlbumDetailPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('space_album_unlink_title'.t(context: ctx)),
-        content: Text('space_album_unlink_confirmation'.t(context: ctx)),
+        title: Text(ctx.t.space_album_unlink_from_space),
+        content: Text(ctx.t.space_album_unlink_confirmation),
         actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text('cancel'.t(context: ctx)),
-          ),
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text(ctx.t.cancel)),
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(true),
             style: TextButton.styleFrom(foregroundColor: Theme.of(ctx).colorScheme.error),
-            child: Text('space_album_unlink_action'.t(context: ctx)),
+            child: Text(ctx.t.space_album_unlink_action),
           ),
         ],
       ),
     );
 
-    if (confirmed != true) return;
+    if (confirmed != true) {
+      return;
+    }
 
     try {
       await ref.read(spaceAlbumActionsProvider).unlink(widget.spaceId, widget.albumId);
-      if (context.mounted) {
-        ImmichToast.show(
-          context: context,
-          msg: 'space_album_unlinked_success'.t(context: context),
-          toastType: ToastType.success,
-        );
+      if (mounted) {
+        ImmichToast.show(context: context, msg: context.t.space_album_unlinked_success, toastType: ToastType.success);
         await context.maybePop();
       }
     } catch (_) {
-      if (context.mounted) {
+      if (mounted) {
         ImmichToast.show(
           context: context,
-          msg: 'spaces_linked_albums_error_unlink'.t(context: context),
+          msg: context.t.spaces_linked_albums_error_unlink,
           toastType: ToastType.error,
         );
       }
@@ -185,8 +189,13 @@ class _SpaceAlbumDetailPageState extends ConsumerState<SpaceAlbumDetailPage> {
       timelineServiceBuilder: (ref, scope, groupBy) => ref
           .watch(timelineFactoryProvider)
           .spaceAlbum(spaceId: widget.spaceId, albumId: widget.albumId, groupBy: groupBy, temporalScope: scope),
+      // The album only, never the space too; archived photos linked into it stay in, as the page shows them.
+      search: SpaceAlbumSearchScope(widget.albumId, name: album?.name),
       child: Timeline(
         withGroupingPill: true,
+        // Without this an empty album opens on a blank screen, which reads as a failed load.
+        // Viewers get the same illustration without the call to action they cannot act on.
+        emptyWidget: SpaceAlbumEmptyState(onAddPhotos: widget.canEdit ? _addPhotos : null),
         appBar: SpaceAlbumAppBar(
           canEdit: widget.canEdit,
           album: album,
@@ -194,6 +203,9 @@ class _SpaceAlbumDetailPageState extends ConsumerState<SpaceAlbumDetailPage> {
           onAddPhotos: widget.canEdit ? _addPhotos : () {},
           onToggleTimeline: widget.canEdit ? _toggleTimeline : () {},
           onUnlink: widget.canEdit ? _unlink : () {},
+          onCreateSharedLink: widget.canEdit
+              ? () => unawaited(context.pushRoute(spaceAlbumSharedLinkRoute(widget.albumId, widget.spaceId)))
+              : null,
         ),
         bottomSheet: SpaceAlbumBottomSheet(
           canEdit: widget.canEdit,
@@ -223,6 +235,7 @@ class SpaceAlbumAppBar extends StatelessWidget {
     this.onAddPhotos,
     this.onToggleTimeline,
     this.onUnlink,
+    this.onCreateSharedLink,
   });
 
   final bool canEdit;
@@ -241,6 +254,9 @@ class SpaceAlbumAppBar extends StatelessWidget {
   /// Called when the editor taps "Unlink from space" in the kebab.
   final VoidCallback? onUnlink;
 
+  /// Called when the editor taps "Create link to share" in the kebab. Null hides the item.
+  final VoidCallback? onCreateSharedLink;
+
   @override
   Widget build(BuildContext context) {
     final showSubtitle = album != null && spaceName != null;
@@ -256,8 +272,8 @@ class SpaceAlbumAppBar extends StatelessWidget {
                 if (showSubtitle)
                   Text(
                     [
-                      'space_album_photo_count'.t(context: context, args: {'count': album!.assetCount.toString()}),
-                      'space_album_in_space'.t(context: context, args: {'space': spaceName!}),
+                      context.t.space_album_photo_count(count: album!.assetCount),
+                      context.t.space_album_in_space(space: spaceName!),
                     ].join(' · '),
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
@@ -272,6 +288,7 @@ class SpaceAlbumAppBar extends StatelessWidget {
           onAddPhotos: onAddPhotos ?? () {},
           onToggleTimeline: onToggleTimeline ?? () {},
           onUnlink: onUnlink ?? () {},
+          onCreateSharedLink: onCreateSharedLink,
         ),
       ],
     );

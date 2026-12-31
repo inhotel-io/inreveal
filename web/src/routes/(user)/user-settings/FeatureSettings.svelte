@@ -1,12 +1,19 @@
 <script lang="ts">
-  import SettingAccordion from '$lib/components/shared-components/settings/SettingAccordion.svelte';
-  import { authManager } from '$lib/managers/auth-manager.svelte';
-  import { serverConfigManager } from '$lib/managers/server-config-manager.svelte';
-  import { handleError } from '$lib/utils/handle-error';
-  import { AssetOrder, updateMyPreferences } from '@immich/sdk';
-  import { Button, Field, NumberInput, Select, Switch, toastManager } from '@immich/ui';
+  import SettingAccordion from '#lib/components/shared-components/settings/SettingAccordion.svelte';
+  import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+  import { createMutation, createPreloadedQuery } from '#lib/queries/client.ts';
+  import { getUserConfigQuery } from '#lib/queries/config-user.query.ts';
+  import { getServerConfigQuery } from '#lib/queries/server-info.query.ts';
+  import { updateMyPreferencesMutation } from '#lib/queries/user.query.ts';
+  import { AssetOrder } from '@immich/sdk';
+  import { Button, Field, NumberInput, Select, Switch } from '@immich/ui';
   import { t, type Translations } from 'svelte-i18n';
   import { fade } from 'svelte/transition';
+
+  const query = createPreloadedQuery(getUserConfigQuery);
+  const config = $derived(query.data);
+  const serverConfigQuery = createPreloadedQuery(getServerConfigQuery);
+  const updatePreferences = createMutation(() => updateMyPreferencesMutation());
 
   // Albums
   let defaultAssetOrder = $state(authManager.preferences.albums?.defaultAssetOrder ?? AssetOrder.Desc);
@@ -18,10 +25,11 @@
   // Memories
   let memoriesEnabled = $state(authManager.preferences.memories?.enabled ?? true);
   let memoriesDuration = $state(authManager.preferences.memories?.duration ?? 5);
-  const availableMemoryTypes = $derived(serverConfigManager.value.availableMemoryTypes ?? []);
+  let memoriesSidebar = $state(authManager.preferences.memories?.sidebarWeb ?? true);
+  const availableMemoryTypes = $derived(serverConfigQuery.data.availableMemoryTypes ?? []);
   let memoryTypes = $state<Record<string, boolean>>(
     Object.fromEntries(
-      (serverConfigManager.value.availableMemoryTypes ?? []).map((key) => [
+      (serverConfigQuery.data.availableMemoryTypes ?? []).map((key) => [
         key,
         authManager.preferences.memories?.types?.[key] ?? true,
       ]),
@@ -31,7 +39,9 @@
   // People
   let peopleEnabled = $state(authManager.preferences.people?.enabled ?? false);
   let peopleSidebar = $state(authManager.preferences.people?.sidebarWeb ?? false);
-  let peopleMinFaces = $state(authManager.preferences.people?.minimumFaces ?? serverConfigManager.value.minFaces);
+  let peopleMinFaces = $state(
+    authManager.preferences.people?.minimumFaces ?? config.machineLearning.facialRecognition.minFaces,
+  );
 
   // Ratings
   let ratingsEnabled = $state(authManager.preferences.ratings?.enabled ?? false);
@@ -50,13 +60,18 @@
   // Recently added
   let recentlyAddedSidebar = $state(authManager.preferences.recentlyAdded?.sidebarWeb ?? false);
 
-  const handleSave = async () => {
-    try {
-      const response = await updateMyPreferences({
+  const handleSave = () =>
+    updatePreferences.mutate([
+      {
         userPreferencesUpdateDto: {
           albums: { defaultAssetOrder },
           folders: { enabled: foldersEnabled, sidebarWeb: foldersSidebar },
-          memories: { enabled: memoriesEnabled, duration: memoriesDuration, types: { ...memoryTypes } },
+          memories: {
+            enabled: memoriesEnabled,
+            duration: memoriesDuration,
+            types: { ...memoryTypes },
+            sidebarWeb: memoriesSidebar,
+          },
           people: { enabled: peopleEnabled, sidebarWeb: peopleSidebar, minimumFaces: peopleMinFaces },
           ratings: { enabled: ratingsEnabled },
           sharedLinks: { enabled: sharedLinksEnabled, sidebarWeb: sharedLinkSidebar },
@@ -64,14 +79,8 @@
           cast: { gCastEnabled },
           recentlyAdded: { sidebarWeb: recentlyAddedSidebar },
         },
-      });
-
-      authManager.setPreferences(response);
-      toastManager.primary($t('saved_settings'));
-    } catch (error) {
-      handleError(error, $t('errors.unable_to_update_settings'));
-    }
-  };
+      },
+    ]);
 
   const onsubmit = (event: Event) => {
     event.preventDefault();
@@ -115,6 +124,12 @@
             <Field label={$t('enable')}>
               <Switch bind:checked={memoriesEnabled} />
             </Field>
+
+            {#if memoriesEnabled}
+              <Field label={$t('sidebar')} description={$t('sidebar_display_description')}>
+                <Switch bind:checked={memoriesSidebar} />
+              </Field>
+            {/if}
 
             <Field label={$t('duration')} description={$t('time_based_memories_duration')}>
               <NumberInput bind:value={memoriesDuration} />

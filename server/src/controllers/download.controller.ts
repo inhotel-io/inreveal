@@ -1,12 +1,13 @@
 import { Body, Controller, HttpCode, HttpStatus, Post, Req, StreamableFile } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
-import { Request } from 'express';
-import { Endpoint, HistoryBuilder } from 'src/decorators';
-import { AuthDto } from 'src/dtos/auth.dto';
-import { DownloadArchiveDto, DownloadInfoDto, DownloadResponseDto } from 'src/dtos/download.dto';
-import { ApiTag, Permission } from 'src/enum';
-import { Auth, Authenticated, FileResponse } from 'src/middleware/auth.guard';
-import { DownloadService } from 'src/services/download.service';
+import type { Request } from 'express';
+import { Endpoint, FormBody, HistoryBuilder } from 'src/decorators.js';
+import type { AuthDto } from 'src/dtos/auth.dto.js';
+import { DownloadArchiveDto, DownloadInfoDto, DownloadResponseDto } from 'src/dtos/download.dto.js';
+import { ApiTag, Permission } from 'src/enum.js';
+import { Auth, Authenticated, FileResponse } from 'src/middleware/auth.guard.js';
+import { DownloadService } from 'src/services/download.service.js';
+import { asStreamableFile } from 'src/utils/file.js';
 
 @ApiTags(ApiTag.Download)
 @Controller('download')
@@ -29,6 +30,7 @@ export class DownloadController {
   @Authenticated({ permission: Permission.AssetDownload, sharedLink: true })
   @FileResponse()
   @HttpCode(HttpStatus.OK)
+  @FormBody()
   @Endpoint({
     summary: 'Download asset archive',
     description:
@@ -40,8 +42,9 @@ export class DownloadController {
     @Body() dto: DownloadArchiveDto,
     @Req() req: Request,
   ): Promise<StreamableFile> {
-    const { stream, abort } = await this.service.downloadArchive(auth, dto);
+    const { abort, ...archive } = await this.service.downloadArchive(auth, dto);
+    // Gallery: the S3 archive path holds a lazy reader per asset; tear them down if the client hangs up.
     req.on('close', abort);
-    return new StreamableFile(stream);
+    return asStreamableFile(archive);
   }
 }

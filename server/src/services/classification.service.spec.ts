@@ -1,8 +1,8 @@
-import { AssetVisibility, JobName, JobStatus, QueueName, SystemMetadataKey } from 'src/enum';
-import { ClassificationService } from 'src/services/classification.service';
-import { authStub } from 'test/fixtures/auth.stub';
-import { makeStream, newTestService, ServiceMocks } from 'test/utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { AssetVisibility, JobName, JobStatus, QueueName, SystemMetadataKey } from 'src/enum.js';
+import { ClassificationService } from 'src/services/classification.service.js';
+import { authStub } from 'test/fixtures/auth.stub.js';
+import { ServiceMocks, makeStream, newTestService } from 'test/utils.js';
 
 type ClassificationCategoryConfig = {
   name: string;
@@ -55,6 +55,28 @@ describe(ClassificationService.name, () => {
 
   it('should work', () => {
     expect(sut).toBeDefined();
+  });
+
+  describe('onJobSuccess', () => {
+    it('queues classification after smart search succeeds or skips', async () => {
+      for (const response of [JobStatus.Success, JobStatus.Skipped]) {
+        await sut.onJobSuccess({
+          job: { name: JobName.SmartSearch, data: { id: 'asset-1', source: 'upload' } },
+          response,
+        });
+      }
+      expect(mocks.job.queue).toHaveBeenCalledTimes(2);
+      expect(mocks.job.queue).toHaveBeenCalledWith({ name: JobName.AssetClassify, data: { id: 'asset-1' } });
+    });
+
+    it('does nothing for a failed smart search or another job', async () => {
+      await sut.onJobSuccess({
+        job: { name: JobName.SmartSearch, data: { id: 'asset-1' } },
+        response: JobStatus.Failed,
+      });
+      await sut.onJobSuccess({ job: { name: JobName.Ocr, data: { id: 'asset-1' } }, response: JobStatus.Success });
+      expect(mocks.job.queue).not.toHaveBeenCalled();
+    });
   });
 
   describe('handleClassify', () => {
@@ -774,6 +796,7 @@ describe(ClassificationService.name, () => {
 
     const setupQueueAll = (
       categories: ClassificationCategoryConfig[] = [],
+      // eslint-disable-next-line unicorn/no-unnecessary-parameters
       enabled = true,
       facialRecognitionEnabled = true,
     ) => {

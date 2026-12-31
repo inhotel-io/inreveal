@@ -1,6 +1,6 @@
-# Duplicates Utility
+# Duplicates utility
 
-Immich comes with a duplicates utility to help you detect assets that look visually similar. The duplicate detection feature relies on machine learning and is enabled by default. For more information about when the duplicate detection job runs, see [Jobs and Workers](/administration/jobs-workers). Once an asset has been processed and added to a duplicate group, it becomes available to review in the "Review duplicates" utility, which can be found [here](https://my.immich.app/utilities/duplicates).
+Gallery comes with a duplicates utility to help you detect assets that look visually similar. The duplicate detection feature relies on machine learning and is enabled by default. For more information about when the duplicate detection job runs, see [Jobs and Workers](/administration/jobs-workers). Once an asset has been processed and added to a duplicate group, it becomes available to review in the "Review duplicates" utility, which can be found here.
 
 ## Reviewing duplicates
 
@@ -8,7 +8,7 @@ The review duplicates page allows the user to individually select which assets s
 
 ### Automatic preselection
 
-When using "Deduplicate All" or viewing suggestions, Immich automatically preselects which assets to keep based on:
+When using "Deduplicate All" or viewing suggestions, Gallery automatically preselects which assets to keep based on:
 
 1. **Image size in bytes** — larger files are preferred as they typically have higher quality.
 2. **Count of EXIF data** — assets with more metadata are preferred.
@@ -30,9 +30,9 @@ When resolving duplicates, metadata from trashed assets is automatically synchro
 
 ### Re-upload prevention
 
-When you resolve a duplicate group, Gallery preserves the checksums of the trashed assets in a tombstone table. This prevents the mobile app from re-uploading files that were already identified and resolved as duplicates.
+When you resolve a duplicate group, Gallery keeps the checksums of the trashed assets in a tombstone table, so the mobile app does not upload those files again.
 
-Without this, the mobile backup cycle would detect that a resolved duplicate's file no longer exists on the server (its checksum was removed when the trash was emptied) and re-upload it, causing the same duplicate to appear again in an endless loop.
+Without the tombstones you get a loop. The backup cycle sees that a resolved duplicate's file is gone from the server, because its checksum was removed when the trash was emptied, and uploads the file again. The same duplicate comes back.
 
 #### How it works
 
@@ -58,9 +58,9 @@ Phone has files A and B (visually similar, different checksums)
 
 #### Tombstone lifecycle
 
-- **Created** when a duplicate group is resolved and assets are trashed (only if at least one asset is kept)
-- **Cleaned up** automatically when:
-  - The kept asset is deleted (CASCADE — the duplicate content no longer exists on the server, so re-upload is allowed)
-  - A trashed asset is restored from trash (the original asset is back, so the tombstone is no longer needed)
-- **Not created** when all assets in a group are trashed (no surviving asset to reference)
-- **Not created** for manual deletions — only duplicate resolution creates tombstones, so manually deleted files can still be re-uploaded
+- Created when a duplicate group is resolved and assets are trashed, and only if at least one asset is kept.
+- Cleaned up automatically when:
+  - The kept asset is deleted (CASCADE). The duplicate content is no longer on the server, so re-upload is allowed.
+  - A trashed asset is restored from trash. The original asset is back, so the tombstone is no longer needed.
+- Not created when every asset in a group is trashed, since no surviving asset is left to point at.
+- Not created for manual deletions. Only duplicate resolution writes tombstones, so a file you delete by hand can be uploaded again.

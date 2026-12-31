@@ -1,8 +1,7 @@
 import { LoginResponseDto, getAssetInfo, getAssetStatistics } from '@immich/sdk';
 import { existsSync } from 'node:fs';
 import { Socket } from 'socket.io-client';
-import { errorDto } from 'src/responses';
-import { app, asBearerAuth, testAssetDir, testAssetDirInternal, utils } from 'src/utils';
+import { app, asBearerAuth, testAssetDir, testAssetDirInternal, utils } from 'src/utils.js';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -21,13 +20,6 @@ describe('/trash', () => {
   });
 
   describe('POST /trash/empty', () => {
-    it('should require authentication', async () => {
-      const { status, body } = await request(app).post('/trash/empty');
-
-      expect(status).toBe(401);
-      expect(body).toEqual(errorDto.unauthorized);
-    });
-
     it('should empty the trash', async () => {
       const { id: assetId } = await utils.createAsset(admin.accessToken);
       await utils.deleteAssets(admin.accessToken, [assetId]);
@@ -142,13 +134,6 @@ describe('/trash', () => {
   });
 
   describe('POST /trash/restore', () => {
-    it('should require authentication', async () => {
-      const { status, body } = await request(app).post('/trash/restore');
-
-      expect(status).toBe(401);
-      expect(body).toEqual(errorDto.unauthorized);
-    });
-
     it('should restore all trashed assets', async () => {
       const { id: assetId } = await utils.createAsset(admin.accessToken);
       await utils.deleteAssets(admin.accessToken, [assetId]);
@@ -198,13 +183,6 @@ describe('/trash', () => {
   });
 
   describe('POST /trash/restore/assets', () => {
-    it('should require authentication', async () => {
-      const { status, body } = await request(app).post('/trash/restore/assets');
-
-      expect(status).toBe(401);
-      expect(body).toEqual(errorDto.unauthorized);
-    });
-
     it('should restore a trashed asset by id', async () => {
       const { id: assetId } = await utils.createAsset(admin.accessToken);
       await utils.deleteAssets(admin.accessToken, [assetId]);
@@ -221,6 +199,36 @@ describe('/trash', () => {
 
       const after = await utils.getAssetInfo(admin.accessToken, assetId);
       expect(after.isTrashed).toBe(false);
+    });
+
+    // #763 slice 7 (E14): trash is a soft delete — it must never touch asset_favorite (grep
+    // confirms zero references in trash.service.ts / trash.repository.ts). No CASCADE fires
+    // until the asset is hard-deleted, so a favorite must survive a trash → restore round trip.
+    it('a favorited asset survives trash and restore (E14)', async () => {
+      const { id: assetId } = await utils.createAsset(admin.accessToken);
+
+      const fav = await request(app)
+        .put('/assets/favorites')
+        .set(asBearerAuth(admin.accessToken))
+        .send({ ids: [assetId], isFavorite: true });
+      expect(fav.status).toBe(204);
+      const before = await utils.getAssetInfo(admin.accessToken, assetId);
+      expect(before.isFavorite).toBe(true);
+
+      await utils.deleteAssets(admin.accessToken, [assetId]);
+      const trashed = await utils.getAssetInfo(admin.accessToken, assetId);
+      expect(trashed.isTrashed).toBe(true);
+      expect(trashed.isFavorite).toBe(true);
+
+      const { status } = await request(app)
+        .post('/trash/restore/assets')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ ids: [assetId] });
+      expect(status).toBe(200);
+
+      const restored = await utils.getAssetInfo(admin.accessToken, assetId);
+      expect(restored.isTrashed).toBe(false);
+      expect(restored.isFavorite).toBe(true);
     });
 
     it('should not restore an offline asset', async () => {

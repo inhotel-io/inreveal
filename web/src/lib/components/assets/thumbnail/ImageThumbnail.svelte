@@ -1,13 +1,13 @@
 <script lang="ts">
-  import BrokenAsset from '$lib/components/assets/BrokenAsset.svelte';
-  import Image from '$lib/components/Image.svelte';
+  import Image from '#lib/components/Image.svelte';
+  import BrokenAsset from '#lib/components/assets/BrokenAsset.svelte';
   import { Icon } from '@immich/ui';
   import { mdiEyeOffOutline } from '@mdi/js';
   import type { ClassValue } from 'svelte/elements';
 
   interface Props {
     url: string;
-    altText: string | undefined;
+    altText: string | null | undefined;
     title?: string | null;
     heightStyle?: string | undefined;
     widthStyle: string;
@@ -22,6 +22,8 @@
     brokenAssetClass?: ClassValue;
     preload?: boolean;
     onComplete?: ((errored: boolean) => void) | undefined;
+    /** gallery-fork: ask again before reporting a failure */
+    autoRetry?: boolean;
   }
 
   let {
@@ -41,6 +43,7 @@
     class: imageClass = '',
     brokenAssetClass = '',
     preload = true,
+    autoRetry = true,
   }: Props = $props();
 
   let loaded = $state(false);
@@ -64,27 +67,29 @@
     border && 'border-3 border-immich-dark-primary/80 hover:border-immich-primary',
     'transition-shadow duration-150',
     highlighted && 'ring-4 ring-immich-primary dark:ring-immich-dark-primary',
+    hidden && 'grayscale-50 opacity-50',
   ]);
 
-  let style = $derived(
-    `width: ${widthStyle}; height: ${heightStyle ?? ''}; filter: ${hidden ? 'grayscale(50%)' : 'none'}; opacity: ${hidden ? '0.5' : '1'};`,
-  );
+  let style = $derived(`width: ${widthStyle}; height: ${heightStyle ?? ''};`);
 </script>
 
 {#if errored}
   <BrokenAsset class={[sharedClasses, brokenAssetClass]} width={widthStyle} height={heightStyle} />
 {:else}
-  <Image
-    src={url}
-    onLoad={setLoaded}
-    onError={setErrored}
-    class={['bg-gray-300 object-cover dark:bg-gray-700', sharedClasses, imageClass]}
-    {style}
-    alt={loaded || errored ? altText : ''}
-    draggable={false}
-    title={title ?? undefined}
-    loading={preload ? 'eager' : 'lazy'}
-  />
+  {#key url}
+    <Image
+      src={url}
+      onLoad={setLoaded}
+      onError={setErrored}
+      {autoRetry}
+      class={['bg-gray-300 object-cover dark:bg-gray-700', sharedClasses, imageClass]}
+      {style}
+      alt={loaded || errored ? altText : ''}
+      draggable={false}
+      title={title ?? undefined}
+      loading={preload ? 'eager' : 'lazy'}
+    />
+  {/key}
 {/if}
 
 {#if hidden}

@@ -4,15 +4,15 @@ import {
   CreateDateColumn,
   DeleteDateColumn,
   ForeignKeyColumn,
-  Generated,
   PrimaryGeneratedColumn,
   Table,
   Timestamp,
   UpdateDateColumn,
+  type Generated,
 } from '@immich/sql-tools';
-import { CreateIdColumn, UpdatedAtTrigger, UpdateIdColumn } from 'src/decorators';
-import { library_after_insert } from 'src/schema/functions';
-import { UserTable } from 'src/schema/tables/user.table';
+import { UpdateIdColumn, UpdatedAtTrigger } from 'src/decorators.js';
+import { library_after_insert } from 'src/schema/functions.js';
+import { UserTable } from 'src/schema/tables/user.table.js';
 
 @Table('library')
 @UpdatedAtTrigger('library_updatedAt')
@@ -51,9 +51,6 @@ export class LibraryTable {
 
   @Column({ type: 'timestamp with time zone', nullable: true })
   refreshedAt!: Timestamp | null;
-
-  @CreateIdColumn({ index: true })
-  createId!: Generated<string>;
 
   @UpdateIdColumn({ index: true })
   updateId!: Generated<string>;

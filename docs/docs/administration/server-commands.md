@@ -1,6 +1,6 @@
-# Server Commands
+# Server commands
 
-The `immich-server` docker image comes preinstalled with an administrative CLI (`immich-admin`) that supports the following commands:
+The `immich-server` Docker image comes preinstalled with an administrative CLI (`immich-admin`) that supports the following commands:
 
 | Command                    | Description                                                   |
 | -------------------------- | ------------------------------------------------------------- |
@@ -18,6 +18,9 @@ The `immich-server` docker image comes preinstalled with an administrative CLI (
 | `version`                  | Print Gallery version                                         |
 | `change-media-location`    | Change database file paths to align with a new media location |
 | `schema-check`             | Verify database migrations and check for schema drift         |
+| `setup-enable`             | Make the initial admin setup available again                  |
+| `setup-disable`            | Mark the initial admin setup as complete                      |
+| `switch-to-immich`         | Leave Gallery: remove everything it added to the database     |
 
 ## How to run a command
 
@@ -82,6 +85,20 @@ Disable OAuth login
 ```
 immich-admin disable-oauth-login
 OAuth login has been disabled.
+```
+
+Enable setup
+
+```
+immich-admin setup-enable
+Setup has been enabled.
+```
+
+Disable setup
+
+```
+immich-admin setup-disable
+Setup has been disabled.
 ```
 
 List Users
@@ -155,3 +172,5 @@ Migrations are up to date
 
 No schema drift detected
 ```
+
+`switch-to-immich` runs with the server stopped, so it is started differently. See [Leave Gallery](/guides/switch-back-to-immich.md#leave-gallery).

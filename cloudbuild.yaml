@@ -1,3 +1,6 @@
+# `main` now follows Gallery v6, so an image built from it is the major upgrade from v5.4.
+# Fixes for the v5.4 line are built from the branch `inhotel/production-v5.4`.
+#
 # Builds the inReveal server image entirely inside GCP and pushes it to Artifact
 # Registry. Deliberately NOT Workload Identity Federation from GitHub Actions:
 # inhotel-io/inreveal is a PUBLIC repository, and granting a public repo's CI push
@@ -6,12 +9,13 @@
 # Cloud Build needs no GitHub credential at all.
 #
 # Mirrors .github/workflows/gallery-release-server-only.yml: apply branding, verify
-# it, then build server/Dockerfile with the same build args.
+# it, then build server/Dockerfile with the build args it declares.
 substitutions:
   _IMAGE: europe-west6-docker.pkg.dev/inhotel-prod/inreveal/inreveal-server
   _TAG: dev
   _COMMIT: unknown
-  _FORK_VERSION: v5.4.0
+  # The Gallery release this code is based on; the server reports it as its version.
+  _FORK_VERSION: v6.0.1
 
 steps:
   - id: branding
@@ -26,7 +30,8 @@ steps:
       - |
         set -euo pipefail
         apt-get update -qq
-        apt-get install -y -qq jq imagemagick >/dev/null
+        # nodejs runs i18n/gallery/merge.mjs, which apply-branding.sh calls.
+        apt-get install -y -qq jq imagemagick nodejs >/dev/null
         ./branding/scripts/apply-branding.sh
         ./branding/scripts/verify-branding.sh
 
@@ -39,8 +44,6 @@ steps:
       - build
       - -f
       - server/Dockerfile
-      - --build-arg
-      - DEVICE=cpu
       - --build-arg
       - BUILD_ID=${BUILD_ID}
       - --build-arg

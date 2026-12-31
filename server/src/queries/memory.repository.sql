@@ -38,7 +38,18 @@ select
     from
       (
         select
-          "asset".*
+          "asset".*,
+          coalesce(
+            (
+              select
+                "asset_video_trim"."duration"
+              from
+                "asset_video_trim"
+              where
+                "asset_video_trim"."assetId" = "asset"."id"
+            ),
+            "asset"."duration"
+          ) as "duration"
         from
           "asset"
           inner join "memory_asset" on "asset"."id" = "memory_asset"."assetId"
@@ -48,13 +59,14 @@ select
           and "asset"."deletedAt" is null
           and not exists (
             select
-              $1 as "one"
+              1 as "one"
             from
               "asset_face"
-              inner join "person" on "person"."id" = "asset_face"."personId"
+              inner join "person" on "person"."personGroupId" = "asset_face"."personGroupId"
+              and "person"."ownerId" = "asset"."ownerId"
             where
               "asset_face"."assetId" = "asset"."id"
-              and "person"."isHidden" = $2
+              and "person"."isHidden" = $1
           )
         order by
           "asset"."localDateTime" asc
@@ -66,11 +78,12 @@ from
 where
   (
     "showAt" is null
-    or "showAt" <= $3
+    or "showAt" <= $2
   )
   and "deletedAt" is null
-  and "ownerId" = $4
+  and "ownerId" = $3
 order by
+  "showAt" desc nulls last,
   "memoryAt" desc
 
 -- MemoryRepository.search (date filter)
@@ -81,7 +94,18 @@ select
     from
       (
         select
-          "asset".*
+          "asset".*,
+          coalesce(
+            (
+              select
+                "asset_video_trim"."duration"
+              from
+                "asset_video_trim"
+              where
+                "asset_video_trim"."assetId" = "asset"."id"
+            ),
+            "asset"."duration"
+          ) as "duration"
         from
           "asset"
           inner join "memory_asset" on "asset"."id" = "memory_asset"."assetId"
@@ -91,13 +115,14 @@ select
           and "asset"."deletedAt" is null
           and not exists (
             select
-              $1 as "one"
+              1 as "one"
             from
               "asset_face"
-              inner join "person" on "person"."id" = "asset_face"."personId"
+              inner join "person" on "person"."personGroupId" = "asset_face"."personGroupId"
+              and "person"."ownerId" = "asset"."ownerId"
             where
               "asset_face"."assetId" = "asset"."id"
-              and "person"."isHidden" = $2
+              and "person"."isHidden" = $1
           )
         order by
           "asset"."localDateTime" asc
@@ -109,16 +134,202 @@ from
 where
   (
     "showAt" is null
-    or "showAt" <= $3
+    or "showAt" <= $2
   )
   and (
     "hideAt" is null
-    or "hideAt" >= $4
+    or "hideAt" >= $3
   )
   and "deletedAt" is null
-  and "ownerId" = $5
+  and "ownerId" = $4
 order by
+  "showAt" desc nulls last,
   "memoryAt" desc
+
+-- MemoryRepository.search (upcoming filter)
+select
+  (
+    select
+      coalesce(json_agg(agg), '[]')
+    from
+      (
+        select
+          "asset".*,
+          coalesce(
+            (
+              select
+                "asset_video_trim"."duration"
+              from
+                "asset_video_trim"
+              where
+                "asset_video_trim"."assetId" = "asset"."id"
+            ),
+            "asset"."duration"
+          ) as "duration"
+        from
+          "asset"
+          inner join "memory_asset" on "asset"."id" = "memory_asset"."assetId"
+        where
+          "memory_asset"."memoriesId" = "memory"."id"
+          and "asset"."visibility" = 'timeline'
+          and "asset"."deletedAt" is null
+          and not exists (
+            select
+              1 as "one"
+            from
+              "asset_face"
+              inner join "person" on "person"."personGroupId" = "asset_face"."personGroupId"
+              and "person"."ownerId" = "asset"."ownerId"
+            where
+              "asset_face"."assetId" = "asset"."id"
+              and "person"."isHidden" = $1
+          )
+        order by
+          "asset"."localDateTime" asc
+      ) as agg
+  ) as "assets",
+  "memory".*
+from
+  "memory"
+where
+  "showAt" > $2
+  and "deletedAt" is null
+  and "ownerId" = $3
+order by
+  "showAt" desc nulls last,
+  "memoryAt" desc
+
+-- MemoryRepository.search (not upcoming filter)
+select
+  (
+    select
+      coalesce(json_agg(agg), '[]')
+    from
+      (
+        select
+          "asset".*,
+          coalesce(
+            (
+              select
+                "asset_video_trim"."duration"
+              from
+                "asset_video_trim"
+              where
+                "asset_video_trim"."assetId" = "asset"."id"
+            ),
+            "asset"."duration"
+          ) as "duration"
+        from
+          "asset"
+          inner join "memory_asset" on "asset"."id" = "memory_asset"."assetId"
+        where
+          "memory_asset"."memoriesId" = "memory"."id"
+          and "asset"."visibility" = 'timeline'
+          and "asset"."deletedAt" is null
+          and not exists (
+            select
+              1 as "one"
+            from
+              "asset_face"
+              inner join "person" on "person"."personGroupId" = "asset_face"."personGroupId"
+              and "person"."ownerId" = "asset"."ownerId"
+            where
+              "asset_face"."assetId" = "asset"."id"
+              and "person"."isHidden" = $1
+          )
+        order by
+          "asset"."localDateTime" asc
+      ) as agg
+  ) as "assets",
+  "memory".*
+from
+  "memory"
+where
+  (
+    "showAt" is null
+    or "showAt" <= $2
+  )
+  and "deletedAt" is null
+  and "ownerId" = $3
+order by
+  "showAt" desc nulls last,
+  "memoryAt" desc
+
+-- MemoryRepository.getPersonBirthdayYears
+select distinct
+  date_part(
+    'year',
+    (asset."localDateTime" at time zone 'UTC')::date
+  )::int as "year"
+from
+  "asset"
+where
+  "asset"."ownerId" = $1
+  and "asset"."visibility" = $2
+  and "asset"."deletedAt" is null
+  and exists (
+    select
+    from
+      "asset_face"
+    where
+      "asset_face"."assetId" = "asset"."id"
+      and "asset_face"."personGroupId" = $3
+      and "asset_face"."deletedAt" is null
+      and "asset_face"."isVisible" is true
+  )
+  and exists (
+    select
+    from
+      "asset_file"
+    where
+      "asset_file"."assetId" = "asset"."id"
+      and "asset_file"."type" = $4
+  )
+  and date_part(
+    'month',
+    (asset."localDateTime" at time zone 'UTC')::date
+  )::int = $5
+  and date_part(
+    'day',
+    (asset."localDateTime" at time zone 'UTC')::date
+  )::int = $6
+  and (asset."localDateTime" at time zone 'UTC')::date >= make_date($7::int, $8::int, $9::int)
+  and (asset."localDateTime" at time zone 'UTC')::date < make_date($10::int, $11::int, $12::int)
+order by
+  year desc
+
+-- MemoryRepository.getPersonAssetsByDate
+select
+  "asset"."id"
+from
+  "asset"
+where
+  "asset"."ownerId" = $1
+  and "asset"."visibility" = $2
+  and "asset"."deletedAt" is null
+  and exists (
+    select
+    from
+      "asset_face"
+    where
+      "asset_face"."assetId" = "asset"."id"
+      and "asset_face"."personGroupId" = $3
+      and "asset_face"."deletedAt" is null
+      and "asset_face"."isVisible" is true
+  )
+  and exists (
+    select
+    from
+      "asset_file"
+    where
+      "asset_file"."assetId" = "asset"."id"
+      and "asset_file"."type" = $4
+  )
+  and (asset."localDateTime" at time zone 'UTC')::date = make_date($5::int, $6::int, $7::int)
+order by
+  "asset"."localDateTime" desc
+limit
+  $8
 
 -- MemoryRepository.get
 select
@@ -129,7 +340,18 @@ select
     from
       (
         select
-          "asset".*
+          "asset".*,
+          coalesce(
+            (
+              select
+                "asset_video_trim"."duration"
+              from
+                "asset_video_trim"
+              where
+                "asset_video_trim"."assetId" = "asset"."id"
+            ),
+            "asset"."duration"
+          ) as "duration"
         from
           "asset"
           inner join "memory_asset" on "asset"."id" = "memory_asset"."assetId"
@@ -147,6 +369,53 @@ where
   "id" = $1
   and "deletedAt" is null
 
+-- MemoryRepository.get (with viewerId)
+select
+  "memory".*,
+  (
+    select
+      coalesce(json_agg(agg), '[]')
+    from
+      (
+        select
+          "asset".*,
+          coalesce(
+            (
+              select
+                "asset_video_trim"."duration"
+              from
+                "asset_video_trim"
+              where
+                "asset_video_trim"."assetId" = "asset"."id"
+            ),
+            "asset"."duration"
+          ) as "duration",
+          exists (
+            select
+              1 as "exists"
+            from
+              "asset_favorite"
+            where
+              "asset_favorite"."assetId" = "asset"."id"
+              and "asset_favorite"."userId" = $1::uuid
+          ) as "isFavoriteForUser"
+        from
+          "asset"
+          inner join "memory_asset" on "asset"."id" = "memory_asset"."assetId"
+        where
+          "memory_asset"."memoriesId" = "memory"."id"
+          and "asset"."visibility" = 'timeline'
+          and "asset"."deletedAt" is null
+        order by
+          "asset"."localDateTime" asc
+      ) as agg
+  ) as "assets"
+from
+  "memory"
+where
+  "id" = $2
+  and "deletedAt" is null
+
 -- MemoryRepository.update
 update "memory"
 set
@@ -162,7 +431,18 @@ select
     from
       (
         select
-          "asset".*
+          "asset".*,
+          coalesce(
+            (
+              select
+                "asset_video_trim"."duration"
+              from
+                "asset_video_trim"
+              where
+                "asset_video_trim"."assetId" = "asset"."id"
+            ),
+            "asset"."duration"
+          ) as "duration"
         from
           "asset"
           inner join "memory_asset" on "asset"."id" = "memory_asset"."assetId"
@@ -184,27 +464,6 @@ where
 delete from "memory"
 where
   "id" = $1
-
--- MemoryRepository.deleteOnThisDay
-delete from "memory"
-where
-  "ownerId" = $1
-  and "type" = $2
-  and "isSaved" = $3
-  and "showAt" = $4
-  and memory.data ->> 'year' = $5
-
--- MemoryRepository.hasRuleMemory
-select
-  "id"
-from
-  "memory"
-where
-  "ownerId" = $1
-  and "type" = $2
-  and memory.data ->> 'ruleId' = $3
-  and memory.data ->> 'dedupeKey' = $4
-  and "deletedAt" is null
 
 -- MemoryRepository.getAssetIds
 select

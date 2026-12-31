@@ -1,8 +1,8 @@
-import { LoginResponseDto, getConfig, type SystemConfigDto } from '@immich/sdk';
-import { authHeaders, type Actor } from 'src/actors';
-import { createUserDto } from 'src/fixtures';
-import { errorDto } from 'src/responses';
-import { app, asBearerAuth, utils } from 'src/utils';
+import { LoginResponseDto, ValidationIssueCode, getConfig, type AdminConfigDto } from '@immich/sdk';
+import { authHeaders, type Actor } from 'src/actors.js';
+import { createUserDto } from 'src/fixtures.js';
+import { errorDto } from 'src/responses.js';
+import { app, asBearerAuth, utils } from 'src/utils.js';
 import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
@@ -25,7 +25,7 @@ const getSystemConfig = (accessToken: string) => getConfig({ headers: asBearerAu
 describe('/system-config', () => {
   let admin: LoginResponseDto;
   let user: LoginResponseDto;
-  let baseConfig: SystemConfigDto;
+  let baseConfig: AdminConfigDto;
   const anonActor: Actor = { id: 'anon' };
 
   beforeAll(async () => {
@@ -264,6 +264,25 @@ describe('/system-config', () => {
 
       const after = await getSystemConfig(admin.accessToken);
       expect(after.theme.customCss).toBe('/* t30 marker */');
+    });
+
+    it('should report validation issues without echoing the input', async () => {
+      const config = await getSystemConfig(admin.accessToken);
+      const secret = 'e2e-secret-value';
+
+      const { status, body } = await request(app)
+        .put('/system-config')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ ...config, oauth: { ...config.oauth, clientSecret: secret, timeout: 0, issuerUrl: secret } });
+
+      expect(status).toBe(400);
+      expect(body).toEqual(
+        errorDto.validationError([
+          { code: ValidationIssueCode.TooSmall, path: ['oauth', 'timeout'], minimum: 1, inclusive: true },
+          { code: ValidationIssueCode.Custom, path: ['oauth', 'issuerUrl'] },
+        ]),
+      );
+      expect(JSON.stringify(body)).not.toContain(secret);
     });
   });
 });

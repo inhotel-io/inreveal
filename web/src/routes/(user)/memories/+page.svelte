@@ -1,111 +1,109 @@
 <script lang="ts">
-  import UserPageLayout from '$lib/components/layouts/UserPageLayout.svelte';
-  import LoadingSpinner from '$lib/components/shared-components/LoadingSpinner.svelte';
-  import EmptyPlaceholder from '$lib/components/shared-components/EmptyPlaceholder.svelte';
-  import SearchBar from '$lib/elements/SearchBar.svelte';
-  import GroupTab from '$lib/elements/GroupTab.svelte';
-  import { locale } from '$lib/stores/preferences.store';
-  import { handleError } from '$lib/utils/handle-error';
-  import { searchMemories, type MemoryResponseDto } from '@immich/sdk';
-  import { onMount } from 'svelte';
+  import { scrollMemory } from '#lib/actions/scroll-memory.svelte.ts';
+  import UserPageLayout from '#lib/components/layouts/UserPageLayout.svelte';
+  import MemoryCard from '#lib/components/memories/MemoryCard.svelte';
+  import InfiniteScrollSentinel from '#lib/components/shared-components/infinite-scroll-sentinel.svelte';
+  import { createMemoryPagesQuery } from '#lib/gallery/queries/memory-pages.query.ts';
+  import { memoryManager } from '#lib/managers/memory-manager.svelte.ts';
+  import { userPreferencesManager } from '#lib/managers/user-preferences-manager.svelte.ts';
+  import MemoriesSettingsModal from '#lib/modals/MemoriesSettingsModal.svelte';
+  import { createQuery } from '#lib/queries/client.ts';
+  import { memoriesStatisticsQuery } from '#lib/queries/memory.query.ts';
+  import { Route } from '#lib/route.ts';
+  import { locale } from '#lib/stores/preferences.store.ts';
+  import { getAssetMediaUrl, getMemorySubtitle, memoryLaneTitle } from '#lib/utils.ts';
+  import { getAltText } from '#lib/utils/thumbnail-util.ts';
+  import { toTimelineAsset } from '#lib/utils/timeline-util.ts';
+  import type { MemoryResponseDto } from '@immich/sdk';
+  import { IconButton, LoadingSpinner, modalManager } from '@immich/ui';
+  import { mdiTune } from '@mdi/js';
   import { t } from 'svelte-i18n';
-  import MemoryCard from './memory-card.svelte';
-  import {
-    buildMemoryIndexItems,
-    filterMemoryIndexItems,
-    groupMemoryIndexItems,
-    type MemoryIndexFilter,
-  } from './memory-index-utils';
   import type { PageData } from './$types';
 
-  interface Props {
+  type Props = {
     data: PageData;
-  }
+  };
 
-  let { data }: Props = $props();
+  const { data }: Props = $props();
 
-  const filters: MemoryIndexFilter[] = ['all', 'saved'];
+  const queries = {
+    memories: createMemoryPagesQuery(() => memoryManager.filters),
+    total: createQuery(() => memoriesStatisticsQuery(memoryManager.filters)),
+  };
+  const memories = $derived(queries.memories.data ?? []);
 
-  let memories = $state<MemoryResponseDto[]>([]);
-  let isLoading = $state(true);
-  let hasError = $state(false);
-  let searchQuery = $state('');
-  let filter = $state<MemoryIndexFilter>('all');
+  // memories are generated a few days ahead of time, and sorted by `showAt`, so the ones that have
+  // not been shown yet come first
+  const isUpcoming = (memory: MemoryResponseDto) => !!memory.showAt && new Date(memory.showAt).getTime() > Date.now();
+  const upcomingCount = $derived(memories.filter((memory) => isUpcoming(memory)).length);
+  const hasUpcoming = $derived(upcomingCount > 0);
 
-  const items = $derived(buildMemoryIndexItems(memories, { translate: $t, locale: $locale }));
-  const filteredItems = $derived(filterMemoryIndexItems(items, { query: searchQuery, filter }));
-  const groups = $derived(groupMemoryIndexItems(filteredItems, { locale: $locale }));
-  const labels = $derived([$t('memory_filter_all'), $t('memory_filter_saved')]);
+  const handleSettings = async () => {
+    const settings = await modalManager.show(MemoriesSettingsModal);
+    if (!settings) {
+      return;
+    }
 
-  onMount(() => {
-    const loadMemories = async () => {
-      try {
-        memories = await searchMemories({});
-      } catch (error) {
-        hasError = true;
-        handleError(error, $t('memories_error'));
-      } finally {
-        isLoading = false;
-      }
-    };
-
-    void loadMemories();
-  });
+    userPreferencesManager.memories = settings;
+    memoryManager.applyPreferences();
+  };
 </script>
 
-<UserPageLayout title={data.meta.title}>
-  {#if isLoading}
-    <div class="flex min-h-80 items-center justify-center">
-      <LoadingSpinner size="large" />
+<UserPageLayout
+  title={data.meta.title}
+  description={queries.total.data === undefined ? undefined : `(${queries.total.data.toLocaleString($locale)})`}
+  {@attach scrollMemory({ routeStartsWith: Route.memories() })}
+>
+  {#snippet buttons()}
+    <div class="flex place-items-center gap-2">
+      <IconButton
+        shape="round"
+        color="secondary"
+        variant="ghost"
+        indicator={userPreferencesManager.hasMemoryPreferences() ? 'primary' : undefined}
+        icon={mdiTune}
+        aria-label={$t('filters')}
+        onclick={handleSettings}
+      />
     </div>
-  {:else if hasError}
-    <EmptyPlaceholder text={$t('memories_error')} fullWidth class="mx-auto mt-10 max-w-xl" />
-  {:else if memories.length === 0}
-    <EmptyPlaceholder text={$t('memories_empty')} fullWidth class="mx-auto mt-10 max-w-xl" />
-  {:else}
-    <div class="relative mb-4 flex flex-wrap items-center justify-end gap-2" data-testid="memories-controls">
-      <div class="min-w-0 grow sm:grow-0">
-        <div class="w-full sm:w-72">
-          <SearchBar
-            placeholder={$t('memories_search_placeholder')}
-            bind:name={searchQuery}
-            showLoadingSpinner={false}
-          />
-        </div>
-      </div>
-
-      <div class="h-10">
-        <GroupTab
-          label={$t('memories')}
-          {filters}
-          {labels}
-          selected={filter}
-          onSelect={(selected) => (filter = selected as MemoryIndexFilter)}
+  {/snippet}
+  {#if memories.length > 0}
+    <div class="grid w-full grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+      {#if hasUpcoming}
+        <div class="col-span-full outline-none">{$t('memories_upcoming')}</div>
+      {/if}
+      {#each memories as memory, index (memory.id)}
+        {#if hasUpcoming && index === upcomingCount}
+          <div class="col-span-full outline-none">{$t('memories_current')}</div>
+        {/if}
+        <MemoryCard
+          class="size-full"
+          item={{
+            id: memory.id,
+            title: $memoryLaneTitle(memory),
+            subtitle: getMemorySubtitle(memory, $t),
+            href: Route.viewMemory({
+              id: memory.id,
+              assetId: memory.assets[0].id,
+              isSaved: userPreferencesManager.memories.onlyFavorites || undefined,
+            }),
+            src: getAssetMediaUrl({ id: memory.assets[0].id, cacheKey: memory.assets[0].thumbhash }),
+            alt: $getAltText(toTimelineAsset(memory.assets[0])),
+            isSaved: memory.isSaved,
+            type: memory.type,
+          }}
         />
-      </div>
+      {/each}
     </div>
-
-    {#if filteredItems.length === 0}
-      <EmptyPlaceholder text={$t('memories_empty')} fullWidth class="mx-auto mt-10 max-w-xl" />
-    {:else}
-      <div class="flex flex-col gap-8">
-        {#each groups as group (group.key)}
-          <section class="space-y-2" aria-labelledby={`memories-${group.key}`}>
-            <h2
-              id={`memories-${group.key}`}
-              class="px-5 text-xs font-medium tracking-wider text-gray-500 uppercase dark:text-gray-400"
-            >
-              {group.label}
-            </h2>
-
-            <div class="grid grid-auto-fill-72 gap-y-4" data-testid="memory-group-grid">
-              {#each group.items as item, index (item.memory.id)}
-                <MemoryCard {item} preload={group.key === groups[0]?.key && index < 20} />
-              {/each}
-            </div>
-          </section>
-        {/each}
-      </div>
-    {/if}
+    <InfiniteScrollSentinel
+      hasMore={queries.memories.hasNextPage}
+      loading={queries.memories.isFetchingNextPage}
+      onLoadMore={() => void queries.memories.fetchNextPage()}
+      itemCount={memories.length}
+    />
+  {:else if queries.memories.isFetching}
+    <div class="flex items-center justify-center py-16">
+      <LoadingSpinner size="giant" />
+    </div>
   {/if}
 </UserPageLayout>

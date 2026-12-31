@@ -1,13 +1,13 @@
 import 'package:auto_route/auto_route.dart';
-import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 // NOTE: person.model.dart is deliberately NOT imported — every type it would provide here
-// (DriftPerson, PeopleSortBy) is inferred, and an unused import fails `dart analyze
+// (Person, PeopleSortBy) is inferred, and an unused import fails `dart analyze
 // --fatal-infos`, which is a gate this plan mandates.
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
 import 'package:immich_mobile/extensions/string_extensions.dart';
-import 'package:immich_mobile/extensions/translate_extensions.dart';
+import 'package:immich_mobile/generated/translations.g.dart';
+import 'package:immich_mobile/presentation/widgets/people/people_filter_button.widget.dart';
 import 'package:immich_mobile/presentation/widgets/people/people_grid.widget.dart';
 import 'package:immich_mobile/presentation/widgets/people/people_sort_button.widget.dart';
 import 'package:immich_mobile/providers/infrastructure/people.provider.dart';
@@ -46,7 +46,8 @@ class _SpacePeoplePageState extends ConsumerState<SpacePeoplePage> {
   @override
   Widget build(BuildContext context) {
     final sortBy = ref.watch(appConfigProvider.select((config) => config.people.sortBy));
-    final people = ref.watch(driftSpacePeopleProvider((spaceId: widget.spaceId, sortBy: sortBy)));
+    final filterBy = ref.watch(appConfigProvider.select((config) => config.people.filterBy));
+    final people = ref.watch(driftSpacePeopleProvider((spaceId: widget.spaceId, sortBy: sortBy, filterBy: filterBy)));
 
     return Scaffold(
       appBar: AppBar(
@@ -57,12 +58,13 @@ class _SpacePeoplePageState extends ConsumerState<SpacePeoplePage> {
                 onTapOutside: (_) => _formFocus.unfocus(),
                 onChanged: (value) => setState(() => _search = value),
                 filled: true,
-                hintText: 'filter_people'.tr(),
+                hintText: context.t.filter_people,
                 autofocus: true,
               )
-            : Text('people'.tr()),
+            : Text(context.t.people),
         centerTitle: false,
         actions: [
+          const PeopleFilterButton(),
           const PeopleSortButton(),
           IconButton(
             key: const Key('space-people-search-toggle'),
@@ -79,7 +81,13 @@ class _SpacePeoplePageState extends ConsumerState<SpacePeoplePage> {
           error: (error, _) {
             dPrint(() => 'Error loading space people: $error');
             return _ErrorState(
-              onRetry: () => ref.invalidate(driftSpacePeopleProvider((spaceId: widget.spaceId, sortBy: sortBy))),
+              // Deliberately NOT ref.invalidateServerPeopleLists() (see people.provider.dart):
+              // that would also refetch driftGetAllPeopleWithSharedSpacesProvider, which this
+              // page never watches. This retry stays scoped to the one family member that
+              // actually errored — this space's people, keyed by (spaceId, sortBy, filterBy).
+              onRetry: () => ref.invalidate(
+                driftSpacePeopleProvider((spaceId: widget.spaceId, sortBy: sortBy, filterBy: filterBy)),
+              ),
             );
           },
           data: (people) {
@@ -105,7 +113,7 @@ class _SpacePeoplePageState extends ConsumerState<SpacePeoplePage> {
             return PeopleGrid(
               people: filtered,
               editPolicy: FixedEditability(widget.canEdit),
-              onPersonTap: (person) => context.pushRoute(DriftPersonRoute(person: person)),
+              onPersonTap: (person) => context.pushRoute(PersonRoute(person: person)),
             );
           },
         ),
@@ -127,14 +135,10 @@ class _EmptyState extends StatelessWidget {
           children: [
             Icon(Icons.face_outlined, size: 48, color: context.colorScheme.onSurface.withAlpha(120)),
             const SizedBox(height: 16),
-            Text(
-              'spaces_no_people'.t(context: context),
-              style: context.textTheme.titleMedium,
-              textAlign: TextAlign.center,
-            ),
+            Text(context.t.spaces_no_people, style: context.textTheme.titleMedium, textAlign: TextAlign.center),
             const SizedBox(height: 8),
             Text(
-              'spaces_no_people_description'.t(context: context),
+              context.t.spaces_no_people_description,
               style: context.textTheme.bodyMedium,
               textAlign: TextAlign.center,
             ),
@@ -156,7 +160,7 @@ class _NoMatch extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 32),
         child: Text(
-          'search_no_people_named'.t(context: context, args: {'name': query}),
+          context.t.search_no_people_named(name: query),
           style: context.textTheme.titleMedium,
           textAlign: TextAlign.center,
         ),
@@ -178,13 +182,9 @@ class _ErrorState extends StatelessWidget {
         children: [
           const Icon(Icons.error_outline, size: 48),
           const SizedBox(height: 16),
-          Text('spaces_error_loading_people'.t(context: context), textAlign: TextAlign.center),
+          Text(context.t.spaces_error_loading_people, textAlign: TextAlign.center),
           const SizedBox(height: 16),
-          ElevatedButton(
-            key: const Key('space-people-retry'),
-            onPressed: onRetry,
-            child: Text('retry'.t(context: context)),
-          ),
+          ElevatedButton(key: const Key('space-people-retry'), onPressed: onRetry, child: Text(context.t.retry)),
         ],
       ),
     );

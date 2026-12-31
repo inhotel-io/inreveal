@@ -1,33 +1,46 @@
 import { Kysely } from 'kysely';
 import { Stats } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { copyFile, mkdtempDisposable, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AssetVisibility, JobName, JobStatus, SharedSpaceRole, SourceType, UserMetadataKey } from 'src/enum';
-import { AssetJobRepository } from 'src/repositories/asset-job.repository';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { ConfigRepository } from 'src/repositories/config.repository';
-import { CryptoRepository } from 'src/repositories/crypto.repository';
-import { EventRepository } from 'src/repositories/event.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { MetadataRepository } from 'src/repositories/metadata.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { StorageRepository } from 'src/repositories/storage.repository';
-import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
-import { TagRepository } from 'src/repositories/tag.repository';
-import { UserRepository } from 'src/repositories/user.repository';
-import { DB } from 'src/schema';
-import { MetadataService } from 'src/services/metadata.service';
-import { PersonService } from 'src/services/person.service';
-import { SharedSpaceService } from 'src/services/shared-space.service';
-import { clearConfigCache } from 'src/utils/config';
-import { newMediumService } from 'test/medium.factory';
-import { factory } from 'test/small.factory';
-import { getKyselyDB, newRandomImage } from 'test/utils';
-import { Mocked } from 'vitest';
+import { fileURLToPath } from 'node:url';
+import {
+  AssetType,
+  AssetVisibility,
+  JobName,
+  JobStatus,
+  SharedSpaceRole,
+  SourceType,
+  UserMetadataKey,
+} from 'src/enum.js';
+import { QueueMaintenanceRepository } from 'src/gallery/repositories/queue-maintenance.repository.js';
+import { FaceIdentityMaintenanceService } from 'src/gallery/services/face-identity-maintenance.service.js';
+import { personIdentityId } from 'src/gallery/utils/person-sidecar.js';
+import { AssetJobRepository } from 'src/repositories/asset-job.repository.js';
+import { AssetRepository } from 'src/repositories/asset.repository.js';
+import { ConfigRepository } from 'src/repositories/config.repository.js';
+import { CryptoRepository } from 'src/repositories/crypto.repository.js';
+import { EventRepository } from 'src/repositories/event.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { MediaRepository } from 'src/repositories/media.repository.js';
+import { MetadataRepository } from 'src/repositories/metadata.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { StorageRepository } from 'src/repositories/storage.repository.js';
+import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+import { TagRepository } from 'src/repositories/tag.repository.js';
+import { UserRepository } from 'src/repositories/user.repository.js';
+import { DB } from 'src/schema/index.js';
+import { MetadataService } from 'src/services/metadata.service.js';
+import { PersonService } from 'src/services/person.service.js';
+import { SharedSpaceService } from 'src/services/shared-space.service.js';
+import { clearConfigCache } from 'src/utils/config.js';
+import { videoInfoStub } from 'test/fixtures/media.stub.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { factory } from 'test/small.factory.js';
+import { getKyselyDB, newRandomImage } from 'test/utils.js';
 
 type TimeZoneTest = {
   description: string;
@@ -42,7 +55,8 @@ type TimeZoneTest = {
 
 let defaultDatabase: Kysely<DB>;
 
-const setup = (db?: Kysely<DB>) => {
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
+const setup = (db?: Kysely<DB>, { realStorage = false } = {}) => {
   const { sut, ctx } = newMediumService(MetadataService, {
     database: db || defaultDatabase,
     real: [
@@ -52,20 +66,24 @@ const setup = (db?: Kysely<DB>) => {
       MetadataRepository,
       SystemMetadataRepository,
       TagRepository,
+      ...(realStorage ? [StorageRepository] : []),
     ],
-    mock: [EventRepository, StorageRepository, LoggingRepository],
+    mock: [EventRepository, LoggingRepository, ...(realStorage ? [] : [StorageRepository])],
   });
 
-  ctx.getMock(StorageRepository).stat.mockResolvedValue({
-    size: 123_456,
-    mtime: new Date(654_321),
-    mtimeMs: 654_321,
-    birthtimeMs: 654_322,
-  } as Stats);
+  if (!realStorage) {
+    ctx.getMock(StorageRepository).stat.mockResolvedValue({
+      size: 123_456,
+      mtime: new Date(654_321),
+      mtimeMs: 654_321,
+      birthtimeMs: 654_322,
+    } as Stats);
+  }
 
   return { sut, ctx };
 };
 
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const setupFaceImport = (db?: Kysely<DB>) => {
   clearConfigCache();
 
@@ -86,13 +104,11 @@ const setupFaceImport = (db?: Kysely<DB>) => {
   });
 
   ctx.getMock(EventRepository).emit.mockResolvedValue();
-  ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository).queueAll.mockResolvedValue();
-  ctx
-    .getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository)
-    .get.mockResolvedValue({
-      metadata: { faces: { import: true } },
-      machineLearning: { facialRecognition: { minFaces: 1 } },
-    } as any);
+  ctx.getMock(JobRepository).queueAll.mockResolvedValue();
+  ctx.getMock(SystemMetadataRepository).get.mockResolvedValue({
+    metadata: { faces: { import: true } },
+    machineLearning: { facialRecognition: { minFaces: 1 } },
+  } as any);
   ctx.getMock(StorageRepository).stat.mockResolvedValue({
     size: 123_456,
     mtime: new Date(654_321),
@@ -112,17 +128,15 @@ const setupPersonService = (db?: Kysely<DB>) => {
     mock: [LoggingRepository, SystemMetadataRepository, UserRepository],
   });
 
-  ctx
-    .getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository)
-    .get.mockResolvedValue({
-      machineLearning: { facialRecognition: { minFaces: 1 } },
-    } as any);
+  ctx.getMock(SystemMetadataRepository).get.mockResolvedValue({
+    machineLearning: { facialRecognition: { minFaces: 1 } },
+  } as any);
 
   // M2: PersonService.getAll now reads the People face threshold from the caller's
   // people.minimumFaces preference (default 3) instead of ML config. Pin it to 1 so these
   // single-face identity tests still surface their people, mirroring the ML minFaces=1 above.
   ctx
-    .getMock<UserRepository, Mocked<UserRepository>>(UserRepository)
+    .getMock(UserRepository)
     .getMetadata.mockResolvedValue([
       { key: UserMetadataKey.Preferences, value: { people: { minimumFaces: 1 } } },
     ] as any);
@@ -133,14 +147,14 @@ const setupPersonService = (db?: Kysely<DB>) => {
 const setupFaceIdentityBackfillService = (db?: Kysely<DB>) => {
   clearConfigCache();
 
-  const { sut, ctx } = newMediumService(PersonService, {
+  const { sut, ctx } = newMediumService(FaceIdentityMaintenanceService, {
     database: db || defaultDatabase,
     real: [FaceIdentityRepository, SharedSpaceRepository],
     mock: [JobRepository, LoggingRepository],
   });
 
-  ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository).queue.mockResolvedValue();
-  ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository).queueAll.mockResolvedValue();
+  ctx.getMock(JobRepository).queue.mockResolvedValue();
+  ctx.getMock(JobRepository).queueAll.mockResolvedValue();
 
   return { sut, ctx };
 };
@@ -151,16 +165,14 @@ const setupSharedSpaceService = (db?: Kysely<DB>) => {
   const { sut, ctx } = newMediumService(SharedSpaceService, {
     database: db || defaultDatabase,
     real: [ConfigRepository, PersonRepository, SharedSpaceRepository],
-    mock: [JobRepository, LoggingRepository, SystemMetadataRepository],
+    mock: [JobRepository, LoggingRepository, QueueMaintenanceRepository, SystemMetadataRepository],
   });
 
-  ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository).queue.mockResolvedValue();
-  ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository).hasInFlightDedupChain.mockResolvedValue(false);
-  ctx
-    .getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository)
-    .get.mockResolvedValue({
-      machineLearning: { facialRecognition: { maxDistance: 0.5 } },
-    } as any);
+  ctx.getMock(JobRepository).queue.mockResolvedValue();
+  ctx.getMock(QueueMaintenanceRepository).hasInFlightDedupChain.mockResolvedValue(false);
+  ctx.getMock(SystemMetadataRepository).get.mockResolvedValue({
+    machineLearning: { facialRecognition: { maxDistance: 0.5 } },
+  } as any);
 
   return { sut, ctx };
 };
@@ -169,7 +181,7 @@ const drainSharedSpaceFaceJobs = async (
   sharedSpaceService: SharedSpaceService,
   ctx: ReturnType<typeof setupSharedSpaceService>['ctx'],
 ) => {
-  const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobs = ctx.getMock(JobRepository);
   let cursor = 0;
 
   while (cursor < jobs.queue.mock.calls.length) {
@@ -210,7 +222,7 @@ const getAssetFaceIdentityLinks = (db: Kysely<DB>, assetId: string) =>
   db
     .selectFrom('face_identity_face')
     .innerJoin('asset_face', 'asset_face.id', 'face_identity_face.assetFaceId')
-    .innerJoin('person', 'person.id', 'asset_face.personId')
+    .innerJoin('person', 'person.personGroupId', 'asset_face.personGroupId')
     .select(['asset_face.id as assetFaceId', 'person.name', 'face_identity_face.source', 'asset_face.sourceType'])
     .where('asset_face.assetId', '=', assetId)
     .execute();
@@ -222,6 +234,70 @@ const createTestFile = async (exifData: Record<string, any>) => {
   await writeFile(filePath, data);
   await ctx.get(MetadataRepository).writeTags(filePath, exifData);
   return { filePath };
+};
+
+const setupWithMedia = () => {
+  const { sut, ctx } = newMediumService(MetadataService, {
+    database: defaultDatabase,
+    real: [
+      AssetRepository,
+      AssetJobRepository,
+      ConfigRepository,
+      MetadataRepository,
+      SystemMetadataRepository,
+      TagRepository,
+    ],
+    mock: [EventRepository, StorageRepository, LoggingRepository, MediaRepository],
+  });
+  ctx.getMock(EventRepository).emit.mockResolvedValue();
+  ctx.getMock(StorageRepository).stat.mockResolvedValue({
+    size: 123_456,
+    mtime: new Date(654_321),
+    mtimeMs: 654_321,
+    birthtimeMs: 654_322,
+  } as Stats);
+  ctx.getMock(MediaRepository).probe.mockResolvedValue(videoInfoStub.videoStreamH264);
+  ctx.getMock(MediaRepository).probePackets.mockResolvedValue({
+    totalDuration: 0,
+    packetCount: 0,
+    outputFrames: 0,
+    keyframePts: [],
+    keyframeAccDuration: [],
+    keyframeOwnDuration: [],
+  });
+  return { sut, ctx };
+};
+
+const createTestVideo = async (exifData: Record<string, any>) => {
+  const { ctx } = setup();
+  const filePath = join(tmpdir(), 'test-1147.mp4');
+  await copyFile(fileURLToPath(new URL('../../../fixtures/videos/short.mp4', import.meta.url)), filePath);
+  await ctx.get(MetadataRepository).writeTags(filePath, exifData);
+  return { filePath };
+};
+
+const extractDates = async (
+  ctx: ReturnType<typeof setupWithMedia>['ctx'],
+  sut: MetadataService,
+  asset: { originalPath: string; type?: AssetType; fileCreatedAt?: Date },
+) => {
+  const { user } = await ctx.newUser();
+  const { asset: created } = await ctx.newAsset({ ...asset, ownerId: user.id });
+  await ctx.newExif({ assetId: created.id, description: '' });
+
+  await sut.handleMetadataExtraction({ id: created.id });
+
+  const exif = await ctx.database
+    .selectFrom('asset_exif')
+    .select(['dateTimeOriginal', 'timeZone'])
+    .where('assetId', '=', created.id)
+    .executeTakeFirstOrThrow();
+  const { localDateTime } = await ctx.database
+    .selectFrom('asset')
+    .select('localDateTime')
+    .where('id', '=', created.id)
+    .executeTakeFirstOrThrow();
+  return { ...exif, localDateTime };
 };
 
 beforeAll(async () => {
@@ -238,6 +314,33 @@ describe(MetadataService.name, () => {
   it('should be defined', () => {
     const { sut } = setup();
     expect(sut).toBeDefined();
+  });
+
+  describe('sidecar metadata extraction', () => {
+    it('should persist metadata read from a discovered XMP sidecar', async () => {
+      await using tempDir = await mkdtempDisposable(join(tmpdir(), 'immich-sidecar-'));
+      const { sut, ctx } = setup(undefined, { realStorage: true });
+      const originalPath = join(tempDir.path, 'photo.png');
+      await writeFile(originalPath, newRandomImage());
+      const metadata = ctx.get(MetadataRepository);
+      await metadata.writeTags(originalPath, { Rating: 1 });
+      await metadata.writeTags(`${originalPath}.xmp`, { Rating: 5, DateTimeOriginal: '2024:07:11 10:32:52+00:00' });
+      const { user } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ originalPath, ownerId: user.id });
+      await ctx.newExif({ assetId: asset.id, description: '' });
+      ctx.getMock(EventRepository).emit.mockResolvedValue();
+
+      await sut.handleSidecarCheck({ id: asset.id });
+      await sut.handleMetadataExtraction({ id: asset.id });
+
+      await expect(
+        ctx.database
+          .selectFrom('asset_exif')
+          .where('assetId', '=', asset.id)
+          .select(['rating', 'dateTimeOriginal'])
+          .executeTakeFirstOrThrow(),
+      ).resolves.toEqual({ rating: 5, dateTimeOriginal: new Date('2024-07-11T10:32:52.000Z') });
+    });
   });
 
   describe('handleMetadataExtraction', () => {
@@ -295,6 +398,91 @@ describe(MetadataService.name, () => {
       );
     });
 
+    // Issue #1147: a file that carries no zone is shown in the server's TZ, as
+    // documented, not in UTC. Runs the real exiftool so the tags it returns for
+    // these files (no date at all; a QuickTime date it only assumed was UTC)
+    // are the ones the service sees.
+    describe('server TZ fallback', () => {
+      it('should show a file with no date in its metadata in the server time zone', async () => {
+        vi.stubEnv('TZ', 'America/Port_of_Spain');
+        const { sut, ctx } = setupWithMedia();
+        const instant = new Date('2026-09-25T01:07:27.000Z');
+        ctx.getMock(StorageRepository).stat.mockResolvedValue({
+          size: 123_456,
+          mtime: instant,
+          mtimeMs: instant.valueOf(),
+          birthtimeMs: instant.valueOf(),
+        } as Stats);
+        const { filePath } = await createTestFile({});
+
+        await expect(extractDates(ctx, sut, { originalPath: filePath, fileCreatedAt: instant })).resolves.toEqual({
+          dateTimeOriginal: instant,
+          timeZone: 'America/Port_of_Spain',
+          localDateTime: new Date('2026-09-24T21:07:27.000Z'),
+        });
+      });
+
+      it('should show a video with no zone in its metadata in the server time zone', async () => {
+        vi.stubEnv('TZ', 'America/Port_of_Spain');
+        const { sut, ctx } = setupWithMedia();
+        const { filePath } = await createTestVideo({ CreateDate: '2026:09:24 20:57:57' });
+
+        await expect(extractDates(ctx, sut, { originalPath: filePath, type: AssetType.Video })).resolves.toEqual({
+          dateTimeOriginal: new Date('2026-09-24T20:57:57.000Z'),
+          timeZone: 'America/Port_of_Spain',
+          localDateTime: new Date('2026-09-24T16:57:57.000Z'),
+        });
+      });
+
+      it('should keep a video whose date says +00:00 explicitly in UTC', async () => {
+        // e.g. an iPhone video recorded in Lisbon: exiftool still reports
+        // tzSource 'defaultVideosToUTC', but this UTC came from the file.
+        vi.stubEnv('TZ', 'America/Port_of_Spain');
+        const { sut, ctx } = setupWithMedia();
+        const { filePath } = await createTestVideo({ 'Keys:CreationDate': '2026:09:24 20:57:57+00:00' });
+
+        await expect(extractDates(ctx, sut, { originalPath: filePath, type: AssetType.Video })).resolves.toEqual({
+          dateTimeOriginal: new Date('2026-09-24T20:57:57.000Z'),
+          timeZone: 'UTC',
+          localDateTime: new Date('2026-09-24T20:57:57.000Z'),
+        });
+      });
+
+      it('should show a video with no date at all in the server time zone', async () => {
+        vi.stubEnv('TZ', 'America/Port_of_Spain');
+        const { sut, ctx } = setupWithMedia();
+        const instant = new Date('2026-09-25T01:07:27.000Z');
+        ctx.getMock(StorageRepository).stat.mockResolvedValue({
+          size: 123_456,
+          mtime: instant,
+          mtimeMs: instant.valueOf(),
+          birthtimeMs: instant.valueOf(),
+        } as Stats);
+        // the fixture's QuickTime dates are all 0000:00:00 00:00:00
+        const { filePath } = await createTestVideo({});
+
+        await expect(
+          extractDates(ctx, sut, { originalPath: filePath, type: AssetType.Video, fileCreatedAt: instant }),
+        ).resolves.toEqual({
+          dateTimeOriginal: instant,
+          timeZone: 'America/Port_of_Spain',
+          localDateTime: new Date('2026-09-24T21:07:27.000Z'),
+        });
+      });
+
+      it('should keep a video with no zone in its metadata in UTC when the server runs in UTC', async () => {
+        vi.stubEnv('TZ', 'UTC');
+        const { sut, ctx } = setupWithMedia();
+        const { filePath } = await createTestVideo({ CreateDate: '2026:09:24 20:57:57' });
+
+        await expect(extractDates(ctx, sut, { originalPath: filePath, type: AssetType.Video })).resolves.toEqual({
+          dateTimeOriginal: new Date('2026-09-24T20:57:57.000Z'),
+          timeZone: 'UTC',
+          localDateTime: new Date('2026-09-24T20:57:57.000Z'),
+        });
+      });
+    });
+
     it('should handle dates far in the future', async () => {
       const { sut, ctx } = setup();
       ctx.getMock(EventRepository).emit.mockResolvedValue();
@@ -313,6 +501,59 @@ describe(MetadataService.name, () => {
           .executeTakeFirstOrThrow(),
         // note that this date is technically wrong. it does not throw though and should get the user's attention either way.
       ).resolves.toEqual({ dateTimeOriginal: new Date('4260-03-05T04:04:12.000Z') });
+    });
+
+    it('should ignore IFD1 thumbnail orientation when extracting metadata', async () => {
+      const { sut, ctx } = setup();
+      ctx.getMock(EventRepository).emit.mockResolvedValue();
+      const { filePath } = await createTestFile({ 'IFD1:Orientation#': 6 });
+      const { user } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ originalPath: filePath, ownerId: user.id });
+      await ctx.newExif({ assetId: asset.id, description: '' });
+
+      await sut.handleMetadataExtraction({ id: asset.id });
+
+      await expect(
+        ctx.database
+          .selectFrom('asset_exif')
+          .select('orientation')
+          .where('assetId', '=', asset.id)
+          .executeTakeFirstOrThrow(),
+      ).resolves.toEqual({ orientation: null });
+    });
+
+    it('should ignore IFD1 thumbnail dimensions when extracting metadata', async () => {
+      const { sut, ctx } = setup();
+      ctx.getMock(EventRepository).emit.mockResolvedValue();
+      const { filePath } = await createTestFile({ 'IFD1:ImageWidth#': 160, 'IFD1:ImageHeight#': 120 });
+      const { user } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ originalPath: filePath, ownerId: user.id });
+      await ctx.newExif({ assetId: asset.id, description: '' });
+
+      await sut.handleMetadataExtraction({ id: asset.id });
+
+      await expect(ctx.get(AssetRepository).getById(asset.id)).resolves.toEqual(
+        expect.objectContaining({ width: 1, height: 1 }),
+      );
+    });
+
+    it('should keep IFD0 orientation when extracting metadata', async () => {
+      const { sut, ctx } = setup();
+      ctx.getMock(EventRepository).emit.mockResolvedValue();
+      const { filePath } = await createTestFile({ 'IFD0:Orientation#': 6 });
+      const { user } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ originalPath: filePath, ownerId: user.id });
+      await ctx.newExif({ assetId: asset.id, description: '' });
+
+      await sut.handleMetadataExtraction({ id: asset.id });
+
+      await expect(
+        ctx.database
+          .selectFrom('asset_exif')
+          .select('orientation')
+          .where('assetId', '=', asset.id)
+          .executeTakeFirstOrThrow(),
+      ).resolves.toEqual({ orientation: '6' });
     });
 
     it('should expose imported metadata people through identity-backed people', async () => {
@@ -398,8 +639,8 @@ describe(MetadataService.name, () => {
 
       const [{ identityId }] = await ctx.database
         .selectFrom('person')
-        .select('identityId')
-        .where('id', '=', person.id)
+        .select(personIdentityId().as('identityId'))
+        .where('personGroupId', '=', person.personGroupId)
         .execute();
       const { sut: personService } = setupPersonService(ctx.database);
       const people = await personService.getAll(factory.auth({ user }), {
@@ -417,7 +658,7 @@ describe(MetadataService.name, () => {
         expect.objectContaining({
           name: 'Existing Metadata',
           numberOfAssets: 1,
-          primaryProfile: expect.objectContaining({ id: person.id, type: 'user-person' }),
+          primaryProfile: expect.objectContaining({ id: person.personGroupId, type: 'user-person' }),
         }),
       );
     });
@@ -472,7 +713,7 @@ describe(MetadataService.name, () => {
           sourceType: SourceType.Exif,
         }),
       ]);
-      expect(sharedSpaceCtx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository).queue).toHaveBeenCalledWith({
+      expect(sharedSpaceCtx.getMock(JobRepository).queue).toHaveBeenCalledWith({
         name: JobName.SharedSpacePersonDedup,
         data: { spaceId: space.id },
       });
@@ -494,10 +735,14 @@ describe(MetadataService.name, () => {
       });
       const { assetFace } = await ctx.newAssetFace({
         assetId: asset.id,
-        personId: person.id,
+        personGroupId: person.personGroupId,
         sourceType: SourceType.Exif,
       });
-      await ctx.database.updateTable('person').set({ faceAssetId: assetFace.id }).where('id', '=', person.id).execute();
+      await ctx.database
+        .updateTable('person')
+        .set({ faceAssetId: assetFace.id })
+        .where('personGroupId', '=', person.personGroupId)
+        .execute();
       const { space } = await ctx.newSharedSpace({ createdById: user.id, faceRecognitionEnabled: true });
       await ctx.newSharedSpaceMember({ spaceId: space.id, userId: user.id, role: SharedSpaceRole.Owner });
       await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: user.id });
@@ -539,7 +784,7 @@ describe(MetadataService.name, () => {
         .execute();
 
       expect(identityLinks).toEqual([{ assetFaceId: assetFace.id, source: 'backfill' }]);
-      expect(backfillCtx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository).queueAll).toHaveBeenCalledWith(
+      expect(backfillCtx.getMock(JobRepository).queueAll).toHaveBeenCalledWith(
         expect.arrayContaining([
           {
             name: JobName.SharedSpaceFaceMatchFromBackfill,
@@ -556,5 +801,24 @@ describe(MetadataService.name, () => {
         }),
       ]);
     });
+  });
+
+  it('should handle float lens models (#30492)', async () => {
+    const { sut, ctx } = setup();
+    ctx.getMock(EventRepository).emit.mockResolvedValue();
+    const { filePath } = await createTestFile({ LensModel: 1.8 });
+    const { user } = await ctx.newUser();
+    const { asset } = await ctx.newAsset({ originalPath: filePath, ownerId: user.id });
+    await ctx.newExif({ assetId: asset.id, description: '' });
+
+    await sut.handleMetadataExtraction({ id: asset.id });
+
+    await expect(
+      ctx.database
+        .selectFrom('asset_exif')
+        .where('assetId', '=', asset.id)
+        .select('lensModel')
+        .executeTakeFirstOrThrow(),
+    ).resolves.toEqual({ lensModel: '1.8' });
   });
 });

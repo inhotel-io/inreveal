@@ -1,27 +1,27 @@
 import { Kysely } from 'kysely';
-import { AssetVisibility, JobStatus, SourceType, SystemMetadataKey } from 'src/enum';
-import { AccessRepository } from 'src/repositories/access.repository';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { ConfigRepository } from 'src/repositories/config.repository';
-import { DatabaseRepository } from 'src/repositories/database.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { MachineLearningRepository } from 'src/repositories/machine-learning.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { SearchRepository } from 'src/repositories/search.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { StorageRepository } from 'src/repositories/storage.repository';
-import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
-import { DB } from 'src/schema';
-import { BaseService } from 'src/services/base.service';
-import { PersonService } from 'src/services/person.service';
-import { clearConfigCache } from 'src/utils/config';
-import { newMediumService } from 'test/medium.factory';
-import { newEmbedding } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
-import { Mocked } from 'vitest';
+import { AssetVisibility, JobStatus, SourceType, SystemMetadataKey } from 'src/enum.js';
+import { FaceSearchRepository } from 'src/gallery/repositories/face-search.repository.js';
+import { AccessRepository } from 'src/repositories/access.repository.js';
+import { AssetRepository } from 'src/repositories/asset.repository.js';
+import { ConfigRepository } from 'src/repositories/config.repository.js';
+import { DatabaseRepository } from 'src/repositories/database.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { MachineLearningRepository } from 'src/repositories/machine-learning.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { SearchRepository } from 'src/repositories/search.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { StorageRepository } from 'src/repositories/storage.repository.js';
+import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+import { DB } from 'src/schema/index.js';
+import { BaseService } from 'src/services/base.service.js';
+import { PersonService } from 'src/services/person.service.js';
+import { clearConfigCache } from 'src/utils/config.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { newEmbedding } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 // Slice 6: the two source-of-truth safety fixes.
 //   1. searchFaces must exclude soft-deleted faces (the "not a face" tombstone), so neither the suggestion
@@ -33,12 +33,12 @@ let db: Kysely<DB>;
 const setup = () => {
   const { ctx } = newMediumService(BaseService, {
     database: db,
-    real: [SearchRepository, PersonRepository, FaceIdentityRepository],
+    real: [SearchRepository, FaceSearchRepository, PersonRepository, FaceIdentityRepository],
     mock: [LoggingRepository],
   });
   return {
     ctx,
-    searchRepository: ctx.get(SearchRepository),
+    searchRepository: ctx.get(FaceSearchRepository),
     personRepository: ctx.get(PersonRepository),
     faceIdentityRepository: ctx.get(FaceIdentityRepository),
   };
@@ -58,7 +58,7 @@ const seedSearchableFace = async (
   const { asset } = await ctx.newAsset({ ownerId: input.ownerId });
   const { assetFace } = await ctx.newAssetFace({
     assetId: asset.id,
-    personId: input.personId,
+    personGroupId: input.personId,
     sourceType: SourceType.MachineLearning,
   });
   await ctx.database.insertInto('face_search').values({ faceId: assetFace.id, embedding: input.embedding }).execute();
@@ -101,11 +101,11 @@ describe('unassignFaces clears human placements', () => {
     const { asset } = await ctx.newAsset({ ownerId: user.id });
     const { assetFace } = await ctx.newAssetFace({
       assetId: asset.id,
-      personId: person.id,
+      personGroupId: person.personGroupId,
       sourceType: SourceType.MachineLearning,
     });
 
-    const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+    const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
     await faceIdentityRepository.replaceFaceIdentity({
       assetFaceId: assetFace.id,
       identityId: identity.id,
@@ -119,10 +119,10 @@ describe('unassignFaces clears human placements', () => {
     // The face is unassigned AND no longer carries a human-placement record.
     const face = await db
       .selectFrom('asset_face')
-      .select('personId')
+      .select('personGroupId')
       .where('id', '=', assetFace.id)
       .executeTakeFirstOrThrow();
-    expect(face.personId).toBeNull();
+    expect(face.personGroupId).toBeNull();
     const linkedAfter = await faceIdentityRepository.getManualLinkedFaceIds([assetFace.id]);
     expect(linkedAfter.has(assetFace.id)).toBe(false);
   });
@@ -142,10 +142,10 @@ describe('unassignFaces clears human placements', () => {
     const { asset: mlAsset } = await ctx.newAsset({ ownerId: user.id });
     const { assetFace: mlFace } = await ctx.newAssetFace({
       assetId: mlAsset.id,
-      personId: mlPerson.id,
+      personGroupId: mlPerson.personGroupId,
       sourceType: SourceType.MachineLearning,
     });
-    const mlIdentity = await faceIdentityRepository.ensurePersonIdentity(mlPerson.id);
+    const mlIdentity = await faceIdentityRepository.ensurePersonIdentity(mlPerson.personGroupId);
     await faceIdentityRepository.replaceFaceIdentity({
       assetFaceId: mlFace.id,
       identityId: mlIdentity.id,
@@ -156,10 +156,10 @@ describe('unassignFaces clears human placements', () => {
     const { asset: manualAsset } = await ctx.newAsset({ ownerId: user.id });
     const { assetFace: manualFace } = await ctx.newAssetFace({
       assetId: manualAsset.id,
-      personId: manualPerson.id,
+      personGroupId: manualPerson.personGroupId,
       sourceType: SourceType.Manual,
     });
-    const manualIdentity = await faceIdentityRepository.ensurePersonIdentity(manualPerson.id);
+    const manualIdentity = await faceIdentityRepository.ensurePersonIdentity(manualPerson.personGroupId);
     await faceIdentityRepository.replaceFaceIdentity({
       assetFaceId: manualFace.id,
       identityId: manualIdentity.id,
@@ -177,20 +177,20 @@ describe('unassignFaces clears human placements', () => {
     // The ML face is unassigned and its human-placement record is gone.
     const mlAfter = await db
       .selectFrom('asset_face')
-      .select('personId')
+      .select('personGroupId')
       .where('id', '=', mlFace.id)
       .executeTakeFirstOrThrow();
-    expect(mlAfter.personId).toBeNull();
+    expect(mlAfter.personGroupId).toBeNull();
     const mlLinkedAfter = await faceIdentityRepository.getManualLinkedFaceIds([mlFace.id]);
     expect(mlLinkedAfter.has(mlFace.id)).toBe(false);
 
     // The non-ML (Manual) face is completely untouched — still assigned, link intact.
     const manualAfter = await db
       .selectFrom('asset_face')
-      .select('personId')
+      .select('personGroupId')
       .where('id', '=', manualFace.id)
       .executeTakeFirstOrThrow();
-    expect(manualAfter.personId).toBe(manualPerson.id);
+    expect(manualAfter.personGroupId).toBe(manualPerson.personGroupId);
     const manualLinkedAfter = await faceIdentityRepository.getManualLinkedFaceIds([manualFace.id]);
     expect(manualLinkedAfter.has(manualFace.id)).toBe(true);
   });
@@ -216,14 +216,14 @@ const setupReset = () => {
     mock: [JobRepository, LoggingRepository, MachineLearningRepository, StorageRepository, SystemMetadataRepository],
   });
 
-  const jobMock = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobMock = ctx.getMock(JobRepository);
   jobMock.waitForQueueCompletion.mockResolvedValue();
   jobMock.empty.mockResolvedValue();
   jobMock.queue.mockResolvedValue();
   jobMock.queueAll.mockResolvedValue();
-  jobMock.getJobCounts.mockResolvedValue({ active: 0, waiting: 0, delayed: 0, paused: 0, completed: 0, failed: 0 });
+  jobMock.getJobCounts.mockResolvedValue({ active: 0, waiting: 0, delayed: 0, completed: 0, failed: 0 });
 
-  const metadata = ctx.getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository);
+  const metadata = ctx.getMock(SystemMetadataRepository);
   metadata.get.mockImplementation((key) => {
     if (key === SystemMetadataKey.SystemConfig) {
       return { machineLearning: { facialRecognition: { enabled: true, minFaces: 1 } } } as any;
@@ -256,14 +256,14 @@ describe('S8.8 — a forced reset leaves no fully-orphaned verdict, and rows wit
     const { asset: preOrphanAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
     const { assetFace: preOrphanFace } = await ctx.newAssetFace({
       assetId: preOrphanAsset.id,
-      personId: null,
+      personGroupId: null,
       sourceType: SourceType.MachineLearning,
     });
     await ctx.database
       .insertInto('face_person_verdict')
       .values({
         assetFaceId: preOrphanFace.id,
-        personId: null,
+        personGroupId: null,
         spacePersonId: null,
         identityId: null,
         status: 'rejected',
@@ -276,17 +276,21 @@ describe('S8.8 — a forced reset leaves no fully-orphaned verdict, and rows wit
     // Shape 2 is personId-keyed (against `doomed`), shape 3 is identityId-only, both riding the same identity
     // down to fully orphaned.
     const { person: doomed } = await ctx.newPerson({ ownerId: user.id, name: 'Doomed' });
-    const doomedIdentity = await faceIdentityRepository.ensurePersonIdentity(doomed.id);
+    const doomedIdentity = await faceIdentityRepository.ensurePersonIdentity(doomed.personGroupId);
     const { asset: doomedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
-    await ctx.newAssetFace({ assetId: doomedAsset.id, personId: doomed.id, sourceType: SourceType.MachineLearning });
+    await ctx.newAssetFace({
+      assetId: doomedAsset.id,
+      personGroupId: doomed.personGroupId,
+      sourceType: SourceType.MachineLearning,
+    });
 
     const { asset: personOnlyAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
     const { assetFace: personOnlyFace } = await ctx.newAssetFace({
       assetId: personOnlyAsset.id,
-      personId: null,
+      personGroupId: null,
       sourceType: SourceType.MachineLearning,
     });
-    await verdictRepository.markRejected(doomed.id, personOnlyFace.id, {
+    await verdictRepository.markRejected(doomed.personGroupId, personOnlyFace.id, {
       identityId: doomedIdentity.id,
       source: 'cleanup',
       actorId: user.id,
@@ -295,14 +299,14 @@ describe('S8.8 — a forced reset leaves no fully-orphaned verdict, and rows wit
     const { asset: identityOnlyAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
     const { assetFace: identityOnlyFace } = await ctx.newAssetFace({
       assetId: identityOnlyAsset.id,
-      personId: null,
+      personGroupId: null,
       sourceType: SourceType.MachineLearning,
     });
     await ctx.database
       .insertInto('face_person_verdict')
       .values({
         assetFaceId: identityOnlyFace.id,
-        personId: null,
+        personGroupId: null,
         spacePersonId: null,
         identityId: doomedIdentity.id,
         status: 'ignored',
@@ -322,7 +326,7 @@ describe('S8.8 — a forced reset leaves no fully-orphaned verdict, and rows wit
     const { asset: spaceOnlyAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
     const { assetFace: spaceOnlyFace } = await ctx.newAssetFace({
       assetId: spaceOnlyAsset.id,
-      personId: null,
+      personGroupId: null,
       sourceType: SourceType.MachineLearning,
     });
     await verdictRepository.markRejectedForSpacePerson(spacePerson.id, spaceOnlyFace.id);
@@ -332,13 +336,16 @@ describe('S8.8 — a forced reset leaves no fully-orphaned verdict, and rows wit
     // personId stays live through the whole run.
     const { person: live } = await ctx.newPerson({ ownerId: user.id, name: 'Live' });
     const { asset: liveAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
-    await ctx.newAssetFace({ assetId: liveAsset.id, personId: live.id, sourceType: SourceType.Manual });
+    await ctx.newAssetFace({ assetId: liveAsset.id, personGroupId: live.personGroupId, sourceType: SourceType.Manual });
     const { assetFace: liveTargetFace } = await ctx.newAssetFace({
       assetId: liveAsset.id,
-      personId: null,
+      personGroupId: null,
       sourceType: SourceType.MachineLearning,
     });
-    await verdictRepository.markRejected(live.id, liveTargetFace.id, { source: 'cleanup', actorId: user.id });
+    await verdictRepository.markRejected(live.personGroupId, liveTargetFace.id, {
+      source: 'cleanup',
+      actorId: user.id,
+    });
 
     // Positive controls: every one of the five rows exists before the run.
     for (const faceId of [

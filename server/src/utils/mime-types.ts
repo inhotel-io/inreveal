@@ -1,5 +1,5 @@
-import { AssetType } from 'src/enum';
-import { getFilenameExtension } from 'src/utils/file';
+import { AssetType } from 'src/enum.js';
+import { getFilenameExtension } from 'src/utils/file.js';
 
 const raw = {
   '.3fr': ['image/3fr', 'image/x-hasselblad-3fr'],
@@ -35,14 +35,15 @@ const raw = {
 };
 
 /**
- * list of supported image extensions from https://developer.mozilla.org/en-US/docs/Web/Media/Formats/Image_types excluding svg
- * @TODO share with the client
- * @see {@link web/src/lib/utils/asset-utils.ts#L329}
- **/
+list of supported image extensions from https://developer.mozilla.org/en-US/docs/Web/Media/Formats/Image_types excluding svg
+@TODO share with the client
+@see {@link web/src/lib/utils/asset-utils.ts#L329}
+*/
 const webSupportedImage = {
   '.avif': ['image/avif'],
   '.bmp': ['image/bmp'],
   '.gif': ['image/gif'],
+  '.jfif': ['image/jpeg'],
   '.jpeg': ['image/jpeg'],
   '.jpg': ['image/jpeg'],
   '.png': ['image/png', 'image/apng'],
@@ -52,7 +53,7 @@ const webSupportedImage = {
 const heif = {
   '.heic': ['image/heic'],
   '.heif': ['image/heif'],
-  '.hif': ['image/hif'],
+  '.hif': ['image/heif'],
 };
 
 const webUnsupportedImage = {
@@ -87,22 +88,18 @@ const extensionOverrides: Record<string, string> = {
   'image/jpeg': '.jpg',
 };
 
-const transparentCapableExtensions = new Set([
+const profileExtensions = new Set([
   '.avif',
-  '.bmp',
-  '.gif',
+  '.dng',
   '.heic',
   '.heif',
-  '.hif',
-  '.jxl',
+  '.jfif',
+  '.jpeg',
+  '.jpg',
   '.png',
-  '.svg',
-  '.tif',
-  '.tiff',
   '.webp',
+  '.svg',
 ]);
-
-const profileExtensions = new Set(['.avif', '.dng', '.heic', '.heif', '.jpeg', '.jpg', '.png', '.webp', '.svg']);
 const profile: Record<string, string[]> = Object.fromEntries(
   Object.entries(image).filter(([key]) => profileExtensions.has(key)),
 );
@@ -166,8 +163,6 @@ export const mimeTypes = {
   isProfile: (filename: string) => isType(filename, profile),
   isSidecar: (filename: string) => isType(filename, sidecar),
   isVideo: (filename: string) => isType(filename, video),
-  canBeTransparent: (filename: string) =>
-    transparentCapableExtensions.has(getFilenameExtension(filename).toLowerCase()),
   isRaw: (filename: string) => isType(filename, raw),
   lookup,
   /** return an extension (including a leading `.`) for a mime-type */

@@ -2,13 +2,20 @@
 
 -- FaceIdentityRepository.resolveScopedPersonTokens
 select
-  "id",
-  "identityId"
+  "personGroupId",
+  (
+    SELECT
+      "person_identity"."identityId"
+    FROM
+      "person_identity"
+    WHERE
+      "person_identity"."personGroupId" = "person"."personGroupId"
+  ) as "identityId"
 from
   "person"
 where
   "ownerId" = $1
-  and "id" in ($2)
+  and "personGroupId" in ($2)
 select
   "shared_space_person"."id",
   "shared_space_person"."identityId",
@@ -31,72 +38,6 @@ where
       and "profile_face"."isVisible" = $3
   )
 
--- FaceIdentityRepository.findClosestAccessibleIdentityForFace
-begin
-set
-  local vchordrq.probes = 1
-WITH
-  identity_matches AS (
-    SELECT
-      shared_space_person."identityId" AS "identityId",
-      shared_space_person.type,
-      MIN(face_search.embedding <=> $1)::float8 AS distance
-    FROM
-      shared_space_person
-      INNER JOIN shared_space_member ON shared_space_member."spaceId" = shared_space_person."spaceId"
-      AND shared_space_member."userId" = $2
-      AND shared_space_member."showInTimeline" = true
-      INNER JOIN shared_space_person_face ON shared_space_person_face."personId" = shared_space_person.id
-      INNER JOIN asset_face ON asset_face.id = shared_space_person_face."assetFaceId"
-      INNER JOIN asset ON asset.id = asset_face."assetId"
-      INNER JOIN face_search ON face_search."faceId" = asset_face.id
-    WHERE
-      shared_space_person."identityId" IS NOT NULL
-      AND shared_space_person.type = $3
-      AND shared_space_person."isHidden" = false
-      AND shared_space_person."identityId" <> $4
-      AND asset_face."deletedAt" IS NULL
-      AND asset_face."isVisible" = true
-      AND asset."deletedAt" IS NULL
-      AND asset."isOffline" = false
-      AND asset.visibility = $5
-      AND NOT EXISTS (
-        SELECT
-          1
-        FROM
-          person existing_person
-        WHERE
-          existing_person."ownerId" = $6
-          AND existing_person."identityId" = shared_space_person."identityId"
-      )
-      AND NOT EXISTS (
-        SELECT
-          1
-        FROM
-          shared_space_person source_space_person
-          INNER JOIN shared_space_person target_space_person ON target_space_person."spaceId" = source_space_person."spaceId"
-          AND target_space_person."identityId" = shared_space_person."identityId"
-        WHERE
-          source_space_person."identityId" = $7
-      )
-    GROUP BY
-      shared_space_person."identityId",
-      shared_space_person.type
-  )
-SELECT
-  "identityId",
-  type,
-  distance
-FROM
-  identity_matches
-WHERE
-  distance <= $8
-ORDER BY
-  distance
-LIMIT
-  2
-commit
-
 -- FaceIdentityRepository.searchAccessiblePeople
 select
   "shared_space_member"."spaceId"
@@ -117,43 +58,82 @@ WITH
       "userId" = $1
       AND "showInTimeline" = true
   ),
-  accessible_faces AS (
-    SELECT
-      face_identity_face."identityId",
-      asset_face."assetId"
+  embedded_pet_identities AS (
+    SELECT DISTINCT
+      face_identity_face."identityId"
     FROM
       face_identity_face
-      INNER JOIN asset_face ON asset_face.id = face_identity_face."assetFaceId"
-      INNER JOIN asset ON asset.id = asset_face."assetId"
-    WHERE
-      asset_face."deletedAt" IS NULL
-      AND asset_face."isVisible" = true
-      AND asset."deletedAt" IS NULL
-      AND asset."isOffline" = false
-      AND asset.visibility = $2
-      AND (asset."ownerId" = $3)
+      INNER JOIN pet_search ON pet_search."faceId" = face_identity_face."assetFaceId"
   ),
-  accessible_profiles AS (
+  candidate_profiles AS (
     SELECT
-      person."identityId",
+      (
+        SELECT
+          "person_identity"."identityId"
+        FROM
+          "person_identity"
+        WHERE
+          "person_identity"."personGroupId" = "person"."personGroupId"
+      ) AS "identityId",
       person.name,
-      person."isHidden",
       person."isFavorite",
       person."updatedAt",
-      person.id AS "profileId",
+      person."personGroupId" AS "profileId",
       0 AS "profileRank"
     FROM
       person
     WHERE
-      person."ownerId" = $4
-      AND person."identityId" IS NOT NULL
-      AND EXISTS (
+      person."ownerId" = $2
+      AND (
         SELECT
-          1
+          "person_identity"."identityId"
         FROM
-          accessible_faces
+          "person_identity"
         WHERE
-          accessible_faces."identityId" = person."identityId"
+          "person_identity"."personGroupId" = "person"."personGroupId"
+      ) IS NOT NULL
+      AND (
+        $3::boolean
+        OR person."isHidden" = false
+      )
+      AND f_unaccent ("person"."name") ILIKE f_unaccent ($4)
+      AND (
+        NOT EXISTS (
+          SELECT
+          FROM
+            "person_pet"
+          WHERE
+            "person_pet"."personGroupId" = "person"."personGroupId"
+        )
+        OR (
+          SELECT
+            "person_identity"."identityId"
+          FROM
+            "person_identity"
+          WHERE
+            "person_identity"."personGroupId" = "person"."personGroupId"
+        ) IN (
+          SELECT
+            "identityId"
+          FROM
+            embedded_pet_identities
+        )
+        OR EXISTS (
+          SELECT
+            1
+          FROM
+            face_identity_face AS embedded_face
+            INNER JOIN face_search ON face_search."faceId" = embedded_face."assetFaceId"
+          WHERE
+            embedded_face."identityId" = (
+              SELECT
+                "person_identity"."identityId"
+              FROM
+                "person_identity"
+              WHERE
+                "person_identity"."personGroupId" = "person"."personGroupId"
+            )
+        )
       )
     UNION ALL
     SELECT
@@ -163,8 +143,26 @@ WITH
         shared_space_person.name,
         ''
       ) AS name,
-      shared_space_person."isHidden",
-      NULL::boolean AS "isFavorite",
+      COALESCE(
+        (
+          SELECT
+            "fav_person"."isFavorite"
+          FROM
+            "person_identity" AS "fav_link"
+            INNER JOIN "person" AS "fav_person" ON "fav_person"."personGroupId" = "fav_link"."personGroupId"
+          WHERE
+            "fav_link"."identityId" = "shared_space_person"."identityId"
+            AND "fav_person"."ownerId" = $5
+        ),
+        EXISTS (
+          SELECT
+          FROM
+            "face_identity_favorite" AS "fav_row"
+          WHERE
+            "fav_row"."userId" = $6
+            AND "fav_row"."identityId" = "shared_space_person"."identityId"
+        )
+      ) AS "isFavorite",
       shared_space_person."updatedAt",
       shared_space_person.id AS "profileId",
       CASE
@@ -175,9 +173,20 @@ WITH
       shared_space_person
       INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_person."spaceId"
       LEFT JOIN shared_space_person_alias ON shared_space_person_alias."personId" = shared_space_person.id
-      AND shared_space_person_alias."userId" = $5
+      AND shared_space_person_alias."userId" = $7
     WHERE
       shared_space_person."identityId" IS NOT NULL
+      AND (
+        $8::boolean
+        OR shared_space_person."isHidden" = false
+      )
+      AND f_unaccent (
+        COALESCE(
+          NULLIF(shared_space_person_alias.alias, ''),
+          shared_space_person.name,
+          ''
+        )
+      ) ILIKE f_unaccent ($9)
       AND EXISTS (
         SELECT
           1
@@ -189,54 +198,31 @@ WITH
           AND profile_face."deletedAt" IS NULL
           AND profile_face."isVisible" = true
       )
-      AND EXISTS (
-        SELECT
-          1
-        FROM
-          accessible_faces
-        WHERE
-          accessible_faces."identityId" = shared_space_person."identityId"
-      )
-  ),
-  eligible_profiles AS (
-    SELECT
-      *
-    FROM
-      accessible_profiles
-    WHERE
-      (
-        $6::boolean
-        OR "isHidden" = false
-      )
       AND (
-        $7 = ''
-        OR name ILIKE $8
+        shared_space_person.type <> 'pet'
+        OR shared_space_person."identityId" IN (
+          SELECT
+            "identityId"
+          FROM
+            embedded_pet_identities
+        )
+        OR EXISTS (
+          SELECT
+            1
+          FROM
+            face_identity_face AS embedded_face
+            INNER JOIN face_search ON face_search."faceId" = embedded_face."assetFaceId"
+          WHERE
+            embedded_face."identityId" = "shared_space_person"."identityId"
+        )
       )
-  ),
-  identity_counts AS (
-    SELECT
-      accessible_faces."identityId",
-      COUNT(DISTINCT accessible_faces."assetId") AS "visibleAssetCount"
-    FROM
-      accessible_faces
-    WHERE
-      EXISTS (
-        SELECT
-          1
-        FROM
-          eligible_profiles
-        WHERE
-          eligible_profiles."identityId" = accessible_faces."identityId"
-      )
-    GROUP BY
-      accessible_faces."identityId"
   ),
   best_profiles AS (
     SELECT DISTINCT
       ON ("identityId") "identityId",
       name
     FROM
-      eligible_profiles
+      candidate_profiles
     ORDER BY
       "identityId",
       NULLIF(BTRIM(name), '') IS NULL,
@@ -250,51 +236,80 @@ WITH
       "identityId",
       bool_or(COALESCE("isFavorite", false)) AS "isFavorite"
     FROM
-      eligible_profiles
+      candidate_profiles
     GROUP BY
       "identityId"
   ),
+  ordered_identities AS (
+    SELECT
+      best_profiles."identityId",
+      COALESCE(identity_favorites."isFavorite", false) AS "isFavorite",
+      lower(NULLIF(BTRIM(best_profiles.name), '')) AS "sortName"
+    FROM
+      best_profiles
+      INNER JOIN identity_favorites ON identity_favorites."identityId" = best_profiles."identityId"
+    ORDER BY
+      "isFavorite" DESC,
+      "sortName" ASC NULLS LAST,
+      "identityId"
+    OFFSET
+      0
+  ),
   page_rows AS (
     SELECT
-      identity_counts."identityId",
-      identity_counts."visibleAssetCount",
-      ROW_NUMBER() OVER (
-        ORDER BY
-          COALESCE(identity_favorites."isFavorite", false) DESC,
-          NULLIF(BTRIM(best_profiles.name), '') IS NULL,
-          lower(NULLIF(BTRIM(best_profiles.name), '')) ASC NULLS LAST,
-          CASE
-            WHEN NULLIF(BTRIM(best_profiles.name), '') IS NULL THEN identity_counts."visibleAssetCount"
-          END DESC NULLS LAST,
-          identity_counts."identityId"
-      ) AS ord
+      ordered_identities.*
     FROM
-      identity_counts
-      INNER JOIN best_profiles ON best_profiles."identityId" = identity_counts."identityId"
-      INNER JOIN identity_favorites ON identity_favorites."identityId" = identity_counts."identityId"
+      ordered_identities
     WHERE
-      NULLIF(BTRIM(best_profiles.name), '') IS NOT NULL
-      OR identity_counts."visibleAssetCount" >= $9
+      EXISTS (
+        SELECT
+          1
+        FROM
+          face_identity_face
+          INNER JOIN asset_face ON asset_face.id = face_identity_face."assetFaceId"
+          INNER JOIN asset ON asset.id = asset_face."assetId"
+        WHERE
+          face_identity_face."identityId" = "ordered_identities"."identityId"
+          AND asset_face."deletedAt" IS NULL
+          AND asset_face."isVisible" = true
+          AND asset."deletedAt" IS NULL
+          AND asset."isOffline" = false
+          AND asset.visibility = $10
+          AND (asset."ownerId" = $11)
+      )
     ORDER BY
-      COALESCE(identity_favorites."isFavorite", false) DESC,
-      NULLIF(BTRIM(best_profiles.name), '') IS NULL,
-      lower(NULLIF(BTRIM(best_profiles.name), '')) ASC NULLS LAST,
-      CASE
-        WHEN NULLIF(BTRIM(best_profiles.name), '') IS NULL THEN identity_counts."visibleAssetCount"
-      END DESC NULLS LAST,
-      identity_counts."identityId"
+      "isFavorite" DESC,
+      "sortName" ASC NULLS LAST,
+      "identityId"
     LIMIT
-      $10
+      $12
     OFFSET
-      $11
+      $13
   )
 SELECT
   page_rows."identityId",
-  page_rows."visibleAssetCount"
+  (
+    SELECT
+      COUNT(DISTINCT asset_face."assetId")
+    FROM
+      face_identity_face
+      INNER JOIN asset_face ON asset_face.id = face_identity_face."assetFaceId"
+      INNER JOIN asset ON asset.id = asset_face."assetId"
+    WHERE
+      face_identity_face."identityId" = "page_rows"."identityId"
+      AND asset_face."deletedAt" IS NULL
+      AND asset_face."isVisible" = true
+      AND asset."deletedAt" IS NULL
+      AND asset."isOffline" = false
+      AND asset.visibility = $14
+      AND (asset."ownerId" = $15)
+  ) AS "visibleAssetCount"
 FROM
   page_rows
 ORDER BY
-  page_rows.ord
+  page_rows."isFavorite" DESC,
+  page_rows."sortName" ASC NULLS LAST,
+  page_rows."identityId"
 
 -- FaceIdentityRepository.getAccessiblePersonFilterSuggestions
 select
@@ -332,27 +347,120 @@ WITH
       AND asset.visibility = $2
       AND (asset."ownerId" = $3)
   ),
+  embedded_pet_identities AS (
+    SELECT DISTINCT
+      face_identity_face."identityId"
+    FROM
+      face_identity_face
+      INNER JOIN pet_search ON pet_search."faceId" = face_identity_face."assetFaceId"
+  ),
   accessible_profiles AS (
     SELECT
-      person."identityId",
+      (
+        SELECT
+          "person_identity"."identityId"
+        FROM
+          "person_identity"
+        WHERE
+          "person_identity"."personGroupId" = "person"."personGroupId"
+      ) AS "identityId",
       person.name,
       person."isHidden",
       person."isFavorite",
       person."updatedAt",
-      person.id AS "profileId",
+      person."personGroupId" AS "profileId",
+      (
+        CASE
+          WHEN EXISTS (
+            SELECT
+            FROM
+              "person_pet"
+            WHERE
+              "person_pet"."personGroupId" = "person"."personGroupId"
+          ) THEN 'pet'
+          ELSE 'person'
+        END
+      ) AS type,
       0 AS "profileRank"
     FROM
       person
     WHERE
       person."ownerId" = $4
-      AND person."identityId" IS NOT NULL
+      AND (
+        SELECT
+          "person_identity"."identityId"
+        FROM
+          "person_identity"
+        WHERE
+          "person_identity"."personGroupId" = "person"."personGroupId"
+      ) IS NOT NULL
       AND EXISTS (
         SELECT
           1
         FROM
           accessible_faces
         WHERE
-          accessible_faces."identityId" = person."identityId"
+          accessible_faces."identityId" = (
+            SELECT
+              "person_identity"."identityId"
+            FROM
+              "person_identity"
+            WHERE
+              "person_identity"."personGroupId" = "person"."personGroupId"
+          )
+      )
+      AND (
+        $5 = ''
+        OR (
+          CASE
+            WHEN EXISTS (
+              SELECT
+              FROM
+                "person_pet"
+              WHERE
+                "person_pet"."personGroupId" = "person"."personGroupId"
+            ) THEN 'pet'
+            ELSE 'person'
+          END
+        ) = $6
+      )
+      AND (
+        NOT EXISTS (
+          SELECT
+          FROM
+            "person_pet"
+          WHERE
+            "person_pet"."personGroupId" = "person"."personGroupId"
+        )
+        OR (
+          SELECT
+            "person_identity"."identityId"
+          FROM
+            "person_identity"
+          WHERE
+            "person_identity"."personGroupId" = "person"."personGroupId"
+        ) IN (
+          SELECT
+            "identityId"
+          FROM
+            embedded_pet_identities
+        )
+        OR EXISTS (
+          SELECT
+            1
+          FROM
+            face_identity_face AS embedded_face
+            INNER JOIN face_search ON face_search."faceId" = embedded_face."assetFaceId"
+          WHERE
+            embedded_face."identityId" = (
+              SELECT
+                "person_identity"."identityId"
+              FROM
+                "person_identity"
+              WHERE
+                "person_identity"."personGroupId" = "person"."personGroupId"
+            )
+        )
       )
     UNION ALL
     SELECT
@@ -363,9 +471,29 @@ WITH
         ''
       ) AS name,
       shared_space_person."isHidden",
-      NULL::boolean AS "isFavorite",
+      COALESCE(
+        (
+          SELECT
+            "fav_person"."isFavorite"
+          FROM
+            "person_identity" AS "fav_link"
+            INNER JOIN "person" AS "fav_person" ON "fav_person"."personGroupId" = "fav_link"."personGroupId"
+          WHERE
+            "fav_link"."identityId" = "shared_space_person"."identityId"
+            AND "fav_person"."ownerId" = $7
+        ),
+        EXISTS (
+          SELECT
+          FROM
+            "face_identity_favorite" AS "fav_row"
+          WHERE
+            "fav_row"."userId" = $8
+            AND "fav_row"."identityId" = "shared_space_person"."identityId"
+        )
+      ) AS "isFavorite",
       shared_space_person."updatedAt",
       shared_space_person.id AS "profileId",
+      shared_space_person.type,
       CASE
         WHEN NULLIF(shared_space_person_alias.alias, '') IS NULL THEN 2
         ELSE 1
@@ -374,7 +502,7 @@ WITH
       shared_space_person
       INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_person."spaceId"
       LEFT JOIN shared_space_person_alias ON shared_space_person_alias."personId" = shared_space_person.id
-      AND shared_space_person_alias."userId" = $5
+      AND shared_space_person_alias."userId" = $9
     WHERE
       shared_space_person."identityId" IS NOT NULL
       AND EXISTS (
@@ -396,6 +524,28 @@ WITH
         WHERE
           accessible_faces."identityId" = shared_space_person."identityId"
       )
+      AND (
+        $10 = ''
+        OR shared_space_person.type = $11
+      )
+      AND (
+        shared_space_person.type <> 'pet'
+        OR shared_space_person."identityId" IN (
+          SELECT
+            "identityId"
+          FROM
+            embedded_pet_identities
+        )
+        OR EXISTS (
+          SELECT
+            1
+          FROM
+            face_identity_face AS embedded_face
+            INNER JOIN face_search ON face_search."faceId" = embedded_face."assetFaceId"
+          WHERE
+            embedded_face."identityId" = "shared_space_person"."identityId"
+        )
+      )
   ),
   eligible_profiles AS (
     SELECT
@@ -404,13 +554,25 @@ WITH
       accessible_profiles
     WHERE
       (
-        $6::boolean
+        $12::boolean
         OR "isHidden" = false
       )
       AND (
-        $7 = ''
-        OR name ILIKE $8
+        $13 = ''
+        OR f_unaccent ("name") ILIKE f_unaccent ($14)
       )
+  ),
+  -- Pets are exempt from the minimumFaceCount gate below: pet clustering already applied its
+  -- own petRecognition.minFaces, and re-applying a human-tuned threshold hides exactly the
+  -- single-photo pets that setting exists to surface.
+  identity_types AS (
+    SELECT
+      "identityId",
+      bool_or(type = 'pet') AS "isPet"
+    FROM
+      eligible_profiles
+    GROUP BY
+      "identityId"
   ),
   identity_counts AS (
     SELECT
@@ -471,9 +633,14 @@ WITH
       identity_counts
       INNER JOIN best_profiles ON best_profiles."identityId" = identity_counts."identityId"
       INNER JOIN identity_favorites ON identity_favorites."identityId" = identity_counts."identityId"
+      INNER JOIN identity_types ON identity_types."identityId" = identity_counts."identityId"
     WHERE
       NULLIF(BTRIM(best_profiles.name), '') IS NOT NULL
-      OR identity_counts."visibleAssetCount" >= $9
+      OR (
+        $15 = 'pet'
+        AND identity_types."isPet"
+      )
+      OR identity_counts."visibleAssetCount" >= $16
     ORDER BY
       COALESCE(identity_favorites."isFavorite", false) DESC,
       NULLIF(BTRIM(best_profiles.name), '') IS NULL,
@@ -483,9 +650,9 @@ WITH
       END DESC NULLS LAST,
       identity_counts."identityId"
     LIMIT
-      $10
+      $17
     OFFSET
-      $11
+      $18
   )
 SELECT
   page_rows."identityId",
@@ -549,21 +716,54 @@ WITH
   ),
   accessible_profiles AS (
     SELECT
-      person."identityId",
+      (
+        SELECT
+          "person_identity"."identityId"
+        FROM
+          "person_identity"
+        WHERE
+          "person_identity"."personGroupId" = "person"."personGroupId"
+      ) AS "identityId",
       person."isHidden",
-      person.name
+      person.name,
+      (
+        CASE
+          WHEN EXISTS (
+            SELECT
+            FROM
+              "person_pet"
+            WHERE
+              "person_pet"."personGroupId" = "person"."personGroupId"
+          ) THEN 'pet'
+          ELSE 'person'
+        END
+      ) AS type
     FROM
       person
     WHERE
       person."ownerId" = $5
-      AND person."identityId" IS NOT NULL
+      AND (
+        SELECT
+          "person_identity"."identityId"
+        FROM
+          "person_identity"
+        WHERE
+          "person_identity"."personGroupId" = "person"."personGroupId"
+      ) IS NOT NULL
       AND EXISTS (
         SELECT
           1
         FROM
           accessible_faces
         WHERE
-          accessible_faces."identityId" = person."identityId"
+          accessible_faces."identityId" = (
+            SELECT
+              "person_identity"."identityId"
+            FROM
+              "person_identity"
+            WHERE
+              "person_identity"."personGroupId" = "person"."personGroupId"
+          )
       )
     UNION ALL
     SELECT
@@ -573,7 +773,8 @@ WITH
         NULLIF(shared_space_person_alias.alias, ''),
         shared_space_person.name,
         ''
-      ) AS name
+      ) AS name,
+      shared_space_person.type
     FROM
       shared_space_person
       INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_person."spaceId"
@@ -605,7 +806,8 @@ WITH
     SELECT
       "identityId",
       bool_or("isHidden" = false) AS "hasVisibleProfile",
-      bool_or(NULLIF(name, '') IS NOT NULL) AS "hasNamedProfile"
+      bool_or(NULLIF(name, '') IS NOT NULL) AS "hasNamedProfile",
+      bool_or(type = 'pet') AS "hasPetProfile"
     FROM
       accessible_profiles
     GROUP BY
@@ -699,21 +901,54 @@ WITH
   ),
   accessible_profiles AS (
     SELECT
-      person."identityId",
+      (
+        SELECT
+          "person_identity"."identityId"
+        FROM
+          "person_identity"
+        WHERE
+          "person_identity"."personGroupId" = "person"."personGroupId"
+      ) AS "identityId",
       person."isHidden",
-      person.name
+      person.name,
+      (
+        CASE
+          WHEN EXISTS (
+            SELECT
+            FROM
+              "person_pet"
+            WHERE
+              "person_pet"."personGroupId" = "person"."personGroupId"
+          ) THEN 'pet'
+          ELSE 'person'
+        END
+      ) AS type
     FROM
       person
     WHERE
       person."ownerId" = $5
-      AND person."identityId" IS NOT NULL
+      AND (
+        SELECT
+          "person_identity"."identityId"
+        FROM
+          "person_identity"
+        WHERE
+          "person_identity"."personGroupId" = "person"."personGroupId"
+      ) IS NOT NULL
       AND EXISTS (
         SELECT
           1
         FROM
           accessible_faces
         WHERE
-          accessible_faces."identityId" = person."identityId"
+          accessible_faces."identityId" = (
+            SELECT
+              "person_identity"."identityId"
+            FROM
+              "person_identity"
+            WHERE
+              "person_identity"."personGroupId" = "person"."personGroupId"
+          )
       )
     UNION ALL
     SELECT
@@ -723,7 +958,8 @@ WITH
         NULLIF(shared_space_person_alias.alias, ''),
         shared_space_person.name,
         ''
-      ) AS name
+      ) AS name,
+      shared_space_person.type
     FROM
       shared_space_person
       INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_person."spaceId"
@@ -757,6 +993,7 @@ WITH
       bool_or("isHidden" = false) AS "hasVisibleProfile",
       bool_or("isHidden" = true) AS "hasHiddenProfile",
       bool_or(NULLIF(BTRIM(name), '') IS NOT NULL) AS "hasNamedProfile",
+      bool_or(type = 'pet') AS "hasPetProfile",
       bool_or(
         "isHidden" = false
         AND NULLIF(BTRIM(name), '') IS NOT NULL
@@ -917,6 +1154,496 @@ WHERE
 LIMIT
   1
 
+-- FaceIdentityRepository.carryManualLinks
+update "person_identity"
+set
+  "manualLinkAt" = least(
+    "person_identity"."manualLinkAt",
+    (
+      (
+        select
+          min("source"."manualLinkAt") as "stamp"
+        from
+          "person_identity" as "source"
+        where
+          "source"."personGroupId" in ($1)
+      )
+    )
+  )
+where
+  "person_identity"."personGroupId" = $2
+
+-- FaceIdentityRepository.markManualLinks
+update "person_identity"
+set
+  "manualLinkAt" = now()
+where
+  "personGroupId" in ($1)
+
+-- FaceIdentityRepository.getCrossOwnerRepairCandidates
+select
+  "person_identity"."personGroupId",
+  "person_identity"."ownerId",
+  "person_identity"."identityId"
+from
+  "person_identity"
+where
+  "person_identity"."manualLinkAt" is null
+  and (
+    exists (
+      select
+        1 as "one"
+      from
+        "person_identity" as "other"
+      where
+        "other"."identityId" = "person_identity"."identityId"
+        and "other"."ownerId" != "person_identity"."ownerId"
+    )
+    or exists (
+      select
+        1 as "one"
+      from
+        "shared_space_person"
+      where
+        "shared_space_person"."identityId" = "person_identity"."identityId"
+    )
+  )
+  and not exists (
+    select
+      1 as "one"
+    from
+      "asset_face"
+      inner join "asset" on "asset"."id" = "asset_face"."assetId"
+      inner join "shared_space_person" on "shared_space_person"."identityId" = "person_identity"."identityId"
+    where
+      "asset"."ownerId" = "person_identity"."ownerId"
+      and "asset_face"."deletedAt" is null
+      and "asset"."deletedAt" is null
+      and "asset"."visibility" in ($1, $2)
+      and (
+        exists (
+          select
+            1 as "exists"
+          from
+            "shared_space_asset"
+          where
+            "shared_space_asset"."assetId" = "asset"."id"
+            and "shared_space_asset"."spaceId" = "shared_space_person"."spaceId"
+        )
+        or exists (
+          select
+            1 as "exists"
+          from
+            "shared_space_library"
+          where
+            "shared_space_library"."libraryId" = "asset"."libraryId"
+            and "shared_space_library"."spaceId" = "shared_space_person"."spaceId"
+        )
+        or (
+          exists (
+            select
+              1 as "exists"
+            from
+              "shared_space_album"
+              inner join "album_asset" on "album_asset"."albumId" = "shared_space_album"."albumId"
+              inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+              and "linked_album"."deletedAt" is null
+            where
+              "album_asset"."assetId" = "asset"."id"
+              and "shared_space_album"."spaceId" = "shared_space_person"."spaceId"
+          )
+          or exists (
+            select
+              1 as "exists"
+            from
+              "shared_space_album"
+              inner join "album_space_asset" on "album_space_asset"."albumId" = "shared_space_album"."albumId"
+              and "album_space_asset"."spaceId" = "shared_space_album"."spaceId"
+              inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+              and "linked_album"."deletedAt" is null
+            where
+              "album_space_asset"."assetId" = "asset"."id"
+              and "shared_space_album"."spaceId" = "shared_space_person"."spaceId"
+          )
+        )
+      )
+      and "asset_face"."personGroupId" = "person_identity"."personGroupId"
+  )
+  and not exists (
+    select
+      1 as "one"
+    from
+      "asset_face"
+      inner join "asset" on "asset"."id" = "asset_face"."assetId"
+      inner join "shared_space_person" on "shared_space_person"."identityId" = "person_identity"."identityId"
+      inner join "face_identity_face" on "face_identity_face"."assetFaceId" = "asset_face"."id"
+    where
+      "asset"."ownerId" = "person_identity"."ownerId"
+      and "asset_face"."deletedAt" is null
+      and "asset"."deletedAt" is null
+      and "asset"."visibility" in ($3, $4)
+      and (
+        exists (
+          select
+            1 as "exists"
+          from
+            "shared_space_asset"
+          where
+            "shared_space_asset"."assetId" = "asset"."id"
+            and "shared_space_asset"."spaceId" = "shared_space_person"."spaceId"
+        )
+        or exists (
+          select
+            1 as "exists"
+          from
+            "shared_space_library"
+          where
+            "shared_space_library"."libraryId" = "asset"."libraryId"
+            and "shared_space_library"."spaceId" = "shared_space_person"."spaceId"
+        )
+        or (
+          exists (
+            select
+              1 as "exists"
+            from
+              "shared_space_album"
+              inner join "album_asset" on "album_asset"."albumId" = "shared_space_album"."albumId"
+              inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+              and "linked_album"."deletedAt" is null
+            where
+              "album_asset"."assetId" = "asset"."id"
+              and "shared_space_album"."spaceId" = "shared_space_person"."spaceId"
+          )
+          or exists (
+            select
+              1 as "exists"
+            from
+              "shared_space_album"
+              inner join "album_space_asset" on "album_space_asset"."albumId" = "shared_space_album"."albumId"
+              and "album_space_asset"."spaceId" = "shared_space_album"."spaceId"
+              inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+              and "linked_album"."deletedAt" is null
+            where
+              "album_space_asset"."assetId" = "asset"."id"
+              and "shared_space_album"."spaceId" = "shared_space_person"."spaceId"
+          )
+        )
+      )
+      and "face_identity_face"."identityId" = "person_identity"."identityId"
+  )
+  and "person_identity"."personGroupId" > $5
+order by
+  "person_identity"."personGroupId"
+limit
+  $6
+
+-- FaceIdentityRepository.detachCrossOwnerCandidate
+begin
+select
+  pg_advisory_xact_lock(hashtext ('identity-merge-propagation'))
+select
+  "person_identity"."personGroupId"
+from
+  "person_identity"
+where
+  "person_identity"."manualLinkAt" is null
+  and (
+    exists (
+      select
+        1 as "one"
+      from
+        "person_identity" as "other"
+      where
+        "other"."identityId" = "person_identity"."identityId"
+        and "other"."ownerId" != "person_identity"."ownerId"
+    )
+    or exists (
+      select
+        1 as "one"
+      from
+        "shared_space_person"
+      where
+        "shared_space_person"."identityId" = "person_identity"."identityId"
+    )
+  )
+  and not exists (
+    select
+      1 as "one"
+    from
+      "asset_face"
+      inner join "asset" on "asset"."id" = "asset_face"."assetId"
+      inner join "shared_space_person" on "shared_space_person"."identityId" = "person_identity"."identityId"
+    where
+      "asset"."ownerId" = "person_identity"."ownerId"
+      and "asset_face"."deletedAt" is null
+      and "asset"."deletedAt" is null
+      and "asset"."visibility" in ($1, $2)
+      and (
+        exists (
+          select
+            1 as "exists"
+          from
+            "shared_space_asset"
+          where
+            "shared_space_asset"."assetId" = "asset"."id"
+            and "shared_space_asset"."spaceId" = "shared_space_person"."spaceId"
+        )
+        or exists (
+          select
+            1 as "exists"
+          from
+            "shared_space_library"
+          where
+            "shared_space_library"."libraryId" = "asset"."libraryId"
+            and "shared_space_library"."spaceId" = "shared_space_person"."spaceId"
+        )
+        or (
+          exists (
+            select
+              1 as "exists"
+            from
+              "shared_space_album"
+              inner join "album_asset" on "album_asset"."albumId" = "shared_space_album"."albumId"
+              inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+              and "linked_album"."deletedAt" is null
+            where
+              "album_asset"."assetId" = "asset"."id"
+              and "shared_space_album"."spaceId" = "shared_space_person"."spaceId"
+          )
+          or exists (
+            select
+              1 as "exists"
+            from
+              "shared_space_album"
+              inner join "album_space_asset" on "album_space_asset"."albumId" = "shared_space_album"."albumId"
+              and "album_space_asset"."spaceId" = "shared_space_album"."spaceId"
+              inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+              and "linked_album"."deletedAt" is null
+            where
+              "album_space_asset"."assetId" = "asset"."id"
+              and "shared_space_album"."spaceId" = "shared_space_person"."spaceId"
+          )
+        )
+      )
+      and "asset_face"."personGroupId" = "person_identity"."personGroupId"
+  )
+  and not exists (
+    select
+      1 as "one"
+    from
+      "asset_face"
+      inner join "asset" on "asset"."id" = "asset_face"."assetId"
+      inner join "shared_space_person" on "shared_space_person"."identityId" = "person_identity"."identityId"
+      inner join "face_identity_face" on "face_identity_face"."assetFaceId" = "asset_face"."id"
+    where
+      "asset"."ownerId" = "person_identity"."ownerId"
+      and "asset_face"."deletedAt" is null
+      and "asset"."deletedAt" is null
+      and "asset"."visibility" in ($3, $4)
+      and (
+        exists (
+          select
+            1 as "exists"
+          from
+            "shared_space_asset"
+          where
+            "shared_space_asset"."assetId" = "asset"."id"
+            and "shared_space_asset"."spaceId" = "shared_space_person"."spaceId"
+        )
+        or exists (
+          select
+            1 as "exists"
+          from
+            "shared_space_library"
+          where
+            "shared_space_library"."libraryId" = "asset"."libraryId"
+            and "shared_space_library"."spaceId" = "shared_space_person"."spaceId"
+        )
+        or (
+          exists (
+            select
+              1 as "exists"
+            from
+              "shared_space_album"
+              inner join "album_asset" on "album_asset"."albumId" = "shared_space_album"."albumId"
+              inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+              and "linked_album"."deletedAt" is null
+            where
+              "album_asset"."assetId" = "asset"."id"
+              and "shared_space_album"."spaceId" = "shared_space_person"."spaceId"
+          )
+          or exists (
+            select
+              1 as "exists"
+            from
+              "shared_space_album"
+              inner join "album_space_asset" on "album_space_asset"."albumId" = "shared_space_album"."albumId"
+              and "album_space_asset"."spaceId" = "shared_space_album"."spaceId"
+              inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+              and "linked_album"."deletedAt" is null
+            where
+              "album_space_asset"."assetId" = "asset"."id"
+              and "shared_space_album"."spaceId" = "shared_space_person"."spaceId"
+          )
+        )
+      )
+      and "face_identity_face"."identityId" = "person_identity"."identityId"
+  )
+  and "person_identity"."personGroupId" = $5
+commit
+
+-- FaceIdentityRepository.hasCrossOwnerRepairWork
+select
+  "person_identity"."personGroupId"
+from
+  "person_identity"
+where
+  "person_identity"."manualLinkAt" is null
+  and (
+    exists (
+      select
+        1 as "one"
+      from
+        "person_identity" as "other"
+      where
+        "other"."identityId" = "person_identity"."identityId"
+        and "other"."ownerId" != "person_identity"."ownerId"
+    )
+    or exists (
+      select
+        1 as "one"
+      from
+        "shared_space_person"
+      where
+        "shared_space_person"."identityId" = "person_identity"."identityId"
+    )
+  )
+  and not exists (
+    select
+      1 as "one"
+    from
+      "asset_face"
+      inner join "asset" on "asset"."id" = "asset_face"."assetId"
+      inner join "shared_space_person" on "shared_space_person"."identityId" = "person_identity"."identityId"
+    where
+      "asset"."ownerId" = "person_identity"."ownerId"
+      and "asset_face"."deletedAt" is null
+      and "asset"."deletedAt" is null
+      and "asset"."visibility" in ($1, $2)
+      and (
+        exists (
+          select
+            1 as "exists"
+          from
+            "shared_space_asset"
+          where
+            "shared_space_asset"."assetId" = "asset"."id"
+            and "shared_space_asset"."spaceId" = "shared_space_person"."spaceId"
+        )
+        or exists (
+          select
+            1 as "exists"
+          from
+            "shared_space_library"
+          where
+            "shared_space_library"."libraryId" = "asset"."libraryId"
+            and "shared_space_library"."spaceId" = "shared_space_person"."spaceId"
+        )
+        or (
+          exists (
+            select
+              1 as "exists"
+            from
+              "shared_space_album"
+              inner join "album_asset" on "album_asset"."albumId" = "shared_space_album"."albumId"
+              inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+              and "linked_album"."deletedAt" is null
+            where
+              "album_asset"."assetId" = "asset"."id"
+              and "shared_space_album"."spaceId" = "shared_space_person"."spaceId"
+          )
+          or exists (
+            select
+              1 as "exists"
+            from
+              "shared_space_album"
+              inner join "album_space_asset" on "album_space_asset"."albumId" = "shared_space_album"."albumId"
+              and "album_space_asset"."spaceId" = "shared_space_album"."spaceId"
+              inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+              and "linked_album"."deletedAt" is null
+            where
+              "album_space_asset"."assetId" = "asset"."id"
+              and "shared_space_album"."spaceId" = "shared_space_person"."spaceId"
+          )
+        )
+      )
+      and "asset_face"."personGroupId" = "person_identity"."personGroupId"
+  )
+  and not exists (
+    select
+      1 as "one"
+    from
+      "asset_face"
+      inner join "asset" on "asset"."id" = "asset_face"."assetId"
+      inner join "shared_space_person" on "shared_space_person"."identityId" = "person_identity"."identityId"
+      inner join "face_identity_face" on "face_identity_face"."assetFaceId" = "asset_face"."id"
+    where
+      "asset"."ownerId" = "person_identity"."ownerId"
+      and "asset_face"."deletedAt" is null
+      and "asset"."deletedAt" is null
+      and "asset"."visibility" in ($3, $4)
+      and (
+        exists (
+          select
+            1 as "exists"
+          from
+            "shared_space_asset"
+          where
+            "shared_space_asset"."assetId" = "asset"."id"
+            and "shared_space_asset"."spaceId" = "shared_space_person"."spaceId"
+        )
+        or exists (
+          select
+            1 as "exists"
+          from
+            "shared_space_library"
+          where
+            "shared_space_library"."libraryId" = "asset"."libraryId"
+            and "shared_space_library"."spaceId" = "shared_space_person"."spaceId"
+        )
+        or (
+          exists (
+            select
+              1 as "exists"
+            from
+              "shared_space_album"
+              inner join "album_asset" on "album_asset"."albumId" = "shared_space_album"."albumId"
+              inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+              and "linked_album"."deletedAt" is null
+            where
+              "album_asset"."assetId" = "asset"."id"
+              and "shared_space_album"."spaceId" = "shared_space_person"."spaceId"
+          )
+          or exists (
+            select
+              1 as "exists"
+            from
+              "shared_space_album"
+              inner join "album_space_asset" on "album_space_asset"."albumId" = "shared_space_album"."albumId"
+              and "album_space_asset"."spaceId" = "shared_space_album"."spaceId"
+              inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+              and "linked_album"."deletedAt" is null
+            where
+              "album_space_asset"."assetId" = "asset"."id"
+              and "shared_space_album"."spaceId" = "shared_space_person"."spaceId"
+          )
+        )
+      )
+      and "face_identity_face"."identityId" = "person_identity"."identityId"
+  )
+limit
+  $5
+
 -- FaceIdentityRepository.getAccessiblePeopleIdentityPage
 WITH
   timeline_spaces AS (
@@ -944,76 +1671,164 @@ WITH
       AND asset.visibility = $2
       AND (
         asset."ownerId" = $3
-        OR EXISTS (
+        OR asset.id IN (
           SELECT
-            1
-          FROM
-            shared_space_asset
-            INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_asset."spaceId"
-          WHERE
-            shared_space_asset."assetId" = asset.id
-        )
-        OR EXISTS (
-          SELECT
-            1
-          FROM
-            shared_space_library
-            INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_library."spaceId"
-          WHERE
-            shared_space_library."libraryId" = asset."libraryId"
-        )
-        OR (
-          EXISTS (
-            SELECT
-              1
-            FROM
-              shared_space_album
-              INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_album."spaceId"
-              INNER JOIN album ON album.id = shared_space_album."albumId"
-              AND album."deletedAt" IS NULL
-              INNER JOIN album_asset ON album_asset."albumId" = shared_space_album."albumId"
-            WHERE
-              album_asset."assetId" = asset.id
-              AND "shared_space_album"."showInTimeline" = true
-          )
-          OR EXISTS (
-            SELECT
-              1
-            FROM
-              shared_space_album
-              INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_album."spaceId"
-              INNER JOIN album ON album.id = shared_space_album."albumId"
-              AND album."deletedAt" IS NULL
-              INNER JOIN album_space_asset ON album_space_asset."albumId" = shared_space_album."albumId"
-              AND album_space_asset."spaceId" = shared_space_album."spaceId"
-            WHERE
-              album_space_asset."assetId" = asset.id
-              AND "shared_space_album"."showInTimeline" = true
-          )
+            unnest(
+              ARRAY(
+                SELECT
+                  shared_space_asset."assetId"
+                FROM
+                  shared_space_asset
+                  INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_asset."spaceId"
+                UNION
+                SELECT
+                  library_asset.id
+                FROM
+                  shared_space_library
+                  INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_library."spaceId"
+                  INNER JOIN asset AS library_asset ON library_asset."libraryId" = shared_space_library."libraryId"
+                UNION
+                SELECT
+                  album_asset."assetId"
+                FROM
+                  shared_space_album
+                  INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_album."spaceId"
+                  INNER JOIN album ON album.id = shared_space_album."albumId"
+                  AND album."deletedAt" IS NULL
+                  INNER JOIN album_asset ON album_asset."albumId" = shared_space_album."albumId"
+                WHERE
+                  shared_space_album."showInTimeline" = true
+                UNION
+                SELECT
+                  album_space_asset."assetId"
+                FROM
+                  shared_space_album
+                  INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_album."spaceId"
+                  INNER JOIN album ON album.id = shared_space_album."albumId"
+                  AND album."deletedAt" IS NULL
+                  INNER JOIN album_space_asset ON album_space_asset."albumId" = shared_space_album."albumId"
+                  AND album_space_asset."spaceId" = shared_space_album."spaceId"
+                WHERE
+                  shared_space_album."showInTimeline" = true
+              )
+            )
         )
       )
   ),
+  embedded_pet_identities AS (
+    SELECT DISTINCT
+      face_identity_face."identityId"
+    FROM
+      face_identity_face
+      INNER JOIN pet_search ON pet_search."faceId" = face_identity_face."assetFaceId"
+  ),
   accessible_profiles AS (
     SELECT
-      person."identityId",
+      (
+        SELECT
+          "person_identity"."identityId"
+        FROM
+          "person_identity"
+        WHERE
+          "person_identity"."personGroupId" = "person"."personGroupId"
+      ) AS "identityId",
       person.name,
       person."isHidden",
       person."isFavorite",
       person."updatedAt",
-      person.id AS "profileId",
+      person."personGroupId" AS "profileId",
+      (
+        CASE
+          WHEN EXISTS (
+            SELECT
+            FROM
+              "person_pet"
+            WHERE
+              "person_pet"."personGroupId" = "person"."personGroupId"
+          ) THEN 'pet'
+          ELSE 'person'
+        END
+      ) AS type,
       0 AS "profileRank"
     FROM
       person
     WHERE
       person."ownerId" = $4
-      AND person."identityId" IS NOT NULL
+      AND (
+        SELECT
+          "person_identity"."identityId"
+        FROM
+          "person_identity"
+        WHERE
+          "person_identity"."personGroupId" = "person"."personGroupId"
+      ) IS NOT NULL
       AND EXISTS (
         SELECT
           1
         FROM
           accessible_faces
         WHERE
-          accessible_faces."identityId" = person."identityId"
+          accessible_faces."identityId" = (
+            SELECT
+              "person_identity"."identityId"
+            FROM
+              "person_identity"
+            WHERE
+              "person_identity"."personGroupId" = "person"."personGroupId"
+          )
+      )
+      AND (
+        $5 = ''
+        OR (
+          CASE
+            WHEN EXISTS (
+              SELECT
+              FROM
+                "person_pet"
+              WHERE
+                "person_pet"."personGroupId" = "person"."personGroupId"
+            ) THEN 'pet'
+            ELSE 'person'
+          END
+        ) = $6
+      )
+      AND (
+        NOT EXISTS (
+          SELECT
+          FROM
+            "person_pet"
+          WHERE
+            "person_pet"."personGroupId" = "person"."personGroupId"
+        )
+        OR (
+          SELECT
+            "person_identity"."identityId"
+          FROM
+            "person_identity"
+          WHERE
+            "person_identity"."personGroupId" = "person"."personGroupId"
+        ) IN (
+          SELECT
+            "identityId"
+          FROM
+            embedded_pet_identities
+        )
+        OR EXISTS (
+          SELECT
+            1
+          FROM
+            face_identity_face AS embedded_face
+            INNER JOIN face_search ON face_search."faceId" = embedded_face."assetFaceId"
+          WHERE
+            embedded_face."identityId" = (
+              SELECT
+                "person_identity"."identityId"
+              FROM
+                "person_identity"
+              WHERE
+                "person_identity"."personGroupId" = "person"."personGroupId"
+            )
+        )
       )
     UNION ALL
     SELECT
@@ -1024,9 +1839,29 @@ WITH
         ''
       ) AS name,
       shared_space_person."isHidden",
-      NULL::boolean AS "isFavorite",
+      COALESCE(
+        (
+          SELECT
+            "fav_person"."isFavorite"
+          FROM
+            "person_identity" AS "fav_link"
+            INNER JOIN "person" AS "fav_person" ON "fav_person"."personGroupId" = "fav_link"."personGroupId"
+          WHERE
+            "fav_link"."identityId" = "shared_space_person"."identityId"
+            AND "fav_person"."ownerId" = $7
+        ),
+        EXISTS (
+          SELECT
+          FROM
+            "face_identity_favorite" AS "fav_row"
+          WHERE
+            "fav_row"."userId" = $8
+            AND "fav_row"."identityId" = "shared_space_person"."identityId"
+        )
+      ) AS "isFavorite",
       shared_space_person."updatedAt",
       shared_space_person.id AS "profileId",
+      shared_space_person.type,
       CASE
         WHEN NULLIF(shared_space_person_alias.alias, '') IS NULL THEN 2
         ELSE 1
@@ -1035,7 +1870,7 @@ WITH
       shared_space_person
       INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_person."spaceId"
       LEFT JOIN shared_space_person_alias ON shared_space_person_alias."personId" = shared_space_person.id
-      AND shared_space_person_alias."userId" = $5
+      AND shared_space_person_alias."userId" = $9
     WHERE
       shared_space_person."identityId" IS NOT NULL
       AND EXISTS (
@@ -1057,6 +1892,28 @@ WITH
         WHERE
           accessible_faces."identityId" = shared_space_person."identityId"
       )
+      AND (
+        $10 = ''
+        OR shared_space_person.type = $11
+      )
+      AND (
+        shared_space_person.type <> 'pet'
+        OR shared_space_person."identityId" IN (
+          SELECT
+            "identityId"
+          FROM
+            embedded_pet_identities
+        )
+        OR EXISTS (
+          SELECT
+            1
+          FROM
+            face_identity_face AS embedded_face
+            INNER JOIN face_search ON face_search."faceId" = embedded_face."assetFaceId"
+          WHERE
+            embedded_face."identityId" = "shared_space_person"."identityId"
+        )
+      )
   ),
   eligible_profiles AS (
     SELECT
@@ -1065,13 +1922,25 @@ WITH
       accessible_profiles
     WHERE
       (
-        $6::boolean
+        $12::boolean
         OR "isHidden" = false
       )
       AND (
-        $7 = ''
-        OR name ILIKE $8
+        $13 = ''
+        OR f_unaccent ("name") ILIKE f_unaccent ($14)
       )
+  ),
+  -- Pets are exempt from the minimumFaceCount gate below: pet clustering already applied its
+  -- own petRecognition.minFaces, and re-applying a human-tuned threshold hides exactly the
+  -- single-photo pets that setting exists to surface.
+  identity_types AS (
+    SELECT
+      "identityId",
+      bool_or(type = 'pet') AS "isPet"
+    FROM
+      eligible_profiles
+    GROUP BY
+      "identityId"
   ),
   identity_counts AS (
     SELECT
@@ -1132,9 +2001,14 @@ WITH
       identity_counts
       INNER JOIN best_profiles ON best_profiles."identityId" = identity_counts."identityId"
       INNER JOIN identity_favorites ON identity_favorites."identityId" = identity_counts."identityId"
+      INNER JOIN identity_types ON identity_types."identityId" = identity_counts."identityId"
     WHERE
       NULLIF(BTRIM(best_profiles.name), '') IS NOT NULL
-      OR identity_counts."visibleAssetCount" >= $9
+      OR (
+        $15 = 'pet'
+        AND identity_types."isPet"
+      )
+      OR identity_counts."visibleAssetCount" >= $16
     ORDER BY
       COALESCE(identity_favorites."isFavorite", false) DESC,
       NULLIF(BTRIM(best_profiles.name), '') IS NULL,
@@ -1144,9 +2018,9 @@ WITH
       END DESC NULLS LAST,
       identity_counts."identityId"
     LIMIT
-      $10
+      $17
     OFFSET
-      $11
+      $18
   )
 SELECT
   page_rows."identityId",
@@ -1183,76 +2057,164 @@ WITH
       AND asset.visibility = $2
       AND (
         asset."ownerId" = $3
-        OR EXISTS (
+        OR asset.id IN (
           SELECT
-            1
-          FROM
-            shared_space_asset
-            INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_asset."spaceId"
-          WHERE
-            shared_space_asset."assetId" = asset.id
-        )
-        OR EXISTS (
-          SELECT
-            1
-          FROM
-            shared_space_library
-            INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_library."spaceId"
-          WHERE
-            shared_space_library."libraryId" = asset."libraryId"
-        )
-        OR (
-          EXISTS (
-            SELECT
-              1
-            FROM
-              shared_space_album
-              INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_album."spaceId"
-              INNER JOIN album ON album.id = shared_space_album."albumId"
-              AND album."deletedAt" IS NULL
-              INNER JOIN album_asset ON album_asset."albumId" = shared_space_album."albumId"
-            WHERE
-              album_asset."assetId" = asset.id
-              AND "shared_space_album"."showInTimeline" = true
-          )
-          OR EXISTS (
-            SELECT
-              1
-            FROM
-              shared_space_album
-              INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_album."spaceId"
-              INNER JOIN album ON album.id = shared_space_album."albumId"
-              AND album."deletedAt" IS NULL
-              INNER JOIN album_space_asset ON album_space_asset."albumId" = shared_space_album."albumId"
-              AND album_space_asset."spaceId" = shared_space_album."spaceId"
-            WHERE
-              album_space_asset."assetId" = asset.id
-              AND "shared_space_album"."showInTimeline" = true
-          )
+            unnest(
+              ARRAY(
+                SELECT
+                  shared_space_asset."assetId"
+                FROM
+                  shared_space_asset
+                  INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_asset."spaceId"
+                UNION
+                SELECT
+                  library_asset.id
+                FROM
+                  shared_space_library
+                  INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_library."spaceId"
+                  INNER JOIN asset AS library_asset ON library_asset."libraryId" = shared_space_library."libraryId"
+                UNION
+                SELECT
+                  album_asset."assetId"
+                FROM
+                  shared_space_album
+                  INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_album."spaceId"
+                  INNER JOIN album ON album.id = shared_space_album."albumId"
+                  AND album."deletedAt" IS NULL
+                  INNER JOIN album_asset ON album_asset."albumId" = shared_space_album."albumId"
+                WHERE
+                  shared_space_album."showInTimeline" = true
+                UNION
+                SELECT
+                  album_space_asset."assetId"
+                FROM
+                  shared_space_album
+                  INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_album."spaceId"
+                  INNER JOIN album ON album.id = shared_space_album."albumId"
+                  AND album."deletedAt" IS NULL
+                  INNER JOIN album_space_asset ON album_space_asset."albumId" = shared_space_album."albumId"
+                  AND album_space_asset."spaceId" = shared_space_album."spaceId"
+                WHERE
+                  shared_space_album."showInTimeline" = true
+              )
+            )
         )
       )
   ),
+  embedded_pet_identities AS (
+    SELECT DISTINCT
+      face_identity_face."identityId"
+    FROM
+      face_identity_face
+      INNER JOIN pet_search ON pet_search."faceId" = face_identity_face."assetFaceId"
+  ),
   accessible_profiles AS (
     SELECT
-      person."identityId",
+      (
+        SELECT
+          "person_identity"."identityId"
+        FROM
+          "person_identity"
+        WHERE
+          "person_identity"."personGroupId" = "person"."personGroupId"
+      ) AS "identityId",
       person.name,
       person."isHidden",
       person."isFavorite",
       person."updatedAt",
-      person.id AS "profileId",
+      person."personGroupId" AS "profileId",
+      (
+        CASE
+          WHEN EXISTS (
+            SELECT
+            FROM
+              "person_pet"
+            WHERE
+              "person_pet"."personGroupId" = "person"."personGroupId"
+          ) THEN 'pet'
+          ELSE 'person'
+        END
+      ) AS type,
       0 AS "profileRank"
     FROM
       person
     WHERE
       person."ownerId" = $4
-      AND person."identityId" IS NOT NULL
+      AND (
+        SELECT
+          "person_identity"."identityId"
+        FROM
+          "person_identity"
+        WHERE
+          "person_identity"."personGroupId" = "person"."personGroupId"
+      ) IS NOT NULL
       AND EXISTS (
         SELECT
           1
         FROM
           accessible_faces
         WHERE
-          accessible_faces."identityId" = person."identityId"
+          accessible_faces."identityId" = (
+            SELECT
+              "person_identity"."identityId"
+            FROM
+              "person_identity"
+            WHERE
+              "person_identity"."personGroupId" = "person"."personGroupId"
+          )
+      )
+      AND (
+        $5 = ''
+        OR (
+          CASE
+            WHEN EXISTS (
+              SELECT
+              FROM
+                "person_pet"
+              WHERE
+                "person_pet"."personGroupId" = "person"."personGroupId"
+            ) THEN 'pet'
+            ELSE 'person'
+          END
+        ) = $6
+      )
+      AND (
+        NOT EXISTS (
+          SELECT
+          FROM
+            "person_pet"
+          WHERE
+            "person_pet"."personGroupId" = "person"."personGroupId"
+        )
+        OR (
+          SELECT
+            "person_identity"."identityId"
+          FROM
+            "person_identity"
+          WHERE
+            "person_identity"."personGroupId" = "person"."personGroupId"
+        ) IN (
+          SELECT
+            "identityId"
+          FROM
+            embedded_pet_identities
+        )
+        OR EXISTS (
+          SELECT
+            1
+          FROM
+            face_identity_face AS embedded_face
+            INNER JOIN face_search ON face_search."faceId" = embedded_face."assetFaceId"
+          WHERE
+            embedded_face."identityId" = (
+              SELECT
+                "person_identity"."identityId"
+              FROM
+                "person_identity"
+              WHERE
+                "person_identity"."personGroupId" = "person"."personGroupId"
+            )
+        )
       )
     UNION ALL
     SELECT
@@ -1263,9 +2225,29 @@ WITH
         ''
       ) AS name,
       shared_space_person."isHidden",
-      NULL::boolean AS "isFavorite",
+      COALESCE(
+        (
+          SELECT
+            "fav_person"."isFavorite"
+          FROM
+            "person_identity" AS "fav_link"
+            INNER JOIN "person" AS "fav_person" ON "fav_person"."personGroupId" = "fav_link"."personGroupId"
+          WHERE
+            "fav_link"."identityId" = "shared_space_person"."identityId"
+            AND "fav_person"."ownerId" = $7
+        ),
+        EXISTS (
+          SELECT
+          FROM
+            "face_identity_favorite" AS "fav_row"
+          WHERE
+            "fav_row"."userId" = $8
+            AND "fav_row"."identityId" = "shared_space_person"."identityId"
+        )
+      ) AS "isFavorite",
       shared_space_person."updatedAt",
       shared_space_person.id AS "profileId",
+      shared_space_person.type,
       CASE
         WHEN NULLIF(shared_space_person_alias.alias, '') IS NULL THEN 2
         ELSE 1
@@ -1274,7 +2256,7 @@ WITH
       shared_space_person
       INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_person."spaceId"
       LEFT JOIN shared_space_person_alias ON shared_space_person_alias."personId" = shared_space_person.id
-      AND shared_space_person_alias."userId" = $5
+      AND shared_space_person_alias."userId" = $9
     WHERE
       shared_space_person."identityId" IS NOT NULL
       AND EXISTS (
@@ -1296,6 +2278,28 @@ WITH
         WHERE
           accessible_faces."identityId" = shared_space_person."identityId"
       )
+      AND (
+        $10 = ''
+        OR shared_space_person.type = $11
+      )
+      AND (
+        shared_space_person.type <> 'pet'
+        OR shared_space_person."identityId" IN (
+          SELECT
+            "identityId"
+          FROM
+            embedded_pet_identities
+        )
+        OR EXISTS (
+          SELECT
+            1
+          FROM
+            face_identity_face AS embedded_face
+            INNER JOIN face_search ON face_search."faceId" = embedded_face."assetFaceId"
+          WHERE
+            embedded_face."identityId" = "shared_space_person"."identityId"
+        )
+      )
   ),
   eligible_profiles AS (
     SELECT
@@ -1304,13 +2308,25 @@ WITH
       accessible_profiles
     WHERE
       (
-        $6::boolean
+        $12::boolean
         OR "isHidden" = false
       )
       AND (
-        $7 = ''
-        OR name ILIKE $8
+        $13 = ''
+        OR f_unaccent ("name") ILIKE f_unaccent ($14)
       )
+  ),
+  -- Pets are exempt from the minimumFaceCount gate below: pet clustering already applied its
+  -- own petRecognition.minFaces, and re-applying a human-tuned threshold hides exactly the
+  -- single-photo pets that setting exists to surface.
+  identity_types AS (
+    SELECT
+      "identityId",
+      bool_or(type = 'pet') AS "isPet"
+    FROM
+      eligible_profiles
+    GROUP BY
+      "identityId"
   ),
   identity_counts AS (
     SELECT
@@ -1371,9 +2387,14 @@ WITH
       identity_counts
       INNER JOIN best_profiles ON best_profiles."identityId" = identity_counts."identityId"
       INNER JOIN identity_favorites ON identity_favorites."identityId" = identity_counts."identityId"
+      INNER JOIN identity_types ON identity_types."identityId" = identity_counts."identityId"
     WHERE
       NULLIF(BTRIM(best_profiles.name), '') IS NOT NULL
-      OR identity_counts."visibleAssetCount" >= $9
+      OR (
+        $15 = 'pet'
+        AND identity_types."isPet"
+      )
+      OR identity_counts."visibleAssetCount" >= $16
     ORDER BY
       COALESCE(identity_favorites."isFavorite", false) DESC,
       NULLIF(BTRIM(best_profiles.name), '') IS NULL,
@@ -1383,9 +2404,9 @@ WITH
       END DESC NULLS LAST,
       identity_counts."identityId"
     LIMIT
-      $10
+      $17
     OFFSET
-      $11
+      $18
   ),
   all_identity_counts AS (
     SELECT
@@ -1400,7 +2421,8 @@ WITH
     SELECT
       "identityId",
       bool_or("isHidden" = false) AS "hasVisibleProfile",
-      bool_or(NULLIF(name, '') IS NOT NULL) AS "hasNamedProfile"
+      bool_or(NULLIF(name, '') IS NOT NULL) AS "hasNamedProfile",
+      bool_or(type = 'pet') AS "hasPetProfile"
     FROM
       accessible_profiles
     GROUP BY
@@ -1418,7 +2440,11 @@ WITH
       INNER JOIN all_identity_counts ON all_identity_counts."identityId" = identity_visibility."identityId"
     WHERE
       identity_visibility."hasNamedProfile" = true
-      OR all_identity_counts."visibleAssetCount" >= $12
+      OR (
+        $19 = 'pet'
+        AND identity_visibility."hasPetProfile"
+      )
+      OR all_identity_counts."visibleAssetCount" >= $20
   )
 SELECT
   page_rows."identityId",
@@ -1526,9 +2552,16 @@ WITH
   profiles AS (
     SELECT
       'user-person'::text AS "profileType",
-      person.id AS "profileId",
+      person."personGroupId" AS "profileId",
       NULL::uuid AS "spaceId",
-      person."identityId",
+      (
+        SELECT
+          "person_identity"."identityId"
+        FROM
+          "person_identity"
+        WHERE
+          "person_identity"."personGroupId" = "person"."personGroupId"
+      ) AS "identityId",
       person.name,
       person."birthDate",
       CASE
@@ -1541,12 +2574,31 @@ WITH
       person."isFavorite",
       person.color,
       person."updatedAt",
-      person.type,
-      person.species,
+      (
+        CASE
+          WHEN EXISTS (
+            SELECT
+            FROM
+              "person_pet"
+            WHERE
+              "person_pet"."personGroupId" = "person"."personGroupId"
+          ) THEN 'pet'
+          ELSE 'person'
+        END
+      ) AS type,
+      (
+        SELECT
+          "person_pet"."species"
+        FROM
+          "person_pet"
+        WHERE
+          "person_pet"."personGroupId" = "person"."personGroupId"
+      ) AS species,
       0 AS "profileRank"
     FROM
       person
-      INNER JOIN requested_identities ON requested_identities."identityId" = person."identityId"
+      INNER JOIN person_identity ON person_identity."personGroupId" = person."personGroupId"
+      INNER JOIN requested_identities ON requested_identities."identityId" = person_identity."identityId"
     WHERE
       person."ownerId" = $5
       AND (
@@ -1569,7 +2621,26 @@ WITH
       shared_space_person."birthDateSourceUpdatedAt",
       ''::text AS "thumbnailPath",
       shared_space_person."isHidden",
-      NULL::boolean AS "isFavorite",
+      COALESCE(
+        (
+          SELECT
+            "fav_person"."isFavorite"
+          FROM
+            "person_identity" AS "fav_link"
+            INNER JOIN "person" AS "fav_person" ON "fav_person"."personGroupId" = "fav_link"."personGroupId"
+          WHERE
+            "fav_link"."identityId" = "shared_space_person"."identityId"
+            AND "fav_person"."ownerId" = $7
+        ),
+        EXISTS (
+          SELECT
+          FROM
+            "face_identity_favorite" AS "fav_row"
+          WHERE
+            "fav_row"."userId" = $8
+            AND "fav_row"."identityId" = "shared_space_person"."identityId"
+        )
+      ) AS "isFavorite",
       NULL::text AS color,
       shared_space_person."updatedAt",
       shared_space_person.type,
@@ -1583,10 +2654,10 @@ WITH
       INNER JOIN requested_identities ON requested_identities."identityId" = shared_space_person."identityId"
       INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_person."spaceId"
       LEFT JOIN shared_space_person_alias ON shared_space_person_alias."personId" = shared_space_person.id
-      AND shared_space_person_alias."userId" = $7
+      AND shared_space_person_alias."userId" = $9
     WHERE
       (
-        $8::boolean
+        $10::boolean
         OR shared_space_person."isHidden" = false
       )
       AND EXISTS (
@@ -1693,20 +2764,40 @@ ORDER BY
 -- FaceIdentityRepository.ensurePersonIdentity
 begin
 select
-  "id",
-  "identityId",
-  "type",
+  "personGroupId",
+  "ownerId",
+  (
+    SELECT
+      "person_identity"."identityId"
+    FROM
+      "person_identity"
+    WHERE
+      "person_identity"."personGroupId" = "person"."personGroupId"
+  ) as "identityId",
+  (
+    CASE
+      WHEN EXISTS (
+        SELECT
+        FROM
+          "person_pet"
+        WHERE
+          "person_pet"."personGroupId" = "person"."personGroupId"
+      ) THEN 'pet'
+      ELSE 'person'
+    END
+  ) as "type",
   "faceAssetId"
 from
   "person"
 where
-  "id" = $1
+  "personGroupId" = $1
 rollback
 
 -- FaceIdentityRepository.ensureSpacePersonIdentity
 begin
 select
   "id",
+  "spaceId",
   "identityId",
   "type",
   "representativeFaceId"
@@ -1737,6 +2828,14 @@ set
 returning
   *
 
+-- FaceIdentityRepository.getIdentityIdForFace
+select
+  "identityId"
+from
+  "face_identity_face"
+where
+  "assetFaceId" = $1
+
 -- FaceIdentityRepository.getManualLinkedFaceIds
 select
   "assetFaceId"
@@ -1748,12 +2847,19 @@ where
 
 -- FaceIdentityRepository.getPersonVerdictTokens
 select
-  "id",
-  "identityId"
+  "personGroupId",
+  (
+    SELECT
+      "person_identity"."identityId"
+    FROM
+      "person_identity"
+    WHERE
+      "person_identity"."personGroupId" = "person"."personGroupId"
+  ) as "identityId"
 from
   "person"
 where
-  "id" in ($1)
+  "personGroupId" in ($1)
 
 -- FaceIdentityRepository.demoteManualFaceLinks
 update "face_identity_face"
@@ -1804,7 +2910,7 @@ from
   inner join "asset" on "asset"."id" = "asset_face"."assetId"
   left join "face_identity_face" on "face_identity_face"."assetFaceId" = "asset_face"."id"
 where
-  "asset_face"."personId" = $4
+  "asset_face"."personGroupId" = $4
   and "asset_face"."deletedAt" is null
   and "asset_face"."isVisible" = $5
   and "asset"."deletedAt" is null
@@ -1852,6 +2958,12 @@ delete from "face_identity_face"
 where
   "assetFaceId" in ($1)
 
+-- FaceIdentityRepository.unlinkFaceFromIdentity
+delete from "face_identity_face"
+where
+  "assetFaceId" = $1
+  and "identityId" = $2
+
 -- FaceIdentityRepository.unlinkFacesBySourceType
 delete from "face_identity_face"
 where
@@ -1863,3 +2975,259 @@ where
     where
       "sourceType" = $1
   )
+
+-- FaceIdentityRepository.carryOverRegroupedPerson
+begin
+WITH
+  "old_person" AS (
+    SELECT
+      "id",
+      "spaceId"
+    FROM
+      "shared_space_person"
+    WHERE
+      "identityId" = $1
+  ),
+  "new_person" AS (
+    SELECT
+      "id",
+      "nameSource",
+      "birthDateSource",
+      "representativeFaceSource",
+      "isHidden"
+    FROM
+      "shared_space_person"
+    WHERE
+      "identityId" = $2
+  ),
+  "still_there" AS (
+    SELECT
+      "asset_face"."personGroupId",
+      "face_identity_face"."identityId"
+    FROM
+      "old_person"
+      INNER JOIN "shared_space_person_face" ON "shared_space_person_face"."personId" = "old_person"."id"
+      INNER JOIN "asset_face" ON "asset_face"."id" = "shared_space_person_face"."assetFaceId"
+      LEFT JOIN "face_identity_face" ON "face_identity_face"."assetFaceId" = "asset_face"."id"
+    WHERE
+      "asset_face"."deletedAt" IS NULL
+      AND "asset_face"."isVisible"
+  )
+SELECT
+  (
+    SELECT
+      count(*) FILTER (
+        WHERE
+          "personGroupId" IS NOT NULL
+          AND "identityId" = $3
+      ) > count(*) FILTER (
+        WHERE
+          "personGroupId" IS NULL
+          OR "identityId" = $4
+      )
+      AND count(*) FILTER (
+        WHERE
+          "personGroupId" IS NOT NULL
+          AND "identityId" NOT IN ($5, $6)
+      ) = 0
+    FROM
+      "still_there"
+  ) AS "faces"
+WHERE
+  NOT EXISTS (
+    SELECT
+    FROM
+      "person_identity"
+      INNER JOIN "person" ON "person"."personGroupId" = "person_identity"."personGroupId"
+    WHERE
+      "person_identity"."identityId" = $7
+  )
+  AND (
+    SELECT
+      count(*) > 0
+      AND bool_and(
+        btrim("person"."name") = ''
+        AND NOT "person"."isHidden"
+      )
+    FROM
+      "person_identity"
+      INNER JOIN "person" ON "person"."personGroupId" = "person_identity"."personGroupId"
+    WHERE
+      "person_identity"."identityId" = $8
+  )
+  AND (
+    SELECT
+      count(DISTINCT "type") = 1
+    FROM
+      "face_identity"
+    WHERE
+      "id" IN ($9, $10)
+  )
+  AND NOT EXISTS (
+    SELECT
+    FROM
+      "new_person"
+    WHERE
+      'manual' IN (
+        "nameSource",
+        "birthDateSource",
+        "representativeFaceSource"
+      )
+      OR "isHidden"
+  )
+commit
+
+-- FaceIdentityRepository.isAutomaticMergeRefused
+select
+  "face_identity"."id"
+from
+  "face_identity"
+where
+  "face_identity"."id" in ($1, $2)
+  and (
+    "face_identity"."type" != (
+      select
+        "target"."type"
+      from
+        "face_identity" as "target"
+      where
+        "target"."id" = $3
+    )
+    or exists (
+      select
+      from
+        "person_identity"
+        inner join "person" on "person"."personGroupId" = "person_identity"."personGroupId"
+      where
+        "person_identity"."identityId" = "face_identity"."id"
+        and "person"."isHidden" = $4
+    )
+    or exists (
+      select
+      from
+        "shared_space_person"
+      where
+        "shared_space_person"."identityId" = "face_identity"."id"
+        and "shared_space_person"."isHidden" = $5
+    )
+    or (
+      not exists (
+        select
+        from
+          "person_identity"
+          inner join "person" on "person"."personGroupId" = "person_identity"."personGroupId"
+        where
+          "person_identity"."identityId" = "face_identity"."id"
+      )
+      and exists (
+        select
+        from
+          "shared_space_person"
+          inner join "shared_space_person_face" on "shared_space_person_face"."personId" = "shared_space_person"."id"
+          inner join "face_identity_face" on "face_identity_face"."assetFaceId" = "shared_space_person_face"."assetFaceId"
+        where
+          "shared_space_person"."identityId" = "face_identity"."id"
+          and "face_identity_face"."source" != $6
+      )
+    )
+  )
+limit
+  $7
+WITH
+  target_centroid AS (
+    SELECT
+      grouped."group_key" AS "group_key",
+      array_agg(
+        grouped.v
+        ORDER BY
+          grouped.idx
+      )::real[]::vector AS centroid
+    FROM
+      (
+        SELECT
+          sampled."group_key" AS "group_key",
+          dims.idx AS idx,
+          avg(dims.val) AS v
+        FROM
+          (
+            SELECT
+              'target' AS "group_key",
+              target_search.embedding AS embedding
+            FROM
+              (
+                SELECT
+                  face_identity_face."assetFaceId"
+                FROM
+                  face_identity_face
+                WHERE
+                  face_identity_face."identityId" = $1
+                LIMIT
+                  200
+              ) AS target_face
+              INNER JOIN face_search AS target_search ON target_search."faceId" = target_face."assetFaceId"
+          ) AS sampled,
+          LATERAL unnest(sampled.embedding::real[]) WITH ORDINALITY AS dims (val, idx)
+        GROUP BY
+          sampled."group_key",
+          dims.idx
+      ) AS grouped
+    GROUP BY
+      grouped."group_key"
+  ),
+  source_centroid AS (
+    SELECT
+      grouped."group_key" AS "group_key",
+      array_agg(
+        grouped.v
+        ORDER BY
+          grouped.idx
+      )::real[]::vector AS centroid
+    FROM
+      (
+        SELECT
+          sampled."group_key" AS "group_key",
+          dims.idx AS idx,
+          avg(dims.val) AS v
+        FROM
+          (
+            SELECT
+              sampled."identityId" AS "group_key",
+              source_search.embedding AS embedding
+            FROM
+              (
+                SELECT
+                  face_identity_face."identityId",
+                  face_identity_face."assetFaceId",
+                  row_number() OVER (
+                    PARTITION BY
+                      face_identity_face."identityId"
+                    ORDER BY
+                      face_identity_face."assetFaceId"
+                  ) AS rn
+                FROM
+                  face_identity_face
+                WHERE
+                  face_identity_face."identityId" IN ($2)
+              ) AS sampled
+              INNER JOIN face_search AS source_search ON source_search."faceId" = sampled."assetFaceId"
+            WHERE
+              sampled.rn <= 200
+          ) AS sampled,
+          LATERAL unnest(sampled.embedding::real[]) WITH ORDINALITY AS dims (val, idx)
+        GROUP BY
+          sampled."group_key",
+          dims.idx
+      ) AS grouped
+    GROUP BY
+      grouped."group_key"
+  )
+SELECT
+  source_centroid."group_key" AS "identityId"
+FROM
+  source_centroid
+  CROSS JOIN target_centroid
+WHERE
+  target_centroid.centroid IS NOT NULL
+  AND (
+    target_centroid.centroid <=> source_centroid.centroid
+  ) > 0.5

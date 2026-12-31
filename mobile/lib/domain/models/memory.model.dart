@@ -1,21 +1,34 @@
-// ignore_for_file: public_member_api_docs, sort_constructors_first
 import 'dart:convert';
 
-import 'package:collection/collection.dart';
+import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 
+part 'memory.model.freezed.dart';
+
+// TODO(agg23): Remove enum suffix
+// Gallery: `birthday` (immich-30831) is appended AFTER the fork's `rule`, not in upstream's
+// position. memory_entity.type persists the index and installed apps hold `rule` at 1, so
+// upstream's order would reinterpret every synced rule memory as a birthday.
+// See specs/2026-09-24-birthday-memories-upstream-coexistence-design.md.
 enum MemoryTypeEnum {
   // do not change this order!
   onThisDay,
   rule,
+  birthday,
 }
 
+// Fork (#418): the rule-based memories pipeline sends an arbitrary payload per rule
+// (ruleId/title/subtitle, plus onThisDay's year), so this stays a raw-map-backed
+// hand-written class rather than upstream's `@Freezed(... required int year)`.
+// Mixing a plain class with freezed siblings is upstream's own idiom in these files.
 class MemoryData {
   final Map<String, dynamic> raw;
 
   const MemoryData(this.raw);
 
   int? get year => raw['year'] is int ? raw['year'] as int : (raw['year'] as num?)?.toInt();
+
+  String? get personName => raw['personName'] as String?;
 
   String? get ruleId => raw['ruleId'] as String?;
 
@@ -35,6 +48,7 @@ class MemoryData {
     return MemoryData(Map<String, dynamic>.from(map));
   }
 
+  @visibleForTesting
   String toJson() => json.encode(toMap());
 
   factory MemoryData.fromJson(String source) => MemoryData.fromMap(json.decode(source) as Map<String, dynamic>);
@@ -55,127 +69,23 @@ class MemoryData {
   int get hashCode => const DeepCollectionEquality().hash(raw);
 }
 
-// Model for a memory stored in the server
-class DriftMemory {
-  final String id;
-  final DateTime createdAt;
-  final DateTime updatedAt;
-  final DateTime? deletedAt;
-  final String ownerId;
-
-  // enum
-  final MemoryTypeEnum type;
-  final MemoryData data;
-  final bool isSaved;
-  final DateTime memoryAt;
-  final DateTime? seenAt;
-  final DateTime? showAt;
-  final DateTime? hideAt;
-  final List<RemoteAsset> assets;
-
-  const DriftMemory({
-    required this.id,
-    required this.createdAt,
-    required this.updatedAt,
-    this.deletedAt,
-    required this.ownerId,
-    required this.type,
-    required this.data,
-    required this.isSaved,
-    required this.memoryAt,
-    this.seenAt,
-    this.showAt,
-    this.hideAt,
-    required this.assets,
-  });
-
-  DriftMemory copyWith({
-    String? id,
-    DateTime? createdAt,
-    DateTime? updatedAt,
+/// A specialized collection of assets with some novel display mechanism
+// TODO(agg23): MemoryRepository currently mutates `assets`
+@freezed
+abstract class Memory with _$Memory {
+  const factory Memory({
+    required String id,
+    required DateTime createdAt,
+    required DateTime updatedAt,
     DateTime? deletedAt,
-    String? ownerId,
-    MemoryTypeEnum? type,
-    MemoryData? data,
-    bool? isSaved,
-    DateTime? memoryAt,
+    required String ownerId,
+    required MemoryTypeEnum type,
+    required MemoryData data,
+    required bool isSaved,
+    required DateTime memoryAt,
     DateTime? seenAt,
     DateTime? showAt,
     DateTime? hideAt,
-    List<RemoteAsset>? assets,
-  }) {
-    return DriftMemory(
-      id: id ?? this.id,
-      createdAt: createdAt ?? this.createdAt,
-      updatedAt: updatedAt ?? this.updatedAt,
-      deletedAt: deletedAt ?? this.deletedAt,
-      ownerId: ownerId ?? this.ownerId,
-      type: type ?? this.type,
-      data: data ?? this.data,
-      isSaved: isSaved ?? this.isSaved,
-      memoryAt: memoryAt ?? this.memoryAt,
-      seenAt: seenAt ?? this.seenAt,
-      showAt: showAt ?? this.showAt,
-      hideAt: hideAt ?? this.hideAt,
-      assets: assets ?? this.assets,
-    );
-  }
-
-  @override
-  String toString() {
-    return '''Memory {
-    id: $id,
-    createdAt: $createdAt,
-    updatedAt: $updatedAt,
-    deletedAt: ${deletedAt ?? "<NA>"},
-    ownerId: $ownerId,
-    type: $type,
-    data: $data,
-    isSaved: $isSaved,
-    memoryAt: $memoryAt,
-    seenAt: ${seenAt ?? "<NA>"},
-    showAt: ${showAt ?? "<NA>"},
-    hideAt: ${hideAt ?? "<NA>"},
-    assets: $assets
-}''';
-  }
-
-  @override
-  bool operator ==(covariant DriftMemory other) {
-    if (identical(this, other)) {
-      return true;
-    }
-    final listEquals = const DeepCollectionEquality().equals;
-
-    return other.id == id &&
-        other.createdAt == createdAt &&
-        other.updatedAt == updatedAt &&
-        other.deletedAt == deletedAt &&
-        other.ownerId == ownerId &&
-        other.type == type &&
-        other.data == data &&
-        other.isSaved == isSaved &&
-        other.memoryAt == memoryAt &&
-        other.seenAt == seenAt &&
-        other.showAt == showAt &&
-        other.hideAt == hideAt &&
-        listEquals(other.assets, assets);
-  }
-
-  @override
-  int get hashCode {
-    return id.hashCode ^
-        createdAt.hashCode ^
-        updatedAt.hashCode ^
-        deletedAt.hashCode ^
-        ownerId.hashCode ^
-        type.hashCode ^
-        data.hashCode ^
-        isSaved.hashCode ^
-        memoryAt.hashCode ^
-        seenAt.hashCode ^
-        showAt.hashCode ^
-        hideAt.hashCode ^
-        assets.hashCode;
-  }
+    required List<RemoteAsset> assets,
+  }) = _Memory;
 }

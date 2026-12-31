@@ -1,12 +1,12 @@
 import { Kysely } from 'kysely';
-import { AssetType, AssetVisibility } from 'src/enum';
-import { AppMetricsRepository } from 'src/repositories/app-metrics.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { DB } from 'src/schema';
-import { BaseService } from 'src/services/base.service';
-import { newMediumService } from 'test/medium.factory';
-import { newEmbedding } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
+import { AssetType, AssetVisibility } from 'src/enum.js';
+import { AppMetricsRepository } from 'src/repositories/app-metrics.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { DB } from 'src/schema/index.js';
+import { BaseService } from 'src/services/base.service.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { newEmbedding } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
@@ -67,13 +67,13 @@ describe(AppMetricsRepository.name, () => {
         ctx.newExif({ assetId: hidden.id, fileSizeInByte: 400 }),
         ctx.newExif({ assetId: trashed.id, fileSizeInByte: 500 }),
         ctx.database.insertInto('smart_search').values({ assetId: image1.id, embedding: newEmbedding() }).execute(),
-        ctx.newAssetFace({ assetId: image1.id, personId: person1.id, isVisible: true }),
-        ctx.newAssetFace({ assetId: image1.id, personId: person1.id, isVisible: true }),
-        ctx.newAssetFace({ assetId: video1.id, personId: person2.id, isVisible: true }),
-        ctx.newAssetFace({ assetId: video1.id, personId: person2.id, isVisible: false }),
-        ctx.newAssetFace({ assetId: video1.id, personId: null, isVisible: true }),
-        ctx.newAssetFace({ assetId: hidden.id, personId: person2.id, isVisible: true }),
-        ctx.newAssetFace({ assetId: trashed.id, personId: person2.id, isVisible: true }),
+        ctx.newAssetFace({ assetId: image1.id, personGroupId: person1.personGroupId, isVisible: true }),
+        ctx.newAssetFace({ assetId: image1.id, personGroupId: person1.personGroupId, isVisible: true }),
+        ctx.newAssetFace({ assetId: video1.id, personGroupId: person2.personGroupId, isVisible: true }),
+        ctx.newAssetFace({ assetId: video1.id, personGroupId: person2.personGroupId, isVisible: false }),
+        ctx.newAssetFace({ assetId: video1.id, personGroupId: null, isVisible: true }),
+        ctx.newAssetFace({ assetId: hidden.id, personGroupId: person2.personGroupId, isVisible: true }),
+        ctx.newAssetFace({ assetId: trashed.id, personGroupId: person2.personGroupId, isVisible: true }),
         ctx.softDeleteAsset(trashed.id),
       ]);
 

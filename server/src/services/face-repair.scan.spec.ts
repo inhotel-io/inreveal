@@ -1,13 +1,13 @@
 import { ConflictException } from '@nestjs/common';
-import { JobName } from 'src/enum';
-import { ScanInProgressError } from 'src/repositories/face-repair-scan.repository';
-import { EligibleFaceRow } from 'src/repositories/face-repair.repository';
-import { FaceRepairService, RepairPlan } from 'src/services/face-repair.service';
-import { newTestService, ServiceMocks } from 'test/utils';
+import { JobName } from 'src/enum.js';
+import { ScanInProgressError } from 'src/repositories/face-repair-scan.repository.js';
+import { EligibleFaceRow } from 'src/repositories/face-repair.repository.js';
+import { FaceRepairService, RepairPlan } from 'src/services/face-repair.service.js';
+import { ServiceMocks, newTestService } from 'test/utils.js';
 
 /** A single eligible-face page for the progress test mock (keyset scan reads pages, not a cursor). */
 const singleFacePage = (): EligibleFaceRow[] => [
-  { assetFaceId: 'face-1', ownerId: 'user-1', personId: 'P', embedding: '[0.1,0.2,0.3]' },
+  { assetFaceId: 'face-1', ownerId: 'user-1', personGroupId: 'P', embedding: '[0.1,0.2,0.3]' },
 ];
 
 /** A minimal RepairPlan with one flagged person P → suspected owner Q */
@@ -17,8 +17,8 @@ const makePlan = (): RepairPlan => ({
   reviewOnlyPersonIds: [],
   unAttributableFaces: [],
   perPerson: [
-    { personId: 'P', eligible: 5, flagged: 1, flaggedFraction: 0.2 },
-    { personId: 'Q', eligible: 8, flagged: 0, flaggedFraction: 0 },
+    { personGroupId: 'P', eligible: 5, flagged: 1, flaggedFraction: 0.2 },
+    { personGroupId: 'Q', eligible: 8, flagged: 0, flaggedFraction: 0 },
   ],
 });
 
@@ -50,7 +50,7 @@ describe(FaceRepairService.name, () => {
     // Default enriched persons — recommendation placeholder will be OVERWRITTEN by classifier
     mocks.faceRepairScan.enrichReportPersons.mockResolvedValue([
       {
-        personId: 'P',
+        personGroupId: 'P',
         ownerId: 'user-1',
         personName: 'Jula',
         faceCount: 5,
@@ -84,7 +84,7 @@ describe(FaceRepairService.name, () => {
           totals: expect.any(Object),
           persons: expect.arrayContaining([
             expect.objectContaining({
-              personId: 'P',
+              personGroupId: 'P',
               recommendation: 'review-first',
               reviewReasons: expect.arrayContaining(['named']),
             }),
@@ -99,7 +99,7 @@ describe(FaceRepairService.name, () => {
       // Let buildRepairPlan run for real — mock its underlying repos so one candidate flows through.
       // A single-face page (< SCAN_PAGE_SIZE) ends the keyset scan after one page.
       mocks.faceRepair.getEligibleFacePage.mockResolvedValue(singleFacePage());
-      mocks.search.searchFaces.mockResolvedValue([]);
+      mocks.faceSearch.searchFaces.mockResolvedValue([]);
 
       await sut.runScan('scan-1');
 
@@ -125,14 +125,14 @@ describe(FaceRepairService.name, () => {
         reviewOnlyFaces: [{ assetFaceId: 'face-2', currentPersonId: 'P', suspectedOwnerId: 'R', reason: 'over-cap' }],
         reviewOnlyPersonIds: [],
         unAttributableFaces: [],
-        perPerson: [{ personId: 'P', eligible: 5, flagged: 2, flaggedFraction: 0.4 }],
+        perPerson: [{ personGroupId: 'P', eligible: 5, flagged: 2, flaggedFraction: 0.4 }],
       } as any);
 
       await sut.runScan('scan-1');
 
       expect(mocks.faceRepairScan.replaceScanFlaggedFaces).toHaveBeenCalledWith('scan-1', [
-        { assetFaceId: 'face-1', personId: 'P', suspectedOwnerId: 'Q' },
-        { assetFaceId: 'face-2', personId: 'P', suspectedOwnerId: 'R' },
+        { assetFaceId: 'face-1', personGroupId: 'P', suspectedOwnerId: 'Q' },
+        { assetFaceId: 'face-2', personGroupId: 'P', suspectedOwnerId: 'R' },
       ]);
       // persisted before the scan is marked completed
       const persistOrder = mocks.faceRepairScan.replaceScanFlaggedFaces.mock.invocationCallOrder[0];

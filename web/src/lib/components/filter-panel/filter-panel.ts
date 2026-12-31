@@ -1,13 +1,19 @@
-import { AssetTypeEnum } from '@immich/sdk';
-import { browser } from '$app/environment';
+import { filterPanelStartsClosed } from '#lib/gallery/stores/preferences.store.ts';
+import { AssetTypeEnum, type AssetAspectClass } from '@immich/sdk';
+import type { Translations } from 'svelte-i18n';
+import { get } from 'svelte/store';
+import { browser } from '$app/env';
 
 const COLLAPSED_KEY = 'gallery-filter-collapsed';
 
 /**
- * Load the persisted filter-panel collapsed preference. Shared by the panel itself and the header
- * filter button (external toggle), so a page can initialise its bound `collapsed` state to match.
- */
+Load the persisted filter-panel collapsed preference. Shared by the panel itself and the header
+filter button (external toggle), so a page can initialise its bound `collapsed` state to match.
+*/
 export function loadFilterCollapsed(): boolean {
+  if (get(filterPanelStartsClosed)) {
+    return true;
+  }
   if (browser) {
     try {
       const raw = localStorage.getItem(COLLAPSED_KEY);
@@ -33,16 +39,26 @@ export function saveFilterCollapsed(collapsed: boolean): void {
 }
 
 export type FilterSection =
-  'timeline' | 'people' | 'location' | 'camera' | 'tags' | 'rating' | 'media' | 'favorites' | 'albums' | 'text';
+  | 'timeline'
+  | 'people'
+  | 'location'
+  | 'camera'
+  | 'tags'
+  | 'rating'
+  | 'media'
+  | 'favorites'
+  | 'albums'
+  | 'aspect'
+  | 'text';
 
 /**
- * The canonical filter sections, in render order — the single source of truth every surface
- * derives its section list from (#802: the Map view had silently drifted to 9 of 10 sections).
- *
- * A surface may only drop a section when the server physically cannot honour it there, and the
- * omission must be justified in `filter-section-parity.spec.ts`. Adding a section here makes it
- * appear on every surface at once, which is the point.
- */
+The canonical filter sections, in render order — the single source of truth every surface
+derives its section list from (#802: the Map view had silently drifted to 9 of 10 sections).
+
+A surface may only drop a section when the server physically cannot honour it there, and the
+omission must be justified in `filter-section-parity.spec.ts`. Adding a section here makes it
+appear on every surface at once, which is the point.
+*/
 export const ALL_FILTER_SECTIONS: readonly FilterSection[] = [
   'timeline',
   'people',
@@ -53,20 +69,21 @@ export const ALL_FILTER_SECTIONS: readonly FilterSection[] = [
   'media',
   'favorites',
   'albums',
+  'aspect',
   'text',
 ] as const;
 
 /**
- * The sections a browser could already have recorded before #447 replaced the stored
- * `string[]` of visible sections with a `{ selected, known }` ledger — a frozen historical
- * fact, not a list to keep in step with `ALL_FILTER_SECTIONS`.
- *
- * Legacy storage carries no `known` list, so on upgrade every section outside this baseline
- * counts as introduced-since and is revealed. Deriving that from the baseline rather than
- * naming the newer sections explicitly is what keeps it correct: the old list named `favorites`
- * and `albums` but was never extended with `text` when #722 added it, so browsers still holding
- * legacy storage lost that section for good (#797).
- */
+The sections a browser could already have recorded before #447 replaced the stored
+`string[]` of visible sections with a `{ selected, known }` ledger — a frozen historical
+fact, not a list to keep in step with `ALL_FILTER_SECTIONS`.
+
+Legacy storage carries no `known` list, so on upgrade every section outside this baseline
+counts as introduced-since and is revealed. Deriving that from the baseline rather than
+naming the newer sections explicitly is what keeps it correct: the old list named `favorites`
+and `albums` but was never extended with `text` when #722 added it, so browsers still holding
+legacy storage lost that section for good (#797).
+*/
 export const PRE_LEDGER_FILTER_SECTIONS: readonly FilterSection[] = [
   'timeline',
   'people',
@@ -109,23 +126,29 @@ export interface FilterSuggestionsResponse {
   mediaTypes: string[];
   hasUnnamedPeople: boolean;
   hasFavorites: boolean;
+  /** A member shares favorites in scope, on a surface that offers them (specs/2026-12-05-shared-favorites-design.md). */
+  hasSharedFavorites?: boolean;
   hasAssetsInAlbum: boolean;
   hasAssetsNotInAlbum: boolean;
+  /** Classes present in the set, own selection excluded. Absent from an older server: the section stays hidden. */
+  aspectClasses?: AssetAspectClass[];
+  /** Whether the set has a photo with an unidentified face. Absent from an older server: the choice stays hidden. */
+  hasUnidentifiedPeople?: boolean;
 }
 
 export interface FilterPanelConfig {
   sections: FilterSection[];
   suggestionsProvider?: (filters: FilterState) => Promise<FilterSuggestionsResponse>;
   /**
-   * Facets for this surface's scope with no filters applied (#910). The panel only calls this when it
-   * mounts with filters already active — otherwise the ordinary response is already the baseline.
-   *
-   * Resolving `undefined` means "no cheap baseline here", and the panel then never hides a section.
-   * The three query-mode surfaces return `undefined` deliberately: their `smartFacetInFlight` slot is
-   * single-entry and their `smartFacets` state feeds the timeline and the result count, so a second
-   * concurrent facet request would abort the first and then overwrite the page's own data. See spec
-   * §4.5 — this hook exists because `suggestionsProvider(createFilterState())` cannot be used.
-   */
+  Facets for this surface's scope with no filters applied (#910). The panel only calls this when it
+  mounts with filters already active — otherwise the ordinary response is already the baseline.
+  
+  Resolving `undefined` means "no cheap baseline here", and the panel then never hides a section.
+  The three query-mode surfaces return `undefined` deliberately: their `smartFacetInFlight` slot is
+  single-entry and their `smartFacets` state feeds the timeline and the result count, so a second
+  concurrent facet request would abort the first and then overwrite the page's own data. See spec
+  §4.5 — this hook exists because `suggestionsProvider(createFilterState())` cannot be used.
+  */
   baselineProvider?: () => Promise<FilterSuggestionsResponse | undefined>;
   providers?: {
     people?: (context?: FilterContext) => Promise<PersonOption[]>;
@@ -136,6 +159,19 @@ export interface FilterPanelConfig {
     cameraModels?: (make: string, context?: FilterContext) => Promise<string[]>;
     tags?: (context?: FilterContext) => Promise<TagOption[]>;
   };
+}
+
+/**
+A chip for a choice that is remembered between visits rather than held in the URL (the Photos library view,
+#1038). It is not part of the FilterState, so Clear all leaves it; only its own close button removes it.
+*/
+export interface PinnedFilterChip {
+  type: string;
+  icon: string;
+  labelKey: Translations;
+  /** Tooltip saying the choice is remembered. */
+  titleKey: Translations;
+  onRemove: () => void;
 }
 
 export interface FilterState {
@@ -155,8 +191,12 @@ export interface FilterState {
   rating?: number;
   mediaType: 'all' | 'image' | 'video';
   isFavorite?: boolean;
+  /** With `isFavorite: true`: also the favorites members share with a space (the "Shared favorites" chip). */
+  sharedFavorites?: boolean;
   isNotInAlbum?: boolean;
   isInAlbum?: boolean;
+  aspectClasses?: AssetAspectClass[];
+  hasUnidentifiedPeople?: boolean;
   sortOrder: 'asc' | 'desc' | 'relevance';
   dateAfter?: string;
   dateBefore?: string;
@@ -169,6 +209,7 @@ export function createFilterState(): FilterState {
     personIds: [],
     tagIds: [],
     mediaType: 'all',
+    aspectClasses: [],
     sortOrder: 'desc',
   };
 }
@@ -190,6 +231,8 @@ export function getActiveFilterCount(state: FilterState): number {
     (state.isFavorite === undefined ? 0 : 1) +
     (state.isNotInAlbum === true ? 1 : 0) +
     (state.isInAlbum === true ? 1 : 0) +
+    ((state.aspectClasses?.length ?? 0) > 0 ? 1 : 0) + // aspect counts once, like tags
+    (state.hasUnidentifiedPeople === true ? 1 : 0) +
     (state.description?.trim() ? 1 : 0) +
     (state.originalFileName?.trim() ? 1 : 0) +
     (state.ocr?.trim() ? 1 : 0) +
@@ -198,22 +241,22 @@ export function getActiveFilterCount(state: FilterState): number {
 }
 
 /**
- * The active filter set, in the shape the suggestion endpoints take, so a second-level suggestion
- * list (cities under a country, models under a make) describes the assets the user is actually
- * looking at rather than their whole library (#858).
- *
- * Every key here MUST be a declared query param on BOTH `/search/suggestions` and
- * `/search/suggestions/filters` — the dependent providers spread this object straight into the
- * former, and an undeclared param is silently stripped by the server's validation pipe, which looks
- * exactly like "the list didn't narrow" with no error anywhere.
- *
- * `albumId` is deliberately absent: on those endpoints `albumId` is a *scope* that widens ownership
- * to album participants and is mutually exclusive with `spaceId` / `withSharedSpaces`, so spreading
- * the panel's album *filter* into them would 400 every /photos and Space suggestion request. The
- * three free-text filters (`description`, `originalFileName`, `ocr`) are absent too: they are typed
- * character by character and compile to unindexable ILIKE / trigram scans, so they belong on the
- * query, not on a facet list that refires per keystroke.
- */
+The active filter set, in the shape the suggestion endpoints take, so a second-level suggestion
+list (cities under a country, models under a make) describes the assets the user is actually
+looking at rather than their whole library (#858).
+
+Every key here MUST be a declared query param on BOTH `/search/suggestions` and
+`/search/suggestions/filters` — the dependent providers spread this object straight into the
+former, and an undeclared param is silently stripped by the server's validation pipe, which looks
+exactly like "the list didn't narrow" with no error anywhere.
+
+`albumId` is deliberately absent: on those endpoints `albumId` is a *scope* that widens ownership
+to album participants and is mutually exclusive with `spaceId` / `withSharedSpaces`, so spreading
+the panel's album *filter* into them would 400 every /photos and Space suggestion request. The
+three free-text filters (`description`, `originalFileName`, `ocr`) are absent too: they are typed
+character by character and compile to unindexable ILIKE / trigram scans, so they belong on the
+query, not on a facet list that refires per keystroke.
+*/
 export type FilterContext = {
   takenAfter?: string;
   takenBefore?: string;
@@ -223,6 +266,8 @@ export type FilterContext = {
   isFavorite?: boolean;
   isNotInAlbum?: boolean;
   isInAlbum?: boolean;
+  aspectClasses?: AssetAspectClass[];
+  hasUnidentifiedPeople?: boolean;
   country?: string;
   state?: string;
   city?: string;
@@ -275,10 +320,10 @@ function dateOnlyToExclusiveUtcEnd(value: string | undefined): string | undefine
 }
 
 /**
- * Forward the three fields the `text` filter section produces onto a request payload, trimmed,
- * omitting any that are blank. Shared by every surface's option builder so the map, album and
- * photos views cannot drift apart again (#802).
- */
+Forward the three fields the `text` filter section produces onto a request payload, trimmed,
+omitting any that are blank. Shared by every surface's option builder so the map, album and
+photos views cannot drift apart again (#802).
+*/
 export function applyTextFilters(
   base: Record<string, unknown>,
   filters: Pick<FilterState, 'description' | 'originalFileName' | 'ocr'>,
@@ -330,6 +375,14 @@ export function buildFilterContext(
 
   if (includes('isInAlbum') && state.isInAlbum === true) {
     context.isInAlbum = true;
+  }
+
+  if (includes('aspectClasses') && state.aspectClasses && state.aspectClasses.length > 0) {
+    context.aspectClasses = state.aspectClasses;
+  }
+
+  if (includes('hasUnidentifiedPeople') && state.hasUnidentifiedPeople === true) {
+    context.hasUnidentifiedPeople = true;
   }
 
   if (includes('country') && state.country) {
@@ -406,8 +459,11 @@ export function clearFilters(state: FilterState): FilterState {
     rating: undefined,
     mediaType: 'all',
     isFavorite: undefined,
+    sharedFavorites: undefined,
     isNotInAlbum: undefined,
     isInAlbum: undefined,
+    aspectClasses: [],
+    hasUnidentifiedPeople: undefined,
     dateAfter: undefined,
     dateBefore: undefined,
     selectedYear: undefined,

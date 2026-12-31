@@ -1,5 +1,6 @@
-import { Selectable, ShallowDehydrateObject } from 'kysely';
-import { MapAsset } from 'src/dtos/asset-response.dto';
+import { ControlledTransaction, Kysely, Selectable, ShallowDehydrateObject } from 'kysely';
+import { MapAsset } from 'src/dtos/asset-response.dto.js';
+import { PersonUserRole } from 'src/dtos/person.dto.js';
 import {
   AlbumUserRole,
   AssetFileType,
@@ -12,12 +13,35 @@ import {
   SourceType,
   UserAvatarColor,
   UserStatus,
-} from 'src/enum';
-import { AlbumTable } from 'src/schema/tables/album.table';
-import { AssetExifTable } from 'src/schema/tables/asset-exif.table';
-import { AssetTable } from 'src/schema/tables/asset.table';
-import { PluginTable } from 'src/schema/tables/plugin.table';
-import { UserMetadataItem } from 'src/types';
+} from 'src/enum.js';
+import { galleryColumns } from 'src/gallery/database.js';
+import { projectedDuration } from 'src/gallery/utils/projected-duration.js';
+import { DB } from 'src/schema/index.js';
+import { AlbumTable } from 'src/schema/tables/album.table.js';
+import { AssetExifTable } from 'src/schema/tables/asset-exif.table.js';
+import { AssetTable } from 'src/schema/tables/asset.table.js';
+import { PluginTable } from 'src/schema/tables/plugin.table.js';
+import type { UserMetadataItem } from 'src/types.js';
+
+export class TransactionHandle {
+  constructor(private trx: ControlledTransaction<DB>) {}
+
+  commit() {
+    return this.trx.commit().execute();
+  }
+
+  rollback() {
+    return this.trx.rollback().execute();
+  }
+
+  unwrap(): Kysely<DB> {
+    return this.trx;
+  }
+
+  [Symbol.asyncDispose]() {
+    return this.trx.isCommitted || this.trx.isRolledBack ? Promise.resolve() : this.rollback();
+  }
+}
 
 export type AuthUser = {
   id: string;
@@ -45,7 +69,6 @@ export type Library = {
   ownerId: string;
   createdAt: Date;
   updatedAt: Date;
-  createId: string;
   updateId: string;
   name: string;
   importPaths: string[];
@@ -80,6 +103,17 @@ export type ApiKey = {
   createdAt: Date;
   updatedAt: Date;
   permissions: Permission[];
+};
+
+export type Passkey = {
+  id: string;
+  name: string | null;
+  userId: string;
+  credentialId: string;
+  transports: string[];
+  createdAt: Date;
+  updatedAt: Date;
+  usedAt: Date | null;
 };
 
 export type Tag = {
@@ -134,13 +168,14 @@ export type User = {
 };
 
 export type UserAdmin = User & {
+  clusterGroupId: string;
   storageLabel: string | null;
   shouldChangePassword: boolean;
   isAdmin: boolean;
   createdAt: Date;
   updatedAt: Date;
   deletedAt: Date | null;
-  oauthId: string;
+  oauthId: string | null;
   quotaSizeInBytes: number | null;
   quotaUsageInBytes: number;
   status: UserStatus;
@@ -167,8 +202,8 @@ export type AuthSharedLink = {
   expiresAt: Date | null;
   userId: string;
   albumId: string | null;
-  /** #1018: the space this link was created from; the tether for non-owned assets. */
-  spaceId: string | null;
+  /** #1018: the space this link was created from (`shared_link_space`); the tether for non-owned assets. */
+  spaceId?: string | null;
   showExif: boolean;
   allowUpload: boolean;
   allowDownload: boolean;
@@ -191,7 +226,6 @@ export type SharedLink = {
   type: SharedLinkType;
   userId: string;
   slug: string | null;
-  spaceId: string | null;
 };
 
 export type Album = Selectable<AlbumTable> & {
@@ -201,6 +235,7 @@ export type Album = Selectable<AlbumTable> & {
 export type AuthSession = {
   id: string;
   hasElevatedPermission: boolean;
+  explicit: boolean;
 };
 
 export type Partner = {
@@ -241,11 +276,14 @@ export type Session = {
   isPendingSyncReset: boolean;
 };
 
-export type Exif = Omit<Selectable<AssetExifTable>, 'updatedAt' | 'updateId' | 'lockedProperties'>;
+export type Exif = Omit<
+  Selectable<AssetExifTable>,
+  'updatedAt' | 'updateId' | 'lockedProperties' | 'profileDescription' | 'colorspace' | 'bitsPerSample'
+>;
 
 export type Person = {
   createdAt: Date;
-  id: string;
+  personGroupId: string;
   ownerId: string;
   updatedAt: Date;
   updateId: string;
@@ -261,6 +299,8 @@ export type Person = {
   identityId: string | null;
 };
 
+export type PersonUser = User & { role: PersonUserRole };
+
 export type AssetFace = {
   id: string;
   deletedAt: Date | null;
@@ -271,137 +311,23 @@ export type AssetFace = {
   boundingBoxY2: number;
   imageHeight: number;
   imageWidth: number;
-  personId: string | null;
+  personGroupId: string | null;
   sourceType: SourceType;
   person?: ShallowDehydrateObject<Person> | null;
   updatedAt: Date;
   updateId: string;
   isVisible: boolean;
+  ownerId: string;
+  assetVisibility: AssetVisibility;
+  assetDeletedAt: Date | null;
 };
 
 export type Plugin = Selectable<PluginTable>;
 
-export type SharedSpace = {
-  id: string;
-  name: string;
-  description: string | null;
-  createdById: string;
-  thumbnailAssetId: string | null;
-  color: string | null;
-  thumbnailCropY: number | null;
-  faceRecognitionEnabled: boolean;
-  petsEnabled: boolean;
-  lastActivityAt: Date | null;
-  createdAt: Date;
-  updatedAt: Date;
-  createId: string;
-  updateId: string;
-};
-
-export type SharedSpaceMember = {
-  spaceId: string;
-  userId: string;
-  role: string;
-  joinedAt: Date;
-  showInTimeline: boolean;
-  sharePersonMetadata: boolean;
-  lastViewedAt: Date | null;
-  createdAt: Date;
-  updatedAt: Date;
-  createId: string;
-  updateId: string;
-};
-
-export type SharedSpaceAsset = {
-  spaceId: string;
-  assetId: string;
-  addedById: string | null;
-  addedAt: Date;
-  createdAt: Date;
-  updatedAt: Date;
-  createId: string;
-  updateId: string;
-};
-
-export type SharedSpaceActivity = {
-  id: string;
-  spaceId: string;
-  userId: string | null;
-  type: string;
-  data: Record<string, unknown>;
-  createdAt: Date;
-};
-
-export type SharedSpacePerson = {
-  id: string;
-  spaceId: string;
-  name: string;
-  representativeFaceId: string | null;
-  representativeFaceSource: 'auto' | 'manual';
-  isHidden: boolean;
-  type: string;
-  birthDate: string | null;
-  faceCount: number;
-  assetCount: number;
-  createdAt: Date;
-  updatedAt: Date;
-  updateId: string;
-  identityId: string | null;
-  nameSource: string;
-  nameSourceProfileType: string | null;
-  nameSourceProfileId: string | null;
-  nameSourceUpdatedAt: Date | null;
-  birthDateSource: string;
-  birthDateSourceProfileType: string | null;
-  birthDateSourceProfileId: string | null;
-  birthDateSourceUpdatedAt: Date | null;
-  personalPersonId?: string | null;
-  personalName?: string | null;
-  personalThumbnailPath?: string | null;
-  personalBirthDate?: Date | null;
-};
-
-export type SharedSpacePersonFace = {
-  personId: string;
-  assetFaceId: string;
-};
-
-export type SharedSpacePersonAlias = {
-  personId: string;
-  userId: string;
-  alias: string;
-};
-
-export type SharedSpaceLibrary = {
-  spaceId: string;
-  libraryId: string;
-  addedById: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-  createId: string;
-  updateId: string;
-};
-
-export type UserGroup = {
-  id: string;
-  name: string;
-  color: string | null;
-  origin: string;
-  createdById: string;
-  createdAt: Date;
-  updatedAt: Date;
-  createId: string;
-  updateId: string;
-};
-
-export type UserGroupMember = {
-  groupId: string;
-  userId: string;
-  addedAt: Date;
-};
+export * from 'src/gallery/database.js';
 
 const userColumns = ['id', 'name', 'email', 'avatarColor', 'profileImagePath', 'profileChangedAt'] as const;
-const userWithPrefixColumns = [
+const user2Columns = [
   'user2.id',
   'user2.name',
   'user2.email',
@@ -430,6 +356,8 @@ export const columns = {
     'asset.height',
     'asset.isEdited',
   ],
+  // #763: no isFavorite: the column is the owner's favorite, and search spans other users' assets.
+  // Callers project the caller's own via favoriteExistsFor(eb, options.authUserId).
   searchAsset: [
     'asset.id',
     'asset.updateId',
@@ -440,11 +368,10 @@ export const columns = {
     'asset.checksum',
     'asset.checksumAlgorithm',
     'asset.duplicateId',
-    'asset.duration',
+    projectedDuration,
     'asset.fileCreatedAt',
     'asset.fileModifiedAt',
     'asset.isExternal',
-    'asset.isFavorite',
     'asset.isOffline',
     'asset.isEdited',
     'asset.visibility',
@@ -499,9 +426,18 @@ export const columns = {
   authApiKey: ['api_key.id', 'api_key.permissions'],
   authSession: ['session.id', 'session.updatedAt', 'session.pinExpiresAt', 'session.appVersion'],
   user: userColumns,
-  userWithPrefix: userWithPrefixColumns,
+  user2: user2Columns,
+  userPrefix: [
+    'user.id',
+    'user.name',
+    'user.email',
+    'user.avatarColor',
+    'user.profileImagePath',
+    'user.profileChangedAt',
+  ],
   userAdmin: [
     ...userColumns,
+    'clusterGroupId',
     'createdAt',
     'updatedAt',
     'deletedAt',
@@ -516,6 +452,7 @@ export const columns = {
   ],
   tag: ['tag.id', 'tag.value', 'tag.createdAt', 'tag.updatedAt', 'tag.color', 'tag.parentId'],
   apiKey: ['id', 'name', 'userId', 'createdAt', 'updatedAt', 'permissions'],
+  passkey: ['id', 'name', 'userId', 'credentialId', 'transports', 'createdAt', 'updatedAt', 'usedAt'],
   notification: ['id', 'createdAt', 'level', 'type', 'title', 'description', 'data', 'readAt'],
   pluginMethod: [
     'plugin_method.name',
@@ -541,7 +478,7 @@ export const columns = {
     'asset.deletedAt',
     'asset.isFavorite',
     'asset.visibility',
-    'asset.duration',
+    projectedDuration,
     'asset.livePhotoVideoId',
     'asset.stackId',
     'asset.libraryId',
@@ -562,7 +499,7 @@ export const columns = {
     'asset.type',
     'asset.deletedAt',
     'asset.visibility',
-    'asset.duration',
+    projectedDuration,
     'asset.livePhotoVideoId',
     'asset.stackId',
     'asset.libraryId',
@@ -583,7 +520,7 @@ export const columns = {
     'asset.type',
     'asset.deletedAt',
     'asset.visibility',
-    'asset.duration',
+    projectedDuration,
     'asset.livePhotoVideoId',
     'asset.stackId',
     'asset.libraryId',
@@ -591,55 +528,25 @@ export const columns = {
     'asset.height',
     'asset.isEdited',
   ],
-  syncSharedSpaceAsset: [
-    'asset.id',
-    'asset.ownerId',
-    'asset.originalFileName',
-    'asset.thumbhash',
-    'asset.checksum',
-    'asset.fileCreatedAt',
-    'asset.fileModifiedAt',
-    'asset.createdAt',
-    'asset.localDateTime',
-    'asset.type',
-    'asset.deletedAt',
-    'asset.visibility',
-    'asset.duration',
-    'asset.livePhotoVideoId',
-    'asset.stackId',
-    'asset.libraryId',
-    'asset.width',
-    'asset.height',
-    'asset.isEdited',
-  ],
-  // syncAsset minus isFavorite — LibraryAssetSync masks the favorite flag per row
-  // (owner keeps it, other library members see false), like the other shared-scope
-  // sync column sets above (issue #743 item 1).
-  syncLibraryAsset: [
-    'asset.id',
-    'asset.ownerId',
-    'asset.originalFileName',
-    'asset.thumbhash',
-    'asset.checksum',
-    'asset.fileCreatedAt',
-    'asset.fileModifiedAt',
-    'asset.createdAt',
-    'asset.localDateTime',
-    'asset.type',
-    'asset.deletedAt',
-    'asset.visibility',
-    'asset.duration',
-    'asset.livePhotoVideoId',
-    'asset.stackId',
-    'asset.libraryId',
-    'asset.width',
-    'asset.height',
-    'asset.isEdited',
-  ],
+  ...galleryColumns,
   syncAlbumUser: ['album_user.albumId as albumId', 'album_user.userId as userId', 'album_user.role'],
   syncStack: ['stack.id', 'stack.createdAt', 'stack.updatedAt', 'stack.primaryAssetId', 'stack.ownerId'],
   syncUser: ['id', 'name', 'email', 'avatarColor', 'deletedAt', 'updateId', 'profileImagePath', 'profileChangedAt'],
   stack: ['stack.id', 'stack.primaryAssetId', 'ownerId'],
+  syncAssetFace: [
+    'asset_face.id',
+    'asset_face.assetId',
+    'asset_face.personGroupId as personId',
+    'asset_face.imageWidth',
+    'asset_face.imageHeight',
+    'asset_face.boundingBoxX1',
+    'asset_face.boundingBoxY1',
+    'asset_face.boundingBoxX2',
+    'asset_face.boundingBoxY2',
+    'asset_face.sourceType',
+    'asset_face.isVisible',
+    'asset_face.deletedAt',
+  ],
   syncAssetExif: [
     'asset_exif.assetId',
     'asset_exif.description',
@@ -694,9 +601,7 @@ export const columns = {
   exif: [
     'asset_exif.assetId',
     'asset_exif.autoStackId',
-    'asset_exif.bitsPerSample',
     'asset_exif.city',
-    'asset_exif.colorspace',
     'asset_exif.country',
     'asset_exif.dateTimeOriginal',
     'asset_exif.description',
@@ -716,7 +621,6 @@ export const columns = {
     'asset_exif.model',
     'asset_exif.modifyDate',
     'asset_exif.orientation',
-    'asset_exif.profileDescription',
     'asset_exif.projectionType',
     'asset_exif.rating',
     'asset_exif.state',

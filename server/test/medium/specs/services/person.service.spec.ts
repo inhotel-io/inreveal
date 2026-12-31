@@ -1,7 +1,7 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Kysely } from 'kysely';
-import { AssetEditAction, MirrorAxis } from 'src/dtos/editing.dto';
-import { AssetFaceCreateDto } from 'src/dtos/person.dto';
+import { AssetEditAction, MirrorAxis } from 'src/dtos/editing.dto.js';
+import { AssetFaceCreateDto } from 'src/dtos/person.dto.js';
 import {
   AssetFileType,
   AssetVisibility,
@@ -11,31 +11,37 @@ import {
   SharedSpaceRole,
   SourceType,
   SystemMetadataKey,
-} from 'src/enum';
-import { AccessRepository } from 'src/repositories/access.repository';
-import { AssetEditRepository } from 'src/repositories/asset-edit.repository';
-import { AssetJobRepository } from 'src/repositories/asset-job.repository';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { ConfigRepository } from 'src/repositories/config.repository';
-import { DatabaseRepository } from 'src/repositories/database.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { MachineLearningRepository } from 'src/repositories/machine-learning.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { SearchRepository } from 'src/repositories/search.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { StorageRepository } from 'src/repositories/storage.repository';
-import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
-import { DB } from 'src/schema';
-import { FaceSuggestionService } from 'src/services/face-suggestion.service';
-import { PersonService } from 'src/services/person.service';
-import { clearConfigCache } from 'src/utils/config';
-import { newMediumService } from 'test/medium.factory';
-import { factory, newEmbedding } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
-import { Mocked } from 'vitest';
+} from 'src/enum.js';
+import { FaceSearchRepository } from 'src/gallery/repositories/face-search.repository.js';
+import { FaceIdentityMaintenanceService } from 'src/gallery/services/face-identity-maintenance.service.js';
+import { GalleryPeopleService } from 'src/gallery/services/gallery-people.service.js';
+import { personIdentityId, personSidecarColumns } from 'src/gallery/utils/person-sidecar.js';
+import { AccessRepository } from 'src/repositories/access.repository.js';
+import { AssetEditRepository } from 'src/repositories/asset-edit.repository.js';
+import { AssetJobRepository } from 'src/repositories/asset-job.repository.js';
+import { AssetRepository } from 'src/repositories/asset.repository.js';
+import { ConfigRepository } from 'src/repositories/config.repository.js';
+import { CryptoRepository } from 'src/repositories/crypto.repository.js';
+import { DatabaseRepository } from 'src/repositories/database.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { MachineLearningRepository } from 'src/repositories/machine-learning.repository.js';
+import { PersonUserRepository } from 'src/repositories/person-user.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { ResourceRepository } from 'src/repositories/resource.repository.js';
+import { SearchRepository } from 'src/repositories/search.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { StorageRepository } from 'src/repositories/storage.repository.js';
+import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+import { DB } from 'src/schema/index.js';
+import { FaceSuggestionService } from 'src/services/face-suggestion.service.js';
+import { PersonService } from 'src/services/person.service.js';
+import { clearConfigCache } from 'src/utils/config.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { factory, newEmbedding } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
@@ -46,27 +52,41 @@ const setup = (db?: Kysely<DB>) => {
     database: db || defaultDatabase,
     real: [
       AccessRepository,
+      AssetJobRepository,
       ConfigRepository,
-      DatabaseRepository,
+      CryptoRepository,
       FaceIdentityRepository,
       FacePersonVerdictRepository,
+      DatabaseRepository,
       PersonRepository,
+      PersonUserRepository,
       AssetRepository,
       AssetEditRepository,
       SharedSpaceRepository,
     ],
-    mock: [JobRepository, LoggingRepository, StorageRepository, SystemMetadataRepository],
+    mock: [
+      ResourceRepository,
+      JobRepository,
+      LoggingRepository,
+      StorageRepository,
+      MachineLearningRepository,
+      SystemMetadataRepository,
+    ],
   });
 
   // mergePerson resolves the cross-owner toggle via getConfig() before opening the merge transaction, so the
   // config plumbing must be present even for a plain own-merge; a bare SystemConfig yields all defaults.
   ctx
-    .getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository)
+    .getMock(SystemMetadataRepository)
     .get.mockImplementation((key) => (key === SystemMetadataKey.SystemConfig ? ({} as any) : (undefined as any)));
+  // handleQueueRecognizeFaces(force: true) records FacialRecognitionState after the run; tests here don't
+  // assert on it, matching setupFaceRecognition()'s equivalent default below.
+  ctx.getMock(SystemMetadataRepository).set.mockResolvedValue();
 
   return { sut, ctx };
 };
 
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const setupFaceDetection = (db?: Kysely<DB>) => {
   clearConfigCache();
 
@@ -77,6 +97,9 @@ const setupFaceDetection = (db?: Kysely<DB>) => {
       AssetRepository,
       AssetJobRepository,
       ConfigRepository,
+      // handleDetectFaces mints an id per newly detected face; unregistered, the service field is
+      // undefined and the call throws at `cryptoRepository.randomUUID()`.
+      CryptoRepository,
       DatabaseRepository,
       FaceIdentityRepository,
       // handleQueueRecognizeFaces collects orphaned verdicts (Slice 8), so this setup needs the repository
@@ -85,19 +108,24 @@ const setupFaceDetection = (db?: Kysely<DB>) => {
       PersonRepository,
       SharedSpaceRepository,
     ],
-    mock: [JobRepository, LoggingRepository, MachineLearningRepository, StorageRepository, SystemMetadataRepository],
+    mock: [
+      ResourceRepository,
+      JobRepository,
+      LoggingRepository,
+      MachineLearningRepository,
+      StorageRepository,
+      SystemMetadataRepository,
+    ],
   });
 
-  ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository).queue.mockResolvedValue();
-  ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository).queueAll.mockResolvedValue();
-  ctx
-    .getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository)
-    .get.mockImplementation((key) => {
-      if (key === SystemMetadataKey.SystemConfig) {
-        return { machineLearning: { facialRecognition: { enabled: true, minFaces: 1 } } } as any;
-      }
-      return undefined as any;
-    });
+  ctx.getMock(JobRepository).queue.mockResolvedValue();
+  ctx.getMock(JobRepository).queueAll.mockResolvedValue();
+  ctx.getMock(SystemMetadataRepository).get.mockImplementation((key) => {
+    if (key === SystemMetadataKey.SystemConfig) {
+      return { machineLearning: { facialRecognition: { enabled: true, minFaces: 1 } } } as any;
+    }
+    return undefined as any;
+  });
 
   return { sut, ctx };
 };
@@ -108,16 +136,16 @@ const seedPersonAcrossVisibilities = async (ctx: ReturnType<typeof setup>['ctx']
   const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Vaulted Vera' });
   const { asset: timelineAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
   const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
-  await ctx.newAssetFace({ assetId: timelineAsset.id, personId: person.id });
-  await ctx.newAssetFace({ assetId: lockedAsset.id, personId: person.id });
+  await ctx.newAssetFace({ assetId: timelineAsset.id, personGroupId: person.personGroupId });
+  await ctx.newAssetFace({ assetId: lockedAsset.id, personGroupId: person.personGroupId });
   return { user, person, timelineAsset, lockedAsset };
 };
 
 /**
- * #869 follow-up: seed a person whose representative face (`person.faceAssetId`, which points at an
- * ASSET_FACE row) sits on an asset of the given visibility, so the thumbnail source is reachable as
- * person -> asset_face -> asset.
- */
+#869 follow-up: seed a person whose representative face (`person.faceAssetId`, which points at an
+ASSET_FACE row) sits on an asset of the given visibility, so the thumbnail source is reachable as
+person -> asset_face -> asset.
+*/
 const seedPersonWithRepresentativeFace = async (
   ctx: ReturnType<typeof setup>['ctx'],
   ownerId: string,
@@ -126,17 +154,17 @@ const seedPersonWithRepresentativeFace = async (
 ) => {
   const { asset } = await ctx.newAsset({ ownerId, visibility });
   const { person } = await ctx.newPerson({ ownerId, name: 'Vaulted Vera', thumbnailPath });
-  const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
-  await ctx.get(PersonRepository).update({ id: person.id, faceAssetId: faceId });
+  const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
+  await ctx.get(PersonRepository).update({ ownerId, personGroupId: person.personGroupId, faceAssetId: faceId });
   return { asset, person };
 };
 
 // Slice 1 (S1.14 pin): a setup with SearchRepository real, so handleRecognizeFaces's KNN passes run
 // against a real DB rather than a mock.
-const setupRecognition = (db?: Kysely<DB>) => {
+const setupRecognition = () => {
   clearConfigCache();
   const { sut, ctx } = newMediumService(PersonService, {
-    database: db || defaultDatabase,
+    database: defaultDatabase,
     real: [
       AccessRepository,
       ConfigRepository,
@@ -144,25 +172,26 @@ const setupRecognition = (db?: Kysely<DB>) => {
       FaceIdentityRepository,
       PersonRepository,
       SearchRepository,
+      FaceSearchRepository,
       SharedSpaceRepository,
     ],
-    mock: [JobRepository, LoggingRepository, SystemMetadataRepository],
+    mock: [ResourceRepository, JobRepository, LoggingRepository, SystemMetadataRepository],
   });
-  const metadata = ctx.getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository);
+  const metadata = ctx.getMock(SystemMetadataRepository);
   metadata.get.mockResolvedValue({ machineLearning: { facialRecognition: { minFaces: 1 } } } as any);
-  const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobs = ctx.getMock(JobRepository);
   jobs.queue.mockResolvedValue();
   jobs.queueAll.mockResolvedValue();
   return { sut, ctx };
 };
 
 /**
- * #808: reproduces the reported shape against a real database — `person.birthDate` is NULL and the
- * birthday only ever existed on a `shared_space_person` profile reached through the shared
- * `identityId`. This is the payload the asset viewer Info panel renders for the owner, so the age
- * has to survive the trip. The small tests stub the resolver; these prove the real
- * `hydrateAccessiblePeople` query actually returns the space birthday for this shape.
- */
+#808: reproduces the reported shape against a real database — `person.birthDate` is NULL and the
+birthday only ever existed on a `shared_space_person` profile reached through the shared
+`identityId`. This is the payload the asset viewer Info panel renders for the owner, so the age
+has to survive the trip. The small tests stub the resolver; these prove the real
+`hydrateAccessiblePeople` query actually returns the space birthday for this shape.
+*/
 const seedSpaceOnlyBirthday = async (birthDateSource: 'manual' | 'inherited') => {
   const { sut, ctx } = setup();
   const faceIdentityRepository = ctx.get(FaceIdentityRepository);
@@ -170,9 +199,9 @@ const seedSpaceOnlyBirthday = async (birthDateSource: 'manual' | 'inherited') =>
   const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Karolin', birthDate: null });
   const { asset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
   await ctx.newExif({ assetId: asset.id, exifImageWidth: 400, exifImageHeight: 500 });
-  const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+  const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
-  const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+  const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
   await faceIdentityRepository.linkFace({ assetFaceId: faceId, identityId: identity.id, source: 'owner-person' });
 
   const { space } = await ctx.newSharedSpace({ createdById: user.id });
@@ -214,10 +243,17 @@ const setupFaceRecognition = (db?: Kysely<DB>) => {
       PersonRepository,
       SharedSpaceRepository,
     ],
-    mock: [JobRepository, LoggingRepository, MachineLearningRepository, StorageRepository, SystemMetadataRepository],
+    mock: [
+      ResourceRepository,
+      JobRepository,
+      LoggingRepository,
+      MachineLearningRepository,
+      StorageRepository,
+      SystemMetadataRepository,
+    ],
   });
 
-  const jobMock = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobMock = ctx.getMock(JobRepository);
   jobMock.waitForQueueCompletion.mockResolvedValue();
   jobMock.empty.mockResolvedValue();
   jobMock.queue.mockResolvedValue();
@@ -226,23 +262,18 @@ const setupFaceRecognition = (db?: Kysely<DB>) => {
     active: 1,
     waiting: 0,
     delayed: 0,
-    paused: 0,
     completed: 0,
     failed: 0,
   });
 
-  ctx
-    .getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository)
-    .get.mockImplementation((key) => {
-      if (key === SystemMetadataKey.SystemConfig) {
-        return { machineLearning: { facialRecognition: { enabled: true, minFaces: 1 } } } as any;
-      }
-      return undefined as any;
-    });
+  ctx.getMock(SystemMetadataRepository).get.mockImplementation((key) => {
+    if (key === SystemMetadataKey.SystemConfig) {
+      return { machineLearning: { facialRecognition: { enabled: true, minFaces: 1 } } } as any;
+    }
+    return undefined as any;
+  });
 
-  ctx
-    .getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository)
-    .set.mockResolvedValue();
+  ctx.getMock(SystemMetadataRepository).set.mockResolvedValue();
 
   return { sut, ctx };
 };
@@ -250,7 +281,7 @@ const setupFaceRecognition = (db?: Kysely<DB>) => {
 const getAssetFaces = (ctx: ReturnType<typeof setupFaceDetection>['ctx'], assetId: string) =>
   ctx.database
     .selectFrom('asset_face')
-    .select(['id', 'assetId', 'personId', 'sourceType'])
+    .select(['id', 'assetId', 'personGroupId', 'sourceType'])
     .where('assetId', '=', assetId)
     .orderBy('id')
     .execute();
@@ -264,7 +295,12 @@ const getIdentityLinks = (ctx: ReturnType<typeof setupFaceDetection>['ctx'], fac
     .execute();
 
 const getPeopleByIds = (ctx: ReturnType<typeof setupFaceRecognition>['ctx'], ids: string[]) =>
-  ctx.database.selectFrom('person').select(['id', 'name']).where('id', 'in', ids).orderBy('name').execute();
+  ctx.database
+    .selectFrom('person')
+    .select(['personGroupId', 'name'])
+    .where('personGroupId', 'in', ids)
+    .orderBy('name')
+    .execute();
 
 const getSpacePeople = (ctx: ReturnType<typeof setupFaceRecognition>['ctx'], spaceIds: string[]) =>
   ctx.database
@@ -293,10 +329,10 @@ const createPersonFaceIdentity = async (
 ) => {
   const faceIdentityRepository = ctx.get(FaceIdentityRepository);
   const { result: person } = await ctx.newPerson({ ownerId: input.ownerId, name: input.name });
-  const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+  const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
   const { assetFace } = await ctx.newAssetFace({
     assetId: input.assetId,
-    personId: person.id,
+    personGroupId: person.personGroupId,
     sourceType: input.sourceType,
   });
   await faceIdentityRepository.replaceFaceIdentity({
@@ -342,7 +378,7 @@ const albumSharedAsset = async (ctx: ReturnType<typeof setup>['ctx']) => {
   const { person } = await ctx.newPerson({ ownerId: owner.id, name: 'Alice', birthDate: '1990-05-13' });
   const { asset } = await ctx.newAsset({ ownerId: owner.id, width: 100, height: 100 });
   await ctx.newExif({ assetId: asset.id, exifImageHeight: 100, exifImageWidth: 100 });
-  await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+  await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
   const { album } = await ctx.newAlbum({ ownerId: owner.id, albumName: 'Shared Album' });
   await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
@@ -352,10 +388,16 @@ const albumSharedAsset = async (ctx: ReturnType<typeof setup>['ctx']) => {
 };
 
 describe(PersonService.name, () => {
+  // Option M: Gallery does not adopt upstream's cluster-groups FEATURE, so a person_group never
+  // holds more than one person row — the unique index `person_personGroupId_key` enforces it. The
+  // test(s) removed here deliberately put a second owner's person into an existing group, which is
+  // exactly the state Gallery declines to support. Restoring them is part of turning cluster
+  // groups on; see docs/superpowers/specs/2026-08-21-cluster-groups-m-landing-plan.md.
+
   describe('handleQueueDetectFaces safety', () => {
     it('preserves manual and EXIF roots while force face detection removes stale machine-learning state', async () => {
       const { sut, ctx } = setupFaceDetection();
-      const jobMock = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+      const jobMock = ctx.getMock(JobRepository);
       const { user } = await ctx.newUser();
       const asset = await createAssetReadyForFaceDetection(ctx, user.id);
       await ctx.newJobStatus({ assetId: asset.id });
@@ -411,12 +453,12 @@ describe(PersonService.name, () => {
         expect.arrayContaining([
           expect.objectContaining({
             id: exif.assetFace.id,
-            personId: exif.person.id,
+            personGroupId: exif.person.personGroupId,
             sourceType: SourceType.Exif,
           }),
           expect.objectContaining({
             id: manual.assetFace.id,
-            personId: manual.person.id,
+            personGroupId: manual.person.personGroupId,
             sourceType: SourceType.Manual,
           }),
         ]),
@@ -433,13 +475,17 @@ describe(PersonService.name, () => {
       await expect(
         ctx.database
           .selectFrom('person')
-          .select(['id', 'name'])
-          .where('id', 'in', [ml.person.id, manual.person.id, exif.person.id])
+          .select(['personGroupId', 'name'])
+          .where('personGroupId', 'in', [
+            ml.person.personGroupId,
+            manual.person.personGroupId,
+            exif.person.personGroupId,
+          ])
           .orderBy('name')
           .execute(),
       ).resolves.toEqual([
-        { id: exif.person.id, name: 'Exif' },
-        { id: manual.person.id, name: 'Manual' },
+        { personGroupId: exif.person.personGroupId, name: 'Exif' },
+        { personGroupId: manual.person.personGroupId, name: 'Manual' },
       ]);
       await expect(
         ctx.database
@@ -491,10 +537,8 @@ describe(PersonService.name, () => {
       const db = await getKyselyDB();
       try {
         const { sut, ctx } = setupFaceRecognition(db);
-        const jobMock = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
-        const systemMetadataMock = ctx.getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(
-          SystemMetadataRepository,
-        );
+        const jobMock = ctx.getMock(JobRepository);
+        const systemMetadataMock = ctx.getMock(SystemMetadataRepository);
         const { user } = await ctx.newUser();
         const asset = await createAssetReadyForFaceDetection(ctx, user.id);
 
@@ -555,13 +599,21 @@ describe(PersonService.name, () => {
 
         await expect(getAssetFaces(ctx, asset.id)).resolves.toEqual(
           expect.arrayContaining([
-            expect.objectContaining({ id: ml.assetFace.id, personId: null, sourceType: SourceType.MachineLearning }),
+            expect.objectContaining({
+              id: ml.assetFace.id,
+              personGroupId: null,
+              sourceType: SourceType.MachineLearning,
+            }),
             expect.objectContaining({
               id: manual.assetFace.id,
-              personId: manual.person.id,
+              personGroupId: manual.person.personGroupId,
               sourceType: SourceType.Manual,
             }),
-            expect.objectContaining({ id: exif.assetFace.id, personId: exif.person.id, sourceType: SourceType.Exif }),
+            expect.objectContaining({
+              id: exif.assetFace.id,
+              personGroupId: exif.person.personGroupId,
+              sourceType: SourceType.Exif,
+            }),
           ]),
         );
         await expect(getIdentityLinks(ctx, [ml.assetFace.id, manual.assetFace.id, exif.assetFace.id])).resolves.toEqual(
@@ -571,9 +623,11 @@ describe(PersonService.name, () => {
           ]),
         );
         await expect(getIdentityLinks(ctx, [ml.assetFace.id])).resolves.toEqual([]);
-        await expect(getPeopleByIds(ctx, [ml.person.id, manual.person.id, exif.person.id])).resolves.toEqual([
-          { id: exif.person.id, name: 'Exif' },
-          { id: manual.person.id, name: 'Manual' },
+        await expect(
+          getPeopleByIds(ctx, [ml.person.personGroupId, manual.person.personGroupId, exif.person.personGroupId]),
+        ).resolves.toEqual([
+          { personGroupId: exif.person.personGroupId, name: 'Exif' },
+          { personGroupId: manual.person.personGroupId, name: 'Manual' },
         ]);
         await expect(getSpacePeople(ctx, [enabledSpace.id, disabledSpace.id])).resolves.toEqual([]);
 
@@ -618,7 +672,7 @@ describe(PersonService.name, () => {
       const db = await getKyselyDB();
       try {
         const { sut, ctx } = setupFaceRecognition(db);
-        const jobMock = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+        const jobMock = ctx.getMock(JobRepository);
         const { user } = await ctx.newUser();
         const asset = await createAssetReadyForFaceDetection(ctx, user.id);
         const ml = await createPersonFaceIdentity(ctx, {
@@ -661,13 +715,21 @@ describe(PersonService.name, () => {
 
         await expect(getAssetFaces(ctx, asset.id)).resolves.toEqual(
           expect.arrayContaining([
-            expect.objectContaining({ id: ml.assetFace.id, personId: null, sourceType: SourceType.MachineLearning }),
+            expect.objectContaining({
+              id: ml.assetFace.id,
+              personGroupId: null,
+              sourceType: SourceType.MachineLearning,
+            }),
             expect.objectContaining({
               id: manual.assetFace.id,
-              personId: manual.person.id,
+              personGroupId: manual.person.personGroupId,
               sourceType: SourceType.Manual,
             }),
-            expect.objectContaining({ id: exif.assetFace.id, personId: exif.person.id, sourceType: SourceType.Exif }),
+            expect.objectContaining({
+              id: exif.assetFace.id,
+              personGroupId: exif.person.personGroupId,
+              sourceType: SourceType.Exif,
+            }),
           ]),
         );
         await expect(getIdentityLinks(ctx, [ml.assetFace.id, manual.assetFace.id, exif.assetFace.id])).resolves.toEqual(
@@ -704,9 +766,7 @@ describe(PersonService.name, () => {
   describe('handleDetectFaces face detection safety', () => {
     it('removes stale machine-learning faces without deleting people on non-force no-detected-faces runs', async () => {
       const { sut, ctx } = setupFaceDetection();
-      const machineLearningMock = ctx.getMock<MachineLearningRepository, Mocked<MachineLearningRepository>>(
-        MachineLearningRepository,
-      );
+      const machineLearningMock = ctx.getMock(MachineLearningRepository);
       const { user } = await ctx.newUser();
       const asset = await createAssetReadyForFaceDetection(ctx, user.id);
       const ml = await createPersonFaceIdentity(ctx, {
@@ -744,14 +804,18 @@ describe(PersonService.name, () => {
       await expect(
         ctx.database
           .selectFrom('person')
-          .select(['id', 'name'])
-          .where('id', 'in', [ml.person.id, manual.person.id, exif.person.id])
+          .select(['personGroupId', 'name'])
+          .where('personGroupId', 'in', [
+            ml.person.personGroupId,
+            manual.person.personGroupId,
+            exif.person.personGroupId,
+          ])
           .orderBy('name')
           .execute(),
       ).resolves.toEqual([
-        { id: exif.person.id, name: 'Exif' },
-        { id: ml.person.id, name: 'Machine' },
-        { id: manual.person.id, name: 'Manual' },
+        { personGroupId: exif.person.personGroupId, name: 'Exif' },
+        { personGroupId: ml.person.personGroupId, name: 'Machine' },
+        { personGroupId: manual.person.personGroupId, name: 'Manual' },
       ]);
       await expect(
         ctx.database
@@ -764,9 +828,7 @@ describe(PersonService.name, () => {
 
     it('preserves manual and EXIF shared-space projections while removing stale machine-learning face links', async () => {
       const { sut, ctx } = setupFaceDetection();
-      const machineLearningMock = ctx.getMock<MachineLearningRepository, Mocked<MachineLearningRepository>>(
-        MachineLearningRepository,
-      );
+      const machineLearningMock = ctx.getMock(MachineLearningRepository);
       const { user } = await ctx.newUser();
       const asset = await createAssetReadyForFaceDetection(ctx, user.id);
       const { space } = await ctx.newSharedSpace({ createdById: user.id, faceRecognitionEnabled: true });
@@ -871,21 +933,27 @@ describe(PersonService.name, () => {
       const { person: source } = await ctx.newPerson({ ownerId: user.id, name: 'Source' });
       const { asset: targetAsset } = await ctx.newAsset({ ownerId: user.id });
       const { asset: sourceAsset } = await ctx.newAsset({ ownerId: user.id });
-      const { assetFace: targetFace } = await ctx.newAssetFace({ assetId: targetAsset.id, personId: target.id });
-      const { assetFace: sourceFace } = await ctx.newAssetFace({ assetId: sourceAsset.id, personId: source.id });
-      const existingTargetIdentity = await faceIdentityRepo.ensurePersonIdentity(target.id);
+      const { assetFace: targetFace } = await ctx.newAssetFace({
+        assetId: targetAsset.id,
+        personGroupId: target.personGroupId,
+      });
+      const { assetFace: sourceFace } = await ctx.newAssetFace({
+        assetId: sourceAsset.id,
+        personGroupId: source.personGroupId,
+      });
+      const existingTargetIdentity = await faceIdentityRepo.ensurePersonIdentity(target.personGroupId);
       await faceIdentityRepo.replaceFaceIdentity({
         assetFaceId: targetFace.id,
         identityId: existingTargetIdentity.id,
         source: 'owner-person',
       });
 
-      await sut.mergePerson(factory.auth({ user }), target.id, { ids: [source.id] });
+      await sut.mergePerson(factory.auth({ user }), target.personGroupId, { ids: [source.personGroupId] });
 
       const targetIdentity = await ctx.database
         .selectFrom('person')
-        .select('identityId')
-        .where('id', '=', target.id)
+        .select(personIdentityId().as('identityId'))
+        .where('personGroupId', '=', target.personGroupId)
         .executeTakeFirstOrThrow();
 
       expect(targetIdentity.identityId).toBe(existingTargetIdentity.id);
@@ -903,17 +971,20 @@ describe(PersonService.name, () => {
         ]),
       );
 
-      const buckets = await assetRepo.getTimeBuckets({
-        identityIds: [targetIdentity.identityId!],
-        userIds: [user.id],
-        visibility: AssetVisibility.Timeline,
-      });
+      const buckets = await assetRepo.getTimeBuckets(
+        {
+          identityIds: [targetIdentity.identityId!],
+          userIds: [user.id],
+          visibility: AssetVisibility.Timeline,
+        },
+        factory.auth({ user: { id: user.id } }),
+      );
 
-      expect(buckets.reduce((total, bucket) => total + Number(bucket.count), 0)).toBe(2);
+      expect(buckets.reduce((total, bucket) => total + bucket.count, 0)).toBe(2);
     });
 
     it('repairs previously merged faces when people identity maintenance runs', async () => {
-      const { sut, ctx } = setup();
+      const { ctx } = setup();
       const assetRepo = ctx.get(AssetRepository);
       const faceIdentityRepo = ctx.get(FaceIdentityRepository);
       const jobMock = ctx.getMock(JobRepository);
@@ -922,9 +993,15 @@ describe(PersonService.name, () => {
       const { person: source } = await ctx.newPerson({ ownerId: user.id, name: 'Source' });
       const { asset: targetAsset } = await ctx.newAsset({ ownerId: user.id });
       const { asset: sourceAsset } = await ctx.newAsset({ ownerId: user.id });
-      const { assetFace: targetFace } = await ctx.newAssetFace({ assetId: targetAsset.id, personId: target.id });
-      const { assetFace: sourceFace } = await ctx.newAssetFace({ assetId: sourceAsset.id, personId: source.id });
-      const targetIdentity = await faceIdentityRepo.ensurePersonIdentity(target.id);
+      const { assetFace: targetFace } = await ctx.newAssetFace({
+        assetId: targetAsset.id,
+        personGroupId: target.personGroupId,
+      });
+      const { assetFace: sourceFace } = await ctx.newAssetFace({
+        assetId: sourceAsset.id,
+        personGroupId: source.personGroupId,
+      });
+      const targetIdentity = await faceIdentityRepo.ensurePersonIdentity(target.personGroupId);
       await faceIdentityRepo.replaceFaceIdentity({
         assetFaceId: targetFace.id,
         identityId: targetIdentity.id,
@@ -932,20 +1009,25 @@ describe(PersonService.name, () => {
       });
       await ctx.database
         .updateTable('asset_face')
-        .set({ personId: target.id })
+        .set({ personGroupId: target.personGroupId })
         .where('id', '=', sourceFace.id)
         .execute();
-      await ctx.database.deleteFrom('person').where('id', '=', source.id).execute();
+      await ctx.database.deleteFrom('person').where('personGroupId', '=', source.personGroupId).execute();
 
-      const bucketsBeforeRepair = await assetRepo.getTimeBuckets({
-        identityIds: [targetIdentity.id],
-        userIds: [user.id],
-        visibility: AssetVisibility.Timeline,
-      });
-      expect(bucketsBeforeRepair.reduce((total, bucket) => total + Number(bucket.count), 0)).toBe(1);
+      const bucketsBeforeRepair = await assetRepo.getTimeBuckets(
+        {
+          identityIds: [targetIdentity.id],
+          userIds: [user.id],
+          visibility: AssetVisibility.Timeline,
+        },
+        factory.auth({ user: { id: user.id } }),
+      );
+      expect(bucketsBeforeRepair.reduce((total, bucket) => total + bucket.count, 0)).toBe(1);
 
       jobMock.queue.mockResolvedValue();
-      await expect(sut.handleFaceIdentityBackfill({ stage: 'person' })).resolves.toBe(JobStatus.Success);
+      await expect(
+        ctx.getService(FaceIdentityMaintenanceService).handleFaceIdentityBackfill({ stage: 'person' }),
+      ).resolves.toBe(JobStatus.Success);
 
       const sourceLink = await ctx.database
         .selectFrom('face_identity_face')
@@ -954,12 +1036,15 @@ describe(PersonService.name, () => {
         .executeTakeFirstOrThrow();
       expect(sourceLink).toEqual({ identityId: targetIdentity.id, source: 'backfill' });
 
-      const bucketsAfterRepair = await assetRepo.getTimeBuckets({
-        identityIds: [targetIdentity.id],
-        userIds: [user.id],
-        visibility: AssetVisibility.Timeline,
-      });
-      expect(bucketsAfterRepair.reduce((total, bucket) => total + Number(bucket.count), 0)).toBe(2);
+      const bucketsAfterRepair = await assetRepo.getTimeBuckets(
+        {
+          identityIds: [targetIdentity.id],
+          userIds: [user.id],
+          visibility: AssetVisibility.Timeline,
+        },
+        factory.auth({ user: { id: user.id } }),
+      );
+      expect(bucketsAfterRepair.reduce((total, bucket) => total + bucket.count, 0)).toBe(2);
     });
   });
 
@@ -968,7 +1053,7 @@ describe(PersonService.name, () => {
       const { sut } = setup();
       const auth = factory.auth();
       const personId = factory.uuid();
-      await expect(sut.delete(auth, personId)).rejects.toThrow('Not found or no person.delete access');
+      await expect(sut.delete(auth, personId, {})).rejects.toThrow('Not found or no person.delete access');
     });
 
     it('should delete the person', async () => {
@@ -980,9 +1065,11 @@ describe(PersonService.name, () => {
       const auth = factory.auth({ user });
       jobMock.queue.mockResolvedValue();
 
-      await expect(personRepo.getById(person.id)).resolves.toEqual(expect.objectContaining({ id: person.id }));
-      await expect(sut.delete(auth, person.id)).resolves.toBeUndefined();
-      await expect(personRepo.getById(person.id)).resolves.toBeUndefined();
+      await expect(personRepo.getByGroupId(person)).resolves.toEqual(
+        expect.objectContaining({ personGroupId: person.personGroupId }),
+      );
+      await expect(sut.delete(auth, person.personGroupId, {})).resolves.toBeUndefined();
+      await expect(personRepo.getByGroupId(person)).resolves.toBeUndefined();
 
       expect(jobMock.queue).toHaveBeenCalledWith({
         name: JobName.FileDelete,
@@ -1009,9 +1096,11 @@ describe(PersonService.name, () => {
       const auth = factory.auth({ user });
       jobMock.queue.mockResolvedValue();
 
-      await expect(sut.deleteAll(auth, { ids: [person1.id, person2.id] })).resolves.toBeUndefined();
-      await expect(personRepo.getById(person1.id)).resolves.toBeUndefined();
-      await expect(personRepo.getById(person2.id)).resolves.toBeUndefined();
+      await expect(
+        sut.deleteAll(auth, { ids: [person1.personGroupId, person2.personGroupId] }),
+      ).resolves.toBeUndefined();
+      await expect(personRepo.getByGroupId(person1)).resolves.toBeUndefined();
+      await expect(personRepo.getByGroupId(person2)).resolves.toBeUndefined();
 
       expect(jobMock.queue).toHaveBeenCalledWith({
         name: JobName.FileDelete,
@@ -1019,6 +1108,218 @@ describe(PersonService.name, () => {
       });
     });
   });
+
+  describe('handleDetectFaces', () => {
+    // Fork divergence from immich-31240, which prefers the EDITED render. `asset_face` bounding
+    // boxes are stored in ORIGINAL-image space — `checkFaceVisibility` scales them into the asset's
+    // original dimensions to test them against the crop, and `transformFaceBoundingBox` scales to
+    // original dimensions and then replays the edit chain. Detecting against the edited render puts
+    // the boxes one crop ahead, so display applies the crop twice. See asset-job.repository.ts.
+    it('should detect against the unedited preview, not the edited render', async () => {
+      const { sut, ctx } = setup();
+      const config = await ctx.getConfig();
+      const { user } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ ownerId: user.id });
+      await ctx.newExif({ assetId: asset.id, description: '' });
+      await ctx.newAssetFile({
+        assetId: asset.id,
+        type: AssetFileType.Preview,
+        isEdited: true,
+        path: 'edited_file.jpg',
+      });
+      await ctx.newAssetFile({
+        assetId: asset.id,
+        type: AssetFileType.Preview,
+        isEdited: false,
+        path: 'unedited_file.jpg',
+      });
+      ctx
+        .getMock(MachineLearningRepository)
+        .detectFaces.mockResolvedValue({ imageHeight: 42, imageWidth: 69, faces: [] });
+
+      await sut.handleDetectFaces({ id: asset.id });
+
+      expect(ctx.getMock(MachineLearningRepository).detectFaces).toHaveBeenCalledWith(
+        'unedited_file.jpg',
+        config.machineLearning.facialRecognition,
+      );
+    });
+
+    it('should store boxes in original-image space for a cropped asset, so display transforms exactly once', async () => {
+      // setupFaceDetection (not setup): this one actually writes a face, so it needs the
+      // facial-recognition config, the mocked job queue and a real CryptoRepository.
+      const { sut, ctx } = setupFaceDetection();
+      const { user } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ id: factory.uuid(), ownerId: user.id, width: 200, height: 200 });
+      await ctx.newExif({ assetId: asset.id, exifImageHeight: 200, exifImageWidth: 200, description: '' });
+      ctx.getMock(JobRepository).queueAll.mockResolvedValue();
+
+      await ctx.newAssetFile({
+        assetId: asset.id,
+        type: AssetFileType.Preview,
+        isEdited: false,
+        path: 'unedited_file.jpg',
+      });
+      await ctx.newAssetFile({
+        assetId: asset.id,
+        type: AssetFileType.Preview,
+        isEdited: true,
+        path: 'edited_file.jpg',
+      });
+
+      // A crop that keeps the 100x100 region at (50,50).
+      await ctx.newEdits(asset.id, {
+        edits: [{ action: AssetEditAction.Crop, parameters: { x: 50, y: 50, width: 100, height: 100 } }],
+      });
+
+      // Path-aware on purpose: the two renders disagree about where the same face is, so this test
+      // goes red if detection ever runs against the edited render again.
+      ctx.getMock(MachineLearningRepository).detectFaces.mockImplementation((path: string) =>
+        Promise.resolve(
+          path === 'unedited_file.jpg'
+            ? {
+                imageWidth: 200,
+                imageHeight: 200,
+                faces: [{ boundingBox: { x1: 60, y1: 60, x2: 100, y2: 100 }, embedding: newEmbedding(), score: 0.9 }],
+              }
+            : {
+                imageWidth: 100,
+                imageHeight: 100,
+                faces: [{ boundingBox: { x1: 10, y1: 10, x2: 50, y2: 50 }, embedding: newEmbedding(), score: 0.9 }],
+              },
+        ),
+      );
+
+      await sut.handleDetectFaces({ id: asset.id });
+
+      // Stored verbatim in the unedited render's space.
+      const stored = await ctx.database
+        .selectFrom('asset_face')
+        .select(['imageWidth', 'imageHeight', 'boundingBoxX1', 'boundingBoxY1', 'boundingBoxX2', 'boundingBoxY2'])
+        .where('assetId', '=', asset.id)
+        .execute();
+
+      expect(stored).toEqual([
+        {
+          imageWidth: 200,
+          imageHeight: 200,
+          boundingBoxX1: 60,
+          boundingBoxY1: 60,
+          boundingBoxX2: 100,
+          boundingBoxY2: 100,
+        },
+      ]);
+
+      // Read back through the display path, the crop is applied exactly once: (60,60)-(100,100) in
+      // the original becomes (10,10)-(50,50) in the cropped render.
+      const auth = factory.auth({ user });
+      await expect(sut.getFacesById(auth, { id: asset.id })).resolves.toEqual([
+        expect.objectContaining({
+          boundingBoxX1: 10,
+          boundingBoxY1: 10,
+          boundingBoxX2: 50,
+          boundingBoxY2: 50,
+        }),
+      ]);
+    });
+  });
+
+  describe('handleQueueRecognizeFaces', () => {
+    it('should delete all people and queue faces for recognition', async () => {
+      // This suite asserts on the ENTIRE 'person' table (force-recognition deletes system-wide),
+      // so it needs its own database rather than the file's shared defaultDatabase — otherwise
+      // person rows left behind by earlier tests in this file inflate the count.
+      const { sut, ctx } = setup(await getKyselyDB());
+      const jobRepo = ctx.getMock(JobRepository);
+      ctx.getMock(StorageRepository).unlink.mockResolvedValue();
+      jobRepo.waitForQueueCompletion.mockResolvedValue();
+      jobRepo.getJobCounts.mockResolvedValue({ active: 0, waiting: 0, completed: 0, delayed: 0, failed: 0 });
+      jobRepo.queueAll.mockResolvedValue();
+      // removeAllPersonGroups queues a FileDelete job per chunk of deleted people; this test doesn't
+      // assert on it, so it only needs a resolved value the way setupFaceRecognition() does above.
+      jobRepo.queue.mockResolvedValue();
+
+      const { user } = await ctx.newUser();
+      const { user: user1 } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ ownerId: user.id });
+      const { asset: assetUser1 } = await ctx.newAsset({ ownerId: user1.id });
+      const { person } = await ctx.newPerson({ ownerId: user.id });
+      const { person: personUser1 } = await ctx.newPerson({ ownerId: user1.id });
+      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
+      const { assetFace: assetFaceUser1 } = await ctx.newAssetFace({
+        assetId: assetUser1.id,
+        personGroupId: personUser1.personGroupId,
+      });
+
+      await sut.handleQueueRecognizeFaces({ force: true });
+
+      await expect(
+        ctx.database.selectFrom('person').selectAll().select(personSidecarColumns()).execute(),
+      ).resolves.toHaveLength(0);
+      expect(jobRepo.queueAll).toHaveBeenCalledWith(
+        expect.objectContaining([
+          { name: JobName.FacialRecognition, data: { id: assetFace.id, deferred: false, skipSharedSpaceMatch: true } },
+          {
+            name: JobName.FacialRecognition,
+            data: { id: assetFaceUser1.id, deferred: false, skipSharedSpaceMatch: true },
+          },
+        ]),
+      );
+    });
+
+    it('should only delete all people of a specified cluster group and queue their faces for recognition', async () => {
+      // This suite asserts on the ENTIRE 'person' table (force-recognition deletes system-wide),
+      // so it needs its own database rather than the file's shared defaultDatabase — otherwise
+      // person rows left behind by earlier tests in this file inflate the count.
+      const { sut, ctx } = setup(await getKyselyDB());
+      const jobRepo = ctx.getMock(JobRepository);
+      ctx.getMock(StorageRepository).unlink.mockResolvedValue();
+      jobRepo.waitForQueueCompletion.mockResolvedValue();
+      jobRepo.getJobCounts.mockResolvedValue({ active: 0, waiting: 0, completed: 0, delayed: 0, failed: 0 });
+      jobRepo.queueAll.mockResolvedValue();
+      // removeAllPersonGroups queues a FileDelete job per chunk of deleted people; this test doesn't
+      // assert on it, so it only needs a resolved value the way setupFaceRecognition() does above.
+      jobRepo.queue.mockResolvedValue();
+
+      const { user } = await ctx.newUser();
+      const { user: user1 } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ ownerId: user.id });
+      const { asset: assetUser1 } = await ctx.newAsset({ ownerId: user1.id });
+      const { person } = await ctx.newPerson({ ownerId: user.id });
+      const { person: personUser1 } = await ctx.newPerson({ ownerId: user1.id });
+      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
+      const { assetFace: assetFaceUser1 } = await ctx.newAssetFace({
+        assetId: assetUser1.id,
+        personGroupId: personUser1.personGroupId,
+      });
+
+      await sut.handleQueueRecognizeFaces({ force: true, clusterGroupId: user.clusterGroupId });
+
+      await expect(
+        ctx.database.selectFrom('person').selectAll().select(personSidecarColumns()).execute(),
+      ).resolves.toHaveLength(1);
+      expect(jobRepo.queueAll).toHaveBeenCalledWith(
+        expect.objectContaining([
+          { name: JobName.FacialRecognition, data: { id: assetFace.id, deferred: false, skipSharedSpaceMatch: true } },
+        ]),
+      );
+      expect(jobRepo.queueAll).not.toHaveBeenCalledWith(
+        expect.objectContaining([
+          { name: JobName.FacialRecognition, data: { id: assetFace.id, deferred: false, skipSharedSpaceMatch: true } },
+          {
+            name: JobName.FacialRecognition,
+            data: { id: assetFaceUser1.id, deferred: false, skipSharedSpaceMatch: true },
+          },
+        ]),
+      );
+    });
+  });
+
+  // Option M: Gallery does not adopt upstream's cluster-groups FEATURE, so a person_group never holds
+  // more than one person row — the unique index `person_personGroupId_key` enforces it. The tests that
+  // stood here deliberately put a second owner's person into an existing group, which is exactly the
+  // state Gallery declines to support. Restoring them is part of turning cluster groups on; see
+  // docs/superpowers/specs/2026-08-21-cluster-groups-m-landing-plan.md.
 
   describe('createFace', () => {
     it('should store and retrieve the face as-is when there are no edits', async () => {
@@ -1038,7 +1339,7 @@ describe(PersonService.name, () => {
         y: 50,
         width: 150,
         height: 150,
-        personId: person.id,
+        personId: person.personGroupId,
         assetId: asset.id,
       };
 
@@ -1051,7 +1352,7 @@ describe(PersonService.name, () => {
       await expect(faces).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 50,
             boundingBoxY1: 50,
             boundingBoxX2: 200,
@@ -1092,7 +1393,7 @@ describe(PersonService.name, () => {
         y: 0,
         width: 100,
         height: 100,
-        personId: person.id,
+        personId: person.personGroupId,
         assetId: asset.id,
       };
 
@@ -1105,7 +1406,7 @@ describe(PersonService.name, () => {
       await expect(faces).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 0,
             boundingBoxY1: 0,
             boundingBoxX2: 100,
@@ -1123,7 +1424,7 @@ describe(PersonService.name, () => {
       await expect(facesAfterRemovingEdits).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 50,
             boundingBoxY1: 50,
             boundingBoxX2: 150,
@@ -1161,7 +1462,7 @@ describe(PersonService.name, () => {
         y: 50,
         width: 10,
         height: 10,
-        personId: person.id,
+        personId: person.personGroupId,
         assetId: asset.id,
       };
 
@@ -1172,7 +1473,7 @@ describe(PersonService.name, () => {
       await expect(faces).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: expect.closeTo(25, 1),
             boundingBoxY1: expect.closeTo(50, 1),
             boundingBoxX2: expect.closeTo(35, 1),
@@ -1188,7 +1489,7 @@ describe(PersonService.name, () => {
       await expect(facesAfterRemovingEdits).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 50,
             boundingBoxY1: 65,
             boundingBoxX2: 60,
@@ -1226,7 +1527,7 @@ describe(PersonService.name, () => {
         y: 25,
         width: 100,
         height: 50,
-        personId: person.id,
+        personId: person.personGroupId,
         assetId: asset.id,
       };
 
@@ -1237,7 +1538,7 @@ describe(PersonService.name, () => {
       await expect(faces).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 50,
             boundingBoxY1: 25,
             boundingBoxX2: 150,
@@ -1253,7 +1554,7 @@ describe(PersonService.name, () => {
       await expect(facesAfterRemovingEdits).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 50,
             boundingBoxY1: 25,
             boundingBoxX2: 150,
@@ -1300,7 +1601,7 @@ describe(PersonService.name, () => {
         y: 25,
         width: 10,
         height: 20,
-        personId: person.id,
+        personId: person.personGroupId,
         assetId: asset.id,
       };
 
@@ -1311,7 +1612,7 @@ describe(PersonService.name, () => {
       await expect(faces).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: expect.closeTo(50, 1),
             boundingBoxY1: expect.closeTo(25, 1),
             boundingBoxX2: expect.closeTo(60, 1),
@@ -1327,7 +1628,7 @@ describe(PersonService.name, () => {
       await expect(facesAfterRemovingEdits).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 75,
             boundingBoxY1: 140,
             boundingBoxX2: 95,
@@ -1374,7 +1675,7 @@ describe(PersonService.name, () => {
         y: 25,
         width: 75,
         height: 50,
-        personId: person.id,
+        personId: person.personGroupId,
         assetId: asset.id,
       };
 
@@ -1385,7 +1686,7 @@ describe(PersonService.name, () => {
       await expect(faces).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 25,
             boundingBoxY1: 25,
             boundingBoxX2: 100,
@@ -1401,7 +1702,7 @@ describe(PersonService.name, () => {
       await expect(facesAfterRemovingEdits).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 100,
             boundingBoxY1: 25,
             boundingBoxX2: 175,
@@ -1445,7 +1746,7 @@ describe(PersonService.name, () => {
         y: 25,
         width: 15,
         height: 20,
-        personId: person.id,
+        personId: person.personGroupId,
         assetId: asset.id,
       };
 
@@ -1456,7 +1757,7 @@ describe(PersonService.name, () => {
       await expect(faces).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: expect.closeTo(50, 1),
             boundingBoxY1: expect.closeTo(25, 1),
             boundingBoxX2: expect.closeTo(65, 1),
@@ -1472,7 +1773,7 @@ describe(PersonService.name, () => {
       await expect(facesAfterRemovingEdits).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 25,
             boundingBoxY1: 50,
             boundingBoxX2: 45,
@@ -1525,7 +1826,7 @@ describe(PersonService.name, () => {
         y: 50,
         width: 75,
         height: 50,
-        personId: person.id,
+        personId: person.personGroupId,
         assetId: asset.id,
       };
 
@@ -1536,7 +1837,7 @@ describe(PersonService.name, () => {
       await expect(faces).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 25,
             boundingBoxY1: 49,
             boundingBoxX2: 99,
@@ -1552,7 +1853,7 @@ describe(PersonService.name, () => {
       await expect(facesAfterRemovingEdits).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 50,
             boundingBoxY1: 75,
             boundingBoxX2: 100,
@@ -1596,7 +1897,7 @@ describe(PersonService.name, () => {
         y: 10,
         width: 80,
         height: 80,
-        personId: person.id,
+        personId: person.personGroupId,
         assetId: asset.id,
       };
 
@@ -1607,7 +1908,7 @@ describe(PersonService.name, () => {
       await expect(faces).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 10,
             boundingBoxY1: 10,
             boundingBoxX2: 90,
@@ -1623,7 +1924,7 @@ describe(PersonService.name, () => {
       await expect(facesAfterRemovingEdits).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 10,
             boundingBoxY1: 10,
             boundingBoxX2: 90,
@@ -1667,7 +1968,7 @@ describe(PersonService.name, () => {
         y: 10,
         width: 80,
         height: 80,
-        personId: person.id,
+        personId: person.personGroupId,
         assetId: asset.id,
       };
 
@@ -1678,7 +1979,7 @@ describe(PersonService.name, () => {
       await expect(faces).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 110,
             boundingBoxY1: 10,
             boundingBoxX2: 190,
@@ -1694,7 +1995,7 @@ describe(PersonService.name, () => {
       await expect(facesAfterRemovingEdits).resolves.toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            person: expect.objectContaining({ id: person.id }),
+            person: expect.objectContaining({ id: person.personGroupId }),
             boundingBoxX1: 10,
             boundingBoxY1: 10,
             boundingBoxX2: 90,
@@ -1727,7 +2028,7 @@ describe(PersonService.name, () => {
       // #796: who is in a photo is metadata anyone with read access may see. The access check has
       // already run (Permission.AssetRead), so every face reaching this mapper belongs to an asset
       // the caller is entitled to.
-      expect(faces[0].person).toEqual(expect.objectContaining({ id: person.id, name: 'Alice' }));
+      expect(faces[0].person).toEqual(expect.objectContaining({ id: person.personGroupId, name: 'Alice' }));
     });
 
     it('includes the person birth date so the viewer sees an age', async () => {
@@ -1742,7 +2043,11 @@ describe(PersonService.name, () => {
     it('hides a hidden person from a non-owner', async () => {
       const { sut, ctx } = setup();
       const { viewer, asset, person } = await albumSharedAsset(ctx);
-      await ctx.database.updateTable('person').set({ isHidden: true }).where('id', '=', person.id).execute();
+      await ctx.database
+        .updateTable('person')
+        .set({ isHidden: true })
+        .where('personGroupId', '=', person.personGroupId)
+        .execute();
 
       const faces = await sut.getFacesById(factory.auth({ user: viewer }), { id: asset.id });
 
@@ -1754,11 +2059,15 @@ describe(PersonService.name, () => {
     it('still returns a hidden person to the owner', async () => {
       const { sut, ctx } = setup();
       const { owner, asset, person } = await albumSharedAsset(ctx);
-      await ctx.database.updateTable('person').set({ isHidden: true }).where('id', '=', person.id).execute();
+      await ctx.database
+        .updateTable('person')
+        .set({ isHidden: true })
+        .where('personGroupId', '=', person.personGroupId)
+        .execute();
 
       const faces = await sut.getFacesById(factory.auth({ user: owner }), { id: asset.id });
 
-      expect(faces[0].person).toEqual(expect.objectContaining({ id: person.id }));
+      expect(faces[0].person).toEqual(expect.objectContaining({ id: person.personGroupId }));
     });
 
     it('returns the person identity to the owner', async () => {
@@ -1767,7 +2076,7 @@ describe(PersonService.name, () => {
 
       const faces = await sut.getFacesById(factory.auth({ user: owner }), { id: asset.id });
 
-      expect(faces[0].person).toEqual(expect.objectContaining({ id: person.id, name: 'Alice' }));
+      expect(faces[0].person).toEqual(expect.objectContaining({ id: person.personGroupId, name: 'Alice' }));
     });
   });
 
@@ -1779,7 +2088,7 @@ describe(PersonService.name, () => {
 
       expect(faces).toHaveLength(1);
       expect(faces[0].person).toEqual(
-        expect.objectContaining({ id: person.id, name: 'Karolin', birthDate: '2014-02-14' }),
+        expect.objectContaining({ id: person.personGroupId, name: 'Karolin', birthDate: '2014-02-14' }),
       );
     });
 
@@ -1798,13 +2107,13 @@ describe(PersonService.name, () => {
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Karolin', birthDate: null });
       const { asset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
       await ctx.newExif({ assetId: asset.id, exifImageWidth: 400, exifImageHeight: 500 });
-      const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
-      const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+      const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
+      const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
       await faceIdentityRepository.linkFace({ assetFaceId: faceId, identityId: identity.id, source: 'owner-person' });
 
       const faces = await sut.getFacesById(factory.auth({ user }), { id: asset.id });
 
-      expect(faces[0].person).toEqual(expect.objectContaining({ id: person.id, birthDate: null }));
+      expect(faces[0].person).toEqual(expect.objectContaining({ id: person.personGroupId, birthDate: null }));
     });
 
     it("does not leak a space birthday to a viewer who cannot see the person's face", async () => {
@@ -1826,23 +2135,27 @@ describe(PersonService.name, () => {
   // per-face thumbnail route, so this is a metadata leak, but it is the same rule.
   describe('getFacesForPicker locked-folder visibility', () => {
     it('omits faces on locked assets from a non-elevated owner', async () => {
-      const { sut, ctx } = setup();
+      const { ctx } = setup();
       const { user, person, timelineAsset } = await seedPersonAcrossVisibilities(ctx);
 
-      const result = await sut.getFacesForPicker(factory.auth({ user: { id: user.id } }), person.id, {
-        page: 1,
-        size: 50,
-      });
+      const result = await ctx
+        .getService(GalleryPeopleService)
+        .getFacesForPicker(factory.auth({ user: { id: user.id } }), person.personGroupId, {
+          page: 1,
+          size: 50,
+        });
 
       expect(result.faces.map((face) => face.assetId)).toEqual([timelineAsset.id]);
     });
 
     it('includes faces on locked assets for an elevated owner', async () => {
-      const { sut, ctx } = setup();
+      const { ctx } = setup();
       const { user, person, timelineAsset, lockedAsset } = await seedPersonAcrossVisibilities(ctx);
 
       const auth = factory.auth({ user: { id: user.id }, session: { hasElevatedPermission: true } });
-      const result = await sut.getFacesForPicker(auth, person.id, { page: 1, size: 50 });
+      const result = await ctx
+        .getService(GalleryPeopleService)
+        .getFacesForPicker(auth, person.personGroupId, { page: 1, size: 50 });
 
       expect(result.faces.map((face) => face.assetId).toSorted()).toEqual(
         [timelineAsset.id, lockedAsset.id].toSorted(),
@@ -1870,9 +2183,9 @@ describe(PersonService.name, () => {
         'upload/thumbs/vera.jpeg',
       );
 
-      await expect(sut.getThumbnail(factory.auth({ user: { id: user.id } }), person.id)).rejects.toBeInstanceOf(
-        BadRequestException,
-      );
+      await expect(
+        sut.getThumbnail(factory.auth({ user: { id: user.id } }), person.personGroupId),
+      ).rejects.toBeInstanceOf(BadRequestException);
     });
 
     it('lets an elevated owner past the gate for a locked-asset thumbnail', async () => {
@@ -1882,7 +2195,7 @@ describe(PersonService.name, () => {
 
       const auth = factory.auth({ user: { id: user.id }, session: { hasElevatedPermission: true } });
 
-      await expect(sut.getThumbnail(auth, person.id)).rejects.toBeInstanceOf(NotFoundException);
+      await expect(sut.getThumbnail(auth, person.personGroupId)).rejects.toBeInstanceOf(NotFoundException);
     });
 
     it('lets a non-elevated owner past the gate for a timeline-asset thumbnail', async () => {
@@ -1890,9 +2203,9 @@ describe(PersonService.name, () => {
       const { user } = await ctx.newUser();
       const { person } = await seedPersonWithRepresentativeFace(ctx, user.id, AssetVisibility.Timeline, '');
 
-      await expect(sut.getThumbnail(factory.auth({ user: { id: user.id } }), person.id)).rejects.toBeInstanceOf(
-        NotFoundException,
-      );
+      await expect(
+        sut.getThumbnail(factory.auth({ user: { id: user.id } }), person.personGroupId),
+      ).rejects.toBeInstanceOf(NotFoundException);
     });
 
     // `person.faceAssetId` is `ON DELETE SET NULL`, so a person can keep a thumbnail after losing its
@@ -1903,9 +2216,9 @@ describe(PersonService.name, () => {
       const { user } = await ctx.newUser();
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Faceless Fay', thumbnailPath: '' });
 
-      await expect(sut.getThumbnail(factory.auth({ user: { id: user.id } }), person.id)).rejects.toBeInstanceOf(
-        NotFoundException,
-      );
+      await expect(
+        sut.getThumbnail(factory.auth({ user: { id: user.id } }), person.personGroupId),
+      ).rejects.toBeInstanceOf(NotFoundException);
     });
 
     // Regression guard: the locked check runs on the shared-space arm too, so prove the ordinary viewer
@@ -1921,9 +2234,9 @@ describe(PersonService.name, () => {
       await ctx.newSharedSpaceMember({ spaceId: space.id, userId: viewer.id, role: SharedSpaceRole.Viewer });
       await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
 
-      await expect(sut.getThumbnail(factory.auth({ user: { id: viewer.id } }), person.id)).rejects.toBeInstanceOf(
-        NotFoundException,
-      );
+      await expect(
+        sut.getThumbnail(factory.auth({ user: { id: viewer.id } }), person.personGroupId),
+      ).rejects.toBeInstanceOf(NotFoundException);
     });
 
     // The shared-space arm grants person.read off ANY space-visible face, but the thumbnail is a crop of
@@ -1943,7 +2256,7 @@ describe(PersonService.name, () => {
 
       // A second, space-shared face is what grants the viewer person.read in the first place.
       const { asset: sharedAsset } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Timeline });
-      await ctx.newAssetFace({ assetId: sharedAsset.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: sharedAsset.id, personGroupId: person.personGroupId });
       const { space } = await ctx.newSharedSpace({ createdById: owner.id });
       await ctx.newSharedSpaceMember({ spaceId: space.id, userId: owner.id, role: SharedSpaceRole.Owner });
       await ctx.newSharedSpaceMember({ spaceId: space.id, userId: viewer.id, role: SharedSpaceRole.Viewer });
@@ -1951,11 +2264,11 @@ describe(PersonService.name, () => {
 
       const auth = factory.auth({ user: { id: viewer.id }, session: { hasElevatedPermission: true } });
 
-      await expect(sut.getThumbnail(auth, person.id)).rejects.toBeInstanceOf(BadRequestException);
+      await expect(sut.getThumbnail(auth, person.personGroupId)).rejects.toBeInstanceOf(BadRequestException);
     });
   });
 
-  // D14/Slice 9: confirm's claim -> reassign -> resolveAssignedFace -> identity-relink chain must be one
+  // D14/Slice 9: confirm's claim -> reassign -> drain -> identity-relink chain must be one
   // atomic unit. Before this slice each write autocommitted separately, so a crash/failure between the
   // reassign and the relink left the face pointed at the new person WITHOUT a manual identity link (a torn
   // write) and the claimed pending row gone for good — the exact defect class executeRepair's per-route
@@ -1982,9 +2295,7 @@ describe(PersonService.name, () => {
       // instances means the spy below (on the real faceIdentityRepo) is observed by this sut exactly the
       // same as it would have been on PersonService before the move.
       const faceSuggestion = ctx.getService(FaceSuggestionService);
-      ctx
-        .getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository)
-        .get.mockResolvedValue(enabled as any);
+      ctx.getMock(SystemMetadataRepository).get.mockResolvedValue(enabled as any);
       const faceIdentityRepo = ctx.get(FaceIdentityRepository);
       const verdictRepo = ctx.get(FacePersonVerdictRepository);
       const { user } = await ctx.newUser();
@@ -1994,31 +2305,33 @@ describe(PersonService.name, () => {
       // the assignment, not to steal the face from someone else.
       const { person: p } = await ctx.newPerson({ ownerId: user.id, name: 'P' });
       const { asset } = await ctx.newAsset({ ownerId: user.id });
-      const { assetFace: face } = await ctx.newAssetFace({ assetId: asset.id, personId: null });
+      const { assetFace: face } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: null });
       // distance 0.6 sits strictly inside the open eligibility band (0.5, 0.8] — a valid, claimable row.
-      await verdictRepo.upsertPending([{ personId: p.id, assetFaceId: face.id, distance: 0.6 }]);
+      await verdictRepo.upsertPending([{ personGroupId: p.personGroupId, assetFaceId: face.id, distance: 0.6 }]);
 
       // Positive control: the seeded row really is pending before the confirm call touches anything.
       const seeded = await ctx.database
         .selectFrom('face_person_verdict')
         .select(['status'])
-        .where('personId', '=', p.id)
+        .where('personGroupId', '=', p.personGroupId)
         .where('assetFaceId', '=', face.id)
         .executeTakeFirstOrThrow();
       expect(seeded.status).toBe('pending');
 
       // The LAST write in the chain fails.
-      vi.spyOn(faceIdentityRepo, 'replaceFaceIdentity').mockRejectedValueOnce(new Error('relink failed'));
+      vi.spyOn(faceIdentityRepo, 'replaceFaceIdentities').mockRejectedValueOnce(new Error('relink failed'));
 
-      await expect(faceSuggestion.confirmFaceSuggestion(auth, p.id, face.id)).rejects.toThrow('relink failed');
+      await expect(faceSuggestion.confirmFaceSuggestion(auth, p.personGroupId, face.id)).rejects.toThrow(
+        'relink failed',
+      );
 
       // The reassign must have rolled back — the face is still unassigned.
       const reloadedFace = await ctx.database
         .selectFrom('asset_face')
-        .select('personId')
+        .select('personGroupId')
         .where('id', '=', face.id)
         .executeTakeFirstOrThrow();
-      expect(reloadedFace.personId).toBeNull();
+      expect(reloadedFace.personGroupId).toBeNull();
 
       // No manual identity link was left dangling on the face.
       const identityLink = await ctx.database
@@ -2032,7 +2345,7 @@ describe(PersonService.name, () => {
       const verdict = await ctx.database
         .selectFrom('face_person_verdict')
         .select(['status'])
-        .where('personId', '=', p.id)
+        .where('personGroupId', '=', p.personGroupId)
         .where('assetFaceId', '=', face.id)
         .executeTakeFirst();
       expect(verdict?.status).toBe('pending');
@@ -2054,7 +2367,7 @@ describe(PersonService.name, () => {
       const { asset: anchorAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       const { assetFace: anchorFace } = await ctx.newAssetFace({
         assetId: anchorAsset.id,
-        personId: person.id,
+        personGroupId: person.personGroupId,
         sourceType: SourceType.MachineLearning,
       });
       await ctx.database.insertInto('face_search').values({ faceId: anchorFace.id, embedding }).execute();
@@ -2063,7 +2376,7 @@ describe(PersonService.name, () => {
       const { asset: queryAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
       const { assetFace: queryFace } = await ctx.newAssetFace({
         assetId: queryAsset.id,
-        personId: null,
+        personGroupId: null,
         sourceType: SourceType.MachineLearning,
       });
       await ctx.database.insertInto('face_search').values({ faceId: queryFace.id, embedding }).execute();
@@ -2072,10 +2385,47 @@ describe(PersonService.name, () => {
 
       const row = await ctx.database
         .selectFrom('asset_face')
-        .select('personId')
+        .select('personGroupId')
         .where('id', '=', queryFace.id)
         .executeTakeFirstOrThrow();
-      expect(row.personId).toBe(person.id);
+      expect(row.personGroupId).toBe(person.personGroupId);
+    });
+  });
+
+  describe('handleRecognizeFaces soft-deleted faces', () => {
+    it('never assigns a face to a person through a soft-deleted face', async () => {
+      const { sut, ctx } = setupRecognition();
+      const { user } = await ctx.newUser();
+      const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Deleted' });
+      const embedding = newEmbedding();
+
+      // The person's only face was deleted (asset_face.deletedAt set, personGroupId and face_search row kept).
+      const { asset: deletedAsset } = await ctx.newAsset({ ownerId: user.id });
+      const { assetFace: deletedFace } = await ctx.newAssetFace({
+        assetId: deletedAsset.id,
+        personGroupId: person.personGroupId,
+        sourceType: SourceType.MachineLearning,
+        deletedAt: new Date(),
+      });
+      await ctx.database.insertInto('face_search').values({ faceId: deletedFace.id, embedding }).execute();
+
+      const { asset: queryAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
+      const { assetFace: queryFace } = await ctx.newAssetFace({
+        assetId: queryAsset.id,
+        personGroupId: null,
+        sourceType: SourceType.MachineLearning,
+      });
+      await ctx.database.insertInto('face_search').values({ faceId: queryFace.id, embedding }).execute();
+
+      await sut.handleRecognizeFaces({ id: queryFace.id, deferred: true });
+
+      const row = await ctx.database
+        .selectFrom('asset_face')
+        .select('personGroupId')
+        .where('id', '=', queryFace.id)
+        .executeTakeFirstOrThrow();
+      expect(row.personGroupId).not.toBeNull();
+      expect(row.personGroupId).not.toBe(person.personGroupId);
     });
   });
 });

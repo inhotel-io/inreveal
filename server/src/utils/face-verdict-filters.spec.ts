@@ -1,5 +1,5 @@
-import { applyVerdictFilters, isSettledForOwner, targetTokens, VerdictMaps } from 'src/utils/face-repair';
 import { describe, expect, it } from 'vitest';
+import { VerdictMaps, applyVerdictFilters, isSettledForOwner, targetTokens } from 'src/utils/face-repair.js';
 
 // Slice 3 of the face-review unification. These are the exclusion rules BOTH face engines consult, so they
 // are kept pure and exhaustively exampled here rather than only exercised through a scan.
@@ -11,12 +11,12 @@ const maps = (overrides: Partial<VerdictMaps> = {}): VerdictMaps => ({
 
 describe('targetTokens', () => {
   it.each([
-    [{ personId: 'P' }, ['person:P']],
-    [{ personId: 'P', identityId: 'I' }, ['identity:I', 'person:P']],
+    [{ personGroupId: 'P' }, ['person:P']],
+    [{ personGroupId: 'P', identityId: 'I' }, ['identity:I', 'person:P']],
     [{ spacePersonId: 'S', identityId: 'I' }, ['identity:I', 'space-person:S']],
     [{ identityId: 'I' }, ['identity:I']],
     [{}, []],
-    [{ personId: null, spacePersonId: null, identityId: null }, []],
+    [{ personGroupId: null, spacePersonId: null, identityId: null }, []],
   ])('%o -> %o', (target, expected) => {
     expect(targetTokens(target)).toEqual(expected);
   });

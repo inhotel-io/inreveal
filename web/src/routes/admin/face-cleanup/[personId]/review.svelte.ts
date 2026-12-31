@@ -1,6 +1,6 @@
+import { FACE_ACTIONS, GUIDED_STATE_IDS } from '#lib/components/face-cleanup/face-actions.ts';
 import type { FaceRepairResolveRequestDto } from '@immich/sdk';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import { FACE_ACTIONS, GUIDED_STATE_IDS } from '$lib/components/face-cleanup/face-actions';
 
 // Model B (full per-face resolution, specs/2026-07-10-face-cleanup-full-resolution-design.md). Every
 // flagged face resolves to exactly one of six terminal states.
@@ -32,6 +32,16 @@ export interface FlaggedFace {
   // Per-face suspected owner from the persisted scan snapshot — a mixed cluster can flag faces toward
   // different owners, so "move to owner" groups by each face's OWN suspectedOwnerId, not one destination.
   suspectedOwnerId: string;
+  // #1061: enough of the source photo to judge the face in context. Rides through into FaceEntry, so the
+  // grid and the modal read the same object. NOTE the asymmetry with the SERVER's FlaggedFace, which must
+  // NOT grow these — it is shared with the dashboard's live flagged-count recompute.
+  localDateTime: string;
+  imageWidth: number;
+  imageHeight: number;
+  boundingBoxX1: number;
+  boundingBoxY1: number;
+  boundingBoxX2: number;
+  boundingBoxY2: number;
 }
 
 export interface FaceEntry extends FlaggedFace {
@@ -61,17 +71,17 @@ export interface ReviewModel {
   /** Returns every face to `owner` (clearing any chosen destination) and clears the selection. */
   reset(): void;
   /** Applies `state` (+ optional destination for `other`) to every currently-selected face, then clears the
-   *  selection — mirrors the mockup's `apply(s)` bulk-bar action. `destination.lock` (Slice 3, move-and-lock)
-   *  is the PersonPicker's "Lock so it won't re-flag" toggle; it defaults to false and only ever applies to
-   *  `other`-state (chosen-person) destinations — a suggested-owner move never auto-locks. */
+  selection — mirrors the mockup's `apply(s)` bulk-bar action. `destination.lock` (Slice 3, move-and-lock)
+  is the PersonPicker's "Lock so it won't re-flag" toggle; it defaults to false and only ever applies to
+  `other`-state (chosen-person) destinations — a suggested-owner move never auto-locks. */
   applyToSelection(state: FaceState, destination?: { personId: string; name?: string | null; lock?: boolean }): void;
   /** Pure builder: groups `owner`/`other` faces by destination (owner destination = each face's own
-   *  suspectedOwnerId) and emits `stay`/`lock`/`detach` id lists. Never touches the network.
-   *
-   *  `added` carries the rest-of-cluster faces the admin ticked — faces the scan never flagged, which they want
-   *  moved to the same destination anyway. They join the SAME resolve as the flagged faces (one terminal Apply):
-   *  a separate resolve for them alone would settle none of the flagged snapshot, and the server would (rightly)
-   *  refuse to drain the person — leaving the review half-done. */
+  suspectedOwnerId) and emits `stay`/`lock`/`detach` id lists. Never touches the network.
+
+  `added` carries the rest-of-cluster faces the admin ticked — faces the scan never flagged, which they want
+  moved to the same destination anyway. They join the SAME resolve as the flagged faces (one terminal Apply):
+  a separate resolve for them alone would settle none of the flagged snapshot, and the server would (rightly)
+  refuse to drain the person — leaving the review half-done. */
   buildResolveRequest(
     personId: string,
     added?: { destinationPersonId: string; faceIds: string[] },

@@ -5,6 +5,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/config/app_config.dart';
 import 'package:immich_mobile/domain/models/config/timeline_config.dart';
+import 'package:immich_mobile/domain/models/map.model.dart';
 import 'package:immich_mobile/domain/models/settings_key.dart';
 import 'package:immich_mobile/domain/models/timeline.model.dart';
 import 'package:immich_mobile/domain/models/timeline_temporal_scope.model.dart';
@@ -12,7 +13,6 @@ import 'package:immich_mobile/domain/models/user.model.dart';
 import 'package:immich_mobile/domain/services/timeline.service.dart';
 import 'package:immich_mobile/domain/services/user.service.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
-import 'package:immich_mobile/infrastructure/repositories/timeline.repository.dart';
 import 'package:immich_mobile/presentation/widgets/bottom_sheet/map_bottom_sheet.widget.dart';
 import 'package:immich_mobile/presentation/widgets/map/map.state.dart';
 import 'package:immich_mobile/presentation/widgets/timeline/timeline.widget.dart';
@@ -28,6 +28,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../test_utils.dart';
+import '../../../widget_tester_extensions.dart';
 
 class _MockTimelineFactory extends Mock implements TimelineFactory {}
 
@@ -55,7 +56,7 @@ class _MutableMapStateNotifier extends MapStateNotifier {
   MapState build() => _initial;
 
   // NOTE: MapState.== compares bounds only; tests update with changed bounds
-  // so the service rebuild is attributable to the simulated pan.
+  // so the simulated pan is the only thing that can reach the options stream.
   void update(MapState next) => state = next;
 }
 
@@ -96,7 +97,8 @@ Future<_Harness> _pumpMapTimeline(
   // A fresh service per call: TimelineRouteScope disposes the previous one on
   // every grouping/bounds rebuild.
   when(
-    () => factory.map(
+    () => factory.geographicMap(
+      any(),
       any(),
       any(),
       any(),
@@ -120,9 +122,9 @@ Future<_Harness> _pumpMapTimeline(
       // which null-derefs without the widget in the tree.
       child: EasyLocalization(
         supportedLocales: const [Locale('en')],
-        path: '../i18n',
+        path: '../i18n/gallery/merged',
         fallbackLocale: const Locale('en'),
-        child: const MaterialApp(home: MapBottomSheetTimeline()),
+        child: MaterialApp(home: withStubRouter(const MapBottomSheetTimeline())),
       ),
     ),
   );
@@ -144,6 +146,12 @@ void main() {
         bounds: LatLngBounds(northeast: const LatLng(0, 0), southwest: const LatLng(0, 0)),
       ),
     );
+    registerFallbackValue(
+      () => TimelineMapOptions(
+        bounds: LatLngBounds(northeast: const LatLng(0, 0), southwest: const LatLng(0, 0)),
+      ),
+    );
+    registerFallbackValue(const Stream<TimelineMapOptions>.empty());
     registerFallbackValue(const TimelineTemporalScope.none());
     registerFallbackValue(GroupAssetsBy.day);
   });
@@ -152,9 +160,10 @@ void main() {
     final harness = await _pumpMapTimeline(tester);
 
     verify(
-      () => harness.factory.map(
+      () => harness.factory.geographicMap(
         ['user-1'],
         'user-1',
+        any(),
         any(),
         groupBy: GroupAssetsBy.day,
         temporalScope: const TimelineTemporalScope.none(),
@@ -173,9 +182,10 @@ void main() {
     await tester.pump(const Duration(milliseconds: 600));
 
     verify(
-      () => harness.factory.map(
+      () => harness.factory.geographicMap(
         ['user-1'],
         'user-1',
+        any(),
         any(),
         groupBy: GroupAssetsBy.month,
         temporalScope: any(named: 'temporalScope'),
@@ -200,9 +210,10 @@ void main() {
     // The first build may run before the users stream emits (falls back to
     // [user.id]); once it emits, the service must rebuild with both ids.
     verify(
-      () => harness.factory.map(
+      () => harness.factory.geographicMap(
         ['user-1', 'partner-1'],
         'user-1',
+        any(),
         any(),
         groupBy: GroupAssetsBy.day,
         temporalScope: any(named: 'temporalScope'),
@@ -210,42 +221,59 @@ void main() {
     ).called(1);
   });
 
-  testWidgets('grouping selection survives a map move', (tester) async {
+  testWidgets('a map move reaches the options stream without rebuilding the service', (tester) async {
     final harness = await _pumpMapTimeline(tester);
 
     await tester.tap(find.byKey(const Key('timeline-grouping-months')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 600));
+    // Consume the initial All-grouping build as well, so the verifyNever below
+    // is only about what the pan itself triggered.
     verify(
-      () => harness.factory.map(
+      () => harness.factory.geographicMap(
         any(),
         any(),
         any(),
-        groupBy: GroupAssetsBy.month,
+        any(),
+        groupBy: GroupAssetsBy.day,
         temporalScope: any(named: 'temporalScope'),
       ),
     ).called(1);
-
-    // Pan the map: new bounds rebuild the service, but the route-local grouping
-    // must stay at month — a bounds change must not tear down the route scope.
-    harness.mapNotifier.update(
-      MapState(
-        bounds: LatLngBounds(northeast: const LatLng(2, 2), southwest: const LatLng(1, 1)),
+    final captured = verify(
+      () => harness.factory.geographicMap(
+        any(),
+        any(),
+        any(),
+        captureAny(),
+        groupBy: GroupAssetsBy.month,
+        temporalScope: any(named: 'temporalScope'),
       ),
-    );
+    ).captured;
+    expect(captured, hasLength(1));
+
+    // Since immich-29735 the map query subscribes to an options stream, so new
+    // bounds travel down that stream instead of rebuilding the service. The
+    // route scope — and with it the route-local grouping — stays alive.
+    final emitted = <TimelineMapOptions>[];
+    final subscription = (captured.single as Stream<TimelineMapOptions>).listen(emitted.add);
+    addTearDown(subscription.cancel);
+
+    final pannedBounds = LatLngBounds(northeast: const LatLng(2, 2), southwest: const LatLng(1, 1));
+    harness.mapNotifier.update(MapState(bounds: pannedBounds));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 600));
 
-    // The verify above consumed the tap-triggered call, so this counts only the
-    // bounds-triggered rebuild.
-    verify(
-      () => harness.factory.map(
+    expect(emitted.map((options) => options.bounds), [pannedBounds]);
+    // The verify above consumed the tap-triggered call; a pan must add none.
+    verifyNever(
+      () => harness.factory.geographicMap(
         any(),
         any(),
         any(),
-        groupBy: GroupAssetsBy.month,
+        any(),
+        groupBy: any(named: 'groupBy'),
         temporalScope: any(named: 'temporalScope'),
       ),
-    ).called(1);
+    );
   });
 }

@@ -67,9 +67,9 @@ Existing descriptions are retained until the rights records are populated and co
 
 ## Verification
 
-- [Typed contract and validation](../server/src/gallery/asset-licensing-metadata.ts)
+- [Typed contract and validation](../server/src/gallery/dtos/asset-licensing-metadata.dto.ts)
 - [Existing API DTO hooks](../server/src/dtos/asset.dto.ts)
-- [Focused tests](../server/src/gallery/asset-licensing-metadata.spec.ts)
+- [Focused tests](../server/src/gallery/dtos/asset-licensing-metadata.dto.spec.ts)
 
 Test both the single and bulk metadata writes and uploader, including localized text, invalid input and unchanged behavior of other metadata keys.
 

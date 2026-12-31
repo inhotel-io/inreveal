@@ -1,6 +1,7 @@
 import {
   AssetMediaResponseDto,
   AssetResponseDto,
+  AssetTypeEnum,
   AssetVisibility,
   deleteAssets,
   LoginResponseDto,
@@ -8,24 +9,33 @@ import {
   SharedSpaceResponseDto,
   updateAsset,
   updateConfig,
+  type AdminConfigDto,
 } from '@immich/sdk';
 import { DateTime } from 'luxon';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Socket } from 'socket.io-client';
-import { app, asBearerAuth, TEN_TIMES, testAssetDir, utils } from 'src/utils';
+import { app, asBearerAuth, TEN_TIMES, testAssetDir, utils } from 'src/utils.js';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 const today = DateTime.now();
 
-// Shared helper used by multiple withSharedSpaces and pagination describe blocks.
-// Flips the runtime machineLearning config so the e2e stack (which starts with
-// IMMICH_MACHINE_LEARNING_ENABLED=false) lets searchSmart through.
+// Shared helpers used by multiple withSharedSpaces and pagination describe blocks.
+// The e2e stack starts with machine learning off (src/gallery-ml-default.setup.ts); this
+// switches it on so searchSmart is let through, and returns the config to restore afterwards.
+// The CLIP model stays the one utils.resetDatabase stores: switching smart search on with
+// another model would delete the seeded embeddings or resize their column.
 const enableSmartSearch = async (adminToken: string) => {
+  const original = await utils.getSystemConfig(adminToken);
   const config = await utils.getSystemConfig(adminToken);
   config.machineLearning.enabled = true;
   config.machineLearning.clip.enabled = true;
-  await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(adminToken) });
+  await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(adminToken) });
+  return original;
+};
+
+const restoreConfig = async (adminToken: string, config: AdminConfigDto) => {
+  await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(adminToken) });
 };
 
 describe('/search', () => {
@@ -51,6 +61,12 @@ describe('/search', () => {
   let assetOneJpg5: AssetMediaResponseDto;
   let assetSprings: AssetMediaResponseDto;
   let assetLast: AssetMediaResponseDto;
+  // The asset /search/metadata returns first: the latest local taken time (its sort key, with the id
+  // as tie-break) among the assets that every "newest asset" case below can see. It is not simply
+  // the last upload: a file with no date in its metadata keeps its upload time in the zone of its
+  // coordinates (#1147), so a dateless asset placed east of UTC sorts ahead of later uploads with
+  // no zone. Derived from each asset's own detail rather than hardcoded, so it follows the fixtures.
+  let assetNewest: AssetMediaResponseDto;
 
   beforeAll(async () => {
     await utils.resetDatabase();
@@ -152,6 +168,19 @@ describe('/search', () => {
     assetLast = assets.at(-1) as AssetMediaResponseDto;
 
     await deleteAssets({ assetBulkDeleteDto: { ids: [assetSilver.id] } }, { headers: asBearerAuth(admin.accessToken) });
+
+    const details = await Promise.all(assets.map(({ id }) => utils.getAssetInfo(admin.accessToken, id)));
+    const [newest] = details
+      .filter(
+        (asset) =>
+          !asset.isTrashed &&
+          !asset.isFavorite &&
+          asset.visibility === AssetVisibility.Timeline &&
+          asset.type === AssetTypeEnum.Image &&
+          !asset.libraryId,
+      )
+      .toSorted((a, b) => b.localDateTime.localeCompare(a.localDateTime) || b.id.localeCompare(a.id));
+    assetNewest = assets.find(({ id }) => id === newest.id) as AssetMediaResponseDto;
   }, 30_000);
 
   afterAll(async () => {
@@ -162,7 +191,7 @@ describe('/search', () => {
     const searchTests = [
       {
         should: 'should get my assets',
-        deferred: () => ({ dto: { size: 1 }, assets: [assetLast] }),
+        deferred: () => ({ dto: { size: 1 }, assets: [assetNewest] }),
       },
       {
         should: 'should sort my assets in reverse',
@@ -187,7 +216,7 @@ describe('/search', () => {
       },
       {
         should: 'should search by isFavorite (false)',
-        deferred: () => ({ dto: { size: 1, isFavorite: false }, assets: [assetLast] }),
+        deferred: () => ({ dto: { size: 1, isFavorite: false }, assets: [assetNewest] }),
       },
       {
         should: 'should search by visibility (AssetVisibility.Archive)',
@@ -195,11 +224,11 @@ describe('/search', () => {
       },
       {
         should: 'should search by visibility (AssetVisibility.Timeline)',
-        deferred: () => ({ dto: { size: 1, visibility: AssetVisibility.Timeline }, assets: [assetLast] }),
+        deferred: () => ({ dto: { size: 1, visibility: AssetVisibility.Timeline }, assets: [assetNewest] }),
       },
       {
         should: 'should search by type (image)',
-        deferred: () => ({ dto: { size: 1, type: 'IMAGE' }, assets: [assetLast] }),
+        deferred: () => ({ dto: { size: 1, type: 'IMAGE' }, assets: [assetNewest] }),
       },
       {
         should: 'should search by type (video)',
@@ -241,12 +270,13 @@ describe('/search', () => {
         should: 'should search by takenAfter',
         deferred: () => ({
           dto: { size: 1, takenAfter: DateTime.fromObject({ year: 1234 }).toJSDate() },
-          assets: [assetLast],
+          assets: [assetNewest],
         }),
       },
       {
         should: 'should search by takenAfter (no results)',
-        deferred: () => ({ dto: { takenAfter: today.plus({ hour: 1 }).toJSDate() }, assets: [] }),
+        // a day ahead: taken times are local, and a zone can be up to 14 hours ahead of UTC
+        deferred: () => ({ dto: { takenAfter: today.plus({ days: 1 }).toJSDate() }, assets: [] }),
       },
       {
         should: 'should search by originalFilename',
@@ -349,7 +379,7 @@ describe('/search', () => {
         should: 'should allow searching the upload library (libraryId: null)',
         deferred: () => ({
           dto: { libraryId: null, size: 1 },
-          assets: [assetLast],
+          assets: [assetNewest],
         }),
       },
     ];
@@ -395,6 +425,27 @@ describe('/search', () => {
         .send({ albumIds: [album.id] });
       expect(status).toBe(200);
       expect(body.assets.items).toEqual([expect.objectContaining({ id: asset.id })]);
+    });
+
+    it('should strip metadata for a shared link without metadata', async () => {
+      const asset = await utils.createAsset(admin.accessToken);
+      const album = await utils.createAlbum(admin.accessToken, { albumName: 'foo', assetIds: [asset.id] });
+      const sharedLink = await utils.createSharedLink(admin.accessToken, {
+        type: SharedLinkType.Album,
+        albumId: album.id,
+        showMetadata: false,
+      });
+
+      const { status, body } = await request(app)
+        .post(`/search/metadata?key=${sharedLink.key}`)
+        .send({ albumIds: [album.id], withExif: true });
+      expect(status).toBe(200);
+      expect(body.assets.items).toHaveLength(1);
+      expect(body.assets.items[0]).toEqual(expect.objectContaining({ id: asset.id, hasMetadata: false }));
+      expect(body.assets.items[0]).not.toHaveProperty('exifInfo');
+      expect(body.assets.items[0]).not.toHaveProperty('originalPath');
+      expect(body.assets.items[0]).not.toHaveProperty('originalFileName');
+      expect(body.assets.items[0]).not.toHaveProperty('ownerId');
     });
   });
 
@@ -503,6 +554,7 @@ describe('/search', () => {
         .get('/search/suggestions?type=country&includeNull=true')
         .set('Authorization', `Bearer ${admin.accessToken}`);
       expect(body).toEqual([
+        'China',
         'Cuba',
         'France',
         'Georgia',
@@ -510,12 +562,11 @@ describe('/search', () => {
         'Ghana',
         'Japan',
         'Morocco',
-        "People's Republic of China",
-        'Russian Federation',
+        'Russia',
         'Singapore',
         'Spain',
         'Switzerland',
-        'United States of America',
+        'United States',
         null,
       ]);
       expect(status).toBe(200);
@@ -526,6 +577,7 @@ describe('/search', () => {
         .get('/search/suggestions?type=country')
         .set('Authorization', `Bearer ${admin.accessToken}`);
       expect(body).toEqual([
+        'China',
         'Cuba',
         'France',
         'Georgia',
@@ -533,12 +585,11 @@ describe('/search', () => {
         'Ghana',
         'Japan',
         'Morocco',
-        "People's Republic of China",
-        'Russian Federation',
+        'Russia',
         'Singapore',
         'Spain',
         'Switzerland',
-        'United States of America',
+        'United States',
       ]);
       expect(status).toBe(200);
     });
@@ -558,7 +609,7 @@ describe('/search', () => {
         'New York',
         'Shanghai',
         'State of Berlin',
-        'St.-Petersburg',
+        'St. Petersburg',
         'Tbilisi',
         'Tokyo',
         'Virginia',
@@ -582,7 +633,7 @@ describe('/search', () => {
         'New York',
         'Shanghai',
         'State of Berlin',
-        'St.-Petersburg',
+        'St. Petersburg',
         'Tbilisi',
         'Tokyo',
         'Virginia',
@@ -650,6 +701,9 @@ describe('/search', () => {
         'NIKON CORPORATION',
         'PENTAX Corporation',
         'samsung',
+        // Gallery's test-assets pin includes a Samsung video with no Make tag; immich-29375 now
+        // derives 'Samsung' from its SamsungModel tag.
+        'Samsung',
         'SONY',
         null,
       ]);
@@ -667,6 +721,9 @@ describe('/search', () => {
         'NIKON CORPORATION',
         'PENTAX Corporation',
         'samsung',
+        // Gallery's test-assets pin includes a Samsung video with no Make tag; immich-29375 now
+        // derives 'Samsung' from its SamsungModel tag.
+        'Samsung',
         'SONY',
       ]);
       expect(status).toBe(200);
@@ -1155,6 +1212,8 @@ describe('/search', () => {
   });
 
   describe('POST /search/smart with withSharedSpaces', () => {
+    let configBeforeSmartSearch: AdminConfigDto;
+
     // The e2e stack runs with IMMICH_MACHINE_LEARNING_ENABLED=false, so the default
     // config has ML disabled. We toggle it on at runtime via updateConfig for these
     // tests and seed fake CLIP embeddings directly into the smart_search table so we
@@ -1223,16 +1282,16 @@ describe('/search', () => {
       await seedEmbedding(memberAsset.id);
       await seedEmbedding(outsiderAsset.id);
 
-      // Enable smart search via runtime config (overrides IMMICH_MACHINE_LEARNING_ENABLED=false)
-      await enableSmartSearch(admin.accessToken);
+      // Enable smart search via runtime config
+      configBeforeSmartSearch = await enableSmartSearch(admin.accessToken);
     }, 60_000);
 
     afterAll(async () => {
       utils.disconnectWebsocket(ownerWebsocket);
       utils.disconnectWebsocket(memberWebsocket);
       utils.disconnectWebsocket(outsiderWebsocket);
-      // Reset admin config so ML is disabled again for downstream tests
-      await utils.resetAdminConfig(admin.accessToken);
+      // Restore the config from before, so machine learning is off again for downstream tests
+      await restoreConfig(admin.accessToken, configBeforeSmartSearch);
     });
 
     it('should return timeline-pinned shared space content for a member', async () => {
@@ -1365,6 +1424,8 @@ describe('/search', () => {
   });
 
   describe('POST /search/smart pagination stability', () => {
+    let configBeforeSmartSearch: AdminConfigDto;
+
     // Regression test for identical-embedding pagination overlap: when multiple
     // assets have byte-identical CLIP embeddings, the cosine-distance order-by
     // has no natural tiebreaker, so offset-based pagination can return the same
@@ -1416,12 +1477,12 @@ describe('/search', () => {
         await seedEmbedding(asset.id);
       }
 
-      await enableSmartSearch(admin.accessToken);
+      configBeforeSmartSearch = await enableSmartSearch(admin.accessToken);
     }, 60_000);
 
     afterAll(async () => {
       utils.disconnectWebsocket(paginationWebsocket);
-      await utils.resetAdminConfig(admin.accessToken);
+      await restoreConfig(admin.accessToken, configBeforeSmartSearch);
     });
 
     it('should not return duplicate assets across pages when multiple assets have identical embeddings', async () => {

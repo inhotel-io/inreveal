@@ -4,12 +4,12 @@ import 'package:easy_localization/easy_localization.dart' hide TextDirection;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/models/timeline.model.dart';
 import 'package:immich_mobile/domain/models/timeline_grouping.model.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
 import 'package:immich_mobile/presentation/widgets/images/thumbnail.widget.dart';
 import 'package:immich_mobile/presentation/widgets/timeline/overview/overview_card.dart';
@@ -31,7 +31,7 @@ void main() {
     await EasyLocalization.ensureInitialized();
     await initializeDateFormatting('en');
     db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
-    await StoreService.init(storeRepository: DriftStoreRepository(db), listenUpdates: false);
+    await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
   });
 
   setUp(() async {
@@ -52,9 +52,14 @@ void main() {
     MediaQueryData? mediaQuery,
     ThemeData? theme,
   }) {
+    // The card formats dates with resolvedDateTimeLocale(), which reads Intl.defaultLocale; the app
+    // sets that from the active locale (main.dart), so do the same here.
+    final previousDefaultLocale = Intl.defaultLocale;
+    Intl.defaultLocale = locale.toLanguageTag();
+    addTearDown(() => Intl.defaultLocale = previousDefaultLocale);
     return EasyLocalization(
       supportedLocales: supportedLocales,
-      path: '../i18n',
+      path: '../i18n/gallery/merged',
       fallbackLocale: const Locale('en'),
       startLocale: locale,
       child: MaterialApp(

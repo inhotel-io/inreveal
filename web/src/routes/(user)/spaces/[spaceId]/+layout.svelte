@@ -1,42 +1,29 @@
 <script lang="ts">
-  import { goto, invalidateAll } from '$app/navigation';
-  import { page } from '$app/state';
-  import UserPageLayout from '$lib/components/layouts/UserPageLayout.svelte';
-  import ButtonContextMenu from '$lib/components/shared-components/context-menu/ButtonContextMenu.svelte';
-  import MenuOption from '$lib/components/shared-components/context-menu/MenuOption.svelte';
-  import SpaceHero from '$lib/components/spaces/space-hero.svelte';
-  import SpaceTabs from '$lib/components/spaces/space-tabs.svelte';
-  import { authManager } from '$lib/managers/auth-manager.svelte';
-  import { spaceUiManager } from '$lib/managers/space-ui-manager.svelte';
-  import SpaceEditModal from '$lib/modals/SpaceEditModal.svelte';
-  import { Route } from '$lib/route';
-  import { handleError } from '$lib/utils/handle-error';
-  import {
-    bulkAddAssets,
-    removeMember,
-    removeSpace,
-    SharedSpaceRole,
-    updateMemberPreferences,
-    updateMemberTimeline,
-    updateSpace,
-    UserAvatarColor,
-  } from '@immich/sdk';
+  import UserPageLayout from '#lib/components/layouts/UserPageLayout.svelte';
+  import ButtonContextMenu from '#lib/components/shared-components/context-menu/ButtonContextMenu.svelte';
+  import MenuOption from '#lib/components/shared-components/context-menu/MenuOption.svelte';
+  import SpaceHero from '#lib/components/spaces/space-hero.svelte';
+  import SpaceTabs from '#lib/components/spaces/space-tabs.svelte';
+  import { invalidateSpaces } from '#lib/gallery/spaces/space.query.ts';
+  import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+  import { spaceUiManager } from '#lib/managers/space-ui-manager.svelte.ts';
+  import { Route } from '#lib/route.ts';
+  import { handleError } from '#lib/utils/handle-error.ts';
+  import { getSearchablePageState } from '#lib/utils/searchable-page-search.ts';
+  import { SharedSpaceRole, UserAvatarColor, bulkAddAssets, removeMember, removeSpace, updateSpace } from '@immich/sdk';
   import { Button, IconButton, modalManager, toastManager } from '@immich/ui';
   import {
     mdiArrowLeft,
     mdiDeleteOutline,
     mdiDotsVertical,
     mdiExitToApp,
-    mdiEyeOffOutline,
-    mdiEyeOutline,
-    mdiFaceRecognition,
     mdiImageMultipleOutline,
     mdiImagePlusOutline,
-    mdiPaw,
-    mdiPencilOutline,
   } from '@mdi/js';
   import type { Snippet } from 'svelte';
   import { t } from 'svelte-i18n';
+  import { goto, invalidateAll } from '$app/navigation';
+  import { page } from '$app/state';
   import type { LayoutData } from './$types';
 
   interface Props {
@@ -55,8 +42,6 @@
   const isEditor = $derived(
     currentMember?.role === SharedSpaceRole.Owner || currentMember?.role === SharedSpaceRole.Editor,
   );
-  const showInTimeline = $derived(currentMember?.showInTimeline ?? true);
-  const sharePersonMetadata = $derived(currentMember?.sharePersonMetadata ?? true);
 
   // L16: departing members' own albums are auto-unlinked on leave (cleanupDepartingMemberAlbums) —
   // warn upfront when the current member has any, so leaving isn't a surprise for the space's
@@ -71,6 +56,12 @@
   // The cover (SpaceHero) is tall + scroll-collapsible on the Photos route, compact on other tabs.
   let repositioning = $state(false);
   const onPhotosTab = $derived(page.url.pathname === base || page.url.pathname.startsWith(`${base}/photos`));
+
+  // It is compact on the Photos route too while a search is showing results — a results view leads
+  // with the results. A phone leaves the space ~520 CSS px of page height, and a tall cover stacked
+  // with the app bar, tabs and search header left the grid a sliver of it (#1028). The query is read
+  // from the URL (`?q=`), the same source the Photos page commits it from.
+  const searchActive = $derived(onPhotosTab && getSearchablePageState(new URL(page.url.href)).query.length > 0);
 
   // No-cover spaces fall back to a per-space colored gradient derived from space.color.
   const gradientClasses: Record<string, string> = {
@@ -106,41 +97,10 @@
     }
   };
 
-  const handleEditSpace = async () => {
-    const updated = await modalManager.show(SpaceEditModal, { space });
-    if (updated) {
-      await invalidateAll();
-    }
-  };
-
   const handleAddPhotos = () => {
     spaceUiManager.requestAddPhotos();
     if (page.url.pathname !== base) {
       void goto(base);
-    }
-  };
-
-  const handleToggleTimeline = async () => {
-    try {
-      await updateMemberTimeline({
-        id: space.id,
-        sharedSpaceMemberTimelineDto: { showInTimeline: !showInTimeline },
-      });
-      await invalidateAll();
-    } catch (error) {
-      handleError(error, $t('errors.unable_to_update_timeline_display_status'));
-    }
-  };
-
-  const handleTogglePersonMetadataSharing = async () => {
-    try {
-      await updateMemberPreferences({
-        id: space.id,
-        sharedSpaceMemberPreferencesDto: { sharePersonMetadata: !sharePersonMetadata },
-      });
-      await invalidateAll();
-    } catch (error) {
-      handleError(error, $t('errors.unable_to_update_person_metadata_sharing'));
     }
   };
 
@@ -160,15 +120,6 @@
     }
   };
 
-  const handleTogglePets = async () => {
-    try {
-      await updateSpace({ id: space.id, sharedSpaceUpdateDto: { petsEnabled: !space.petsEnabled } });
-      await invalidateAll();
-    } catch (error) {
-      handleError(error, $t('spaces_toggle_pets_failed'));
-    }
-  };
-
   const handleLeave = async () => {
     const confirmed = await modalManager.showDialog({
       prompt: $t(hasOwnLinkedAlbums ? 'spaces_leave_confirmation_with_albums' : 'spaces_leave_confirmation', {
@@ -181,6 +132,7 @@
     }
     try {
       await removeMember({ id: space.id, userId: authManager.user.id });
+      void invalidateSpaces();
       toastManager.success($t('spaces_leave_success', { values: { name: space.name } }));
       await goto(Route.spaces());
     } catch (error) {
@@ -206,7 +158,9 @@
        entirely so the app doesn't nest inside itself. -->
   {@render children?.()}
 {:else}
-  <UserPageLayout hideNavbar={spaceUiManager.chromeHidden} title={space.name} scrollbar={false}>
+  <!-- Only the Photos tab hides the page scrollbar: its timeline scrolls itself and brings a scrubber.
+       Every other tab (albums, people, members, ...) scrolls the page and needs a visible scrollbar. -->
+  <UserPageLayout hideNavbar={spaceUiManager.chromeHidden} title={space.name} scrollbar={!onPhotosTab}>
     {#snippet leading()}
       {#if !spaceUiManager.chromeHidden}
         <IconButton
@@ -243,25 +197,13 @@
             icon={mdiDotsVertical}
             data-testid="space-overflow"
           >
-            <MenuOption
-              text={showInTimeline ? $t('spaces_hide_from_timeline') : $t('spaces_show_on_timeline')}
-              icon={showInTimeline ? mdiEyeOutline : mdiEyeOffOutline}
-              onClick={handleToggleTimeline}
-            />
-            <MenuOption
-              text={sharePersonMetadata
-                ? $t('spaces_stop_sharing_person_metadata')
-                : $t('spaces_share_person_metadata')}
-              icon={mdiFaceRecognition}
-              onClick={handleTogglePersonMetadataSharing}
-            />
             {#if isEditor}
-              <hr class="my-1 border-gray-300" />
-              <MenuOption text={$t('spaces_edit')} icon={mdiPencilOutline} onClick={handleEditSpace} />
               <MenuOption text={$t('add_all_photos')} icon={mdiImageMultipleOutline} onClick={handleBulkAddAssets} />
             {/if}
             {#if currentMember && !isOwner}
-              <hr class="my-1 border-gray-300" />
+              {#if isEditor}
+                <hr class="my-1 border-gray-300" />
+              {/if}
               <MenuOption
                 text={$t('spaces_leave')}
                 icon={mdiExitToApp}
@@ -270,14 +212,6 @@
               />
             {/if}
             {#if isOwner}
-              {#if space.faceRecognitionEnabled && space.hasPets}
-                <hr class="my-1 border-gray-300" />
-                <MenuOption
-                  text={space.petsEnabled ? $t('spaces_hide_pets') : $t('spaces_show_pets')}
-                  icon={mdiPaw}
-                  onClick={handleTogglePets}
-                />
-              {/if}
               <hr class="my-1 border-gray-300" />
               <MenuOption
                 text={$t('spaces_delete')}
@@ -300,12 +234,12 @@
           currentRole={currentMember?.role}
           canEdit={isEditor}
           onChangeCover={handleChangeCover}
-          onEditSpace={handleEditSpace}
+          onEditSpace={() => goto(`${base}/settings`)}
           onReposition={() => (repositioning = true)}
           {repositioning}
           onSavePosition={handleSavePosition}
           onCancelReposition={() => (repositioning = false)}
-          compact={!onPhotosTab}
+          compact={!onPhotosTab || searchActive}
           collapsed={onPhotosTab && spaceUiManager.coverCollapsed}
         />
         <SpaceTabs

@@ -1,28 +1,29 @@
 import { Insertable, Kysely } from 'kysely';
-import { AssetVisibility, SharedSpaceRole, TimeBucketSize } from 'src/enum';
-import { AccessRepository } from 'src/repositories/access.repository';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { StackRepository } from 'src/repositories/stack.repository';
-import { DB } from 'src/schema';
-import { AssetTable } from 'src/schema/tables/asset.table';
-import { SharedSpaceService } from 'src/services/shared-space.service';
-import { newMediumService } from 'test/medium.factory';
-import { factory } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
-import { beforeAll, describe, expect, it, Mocked } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { AssetVisibility, SharedSpaceRole, TimeBucketSize } from 'src/enum.js';
+import { AccessRepository } from 'src/repositories/access.repository.js';
+import { AssetRepository } from 'src/repositories/asset.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { StackRepository } from 'src/repositories/stack.repository.js';
+import { DB } from 'src/schema/index.js';
+import { AssetTable } from 'src/schema/tables/asset.table.js';
+import { SharedSpaceService } from 'src/services/shared-space.service.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { factory } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const setup = (db?: Kysely<DB>) => {
   const { ctx, sut } = newMediumService(SharedSpaceService, {
     database: db || defaultDatabase,
     real: [SharedSpaceRepository, AssetRepository, StackRepository, AccessRepository],
     mock: [LoggingRepository, JobRepository],
   });
-  const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobs = ctx.getMock(JobRepository);
   jobs.queue.mockResolvedValue();
   jobs.queueAll.mockResolvedValue();
   return {
@@ -37,6 +38,7 @@ const createTimelineAsset = async (
   ctx: ReturnType<typeof setup>['ctx'],
   ownerId: string,
   localDateTime: Date,
+  // eslint-disable-next-line unicorn/no-unnecessary-parameters
   options: Partial<Insertable<AssetTable>> = {},
 ) => {
   const { asset } = await ctx.newAsset({
@@ -57,12 +59,15 @@ const spaceTimelineCount = async (
   assetRepo: ReturnType<typeof setup>['assetRepo'],
   spaceId: string,
 ): Promise<number> => {
-  const buckets = await assetRepo.getTimeBuckets({
-    spaceId,
-    visibility: AssetVisibility.Timeline,
-    bucketSize: TimeBucketSize.Year,
-    withStacked: true,
-  });
+  const buckets = await assetRepo.getTimeBuckets(
+    {
+      spaceId,
+      visibility: AssetVisibility.Timeline,
+      bucketSize: TimeBucketSize.Year,
+      withStacked: true,
+    },
+    factory.auth(),
+  );
   return buckets.reduce((total, bucket) => total + bucket.count, 0);
 };
 

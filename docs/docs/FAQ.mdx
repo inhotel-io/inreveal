@@ -1,5 +1,47 @@
 # FAQ
 
+import FaqSwitching from '/docs/partials/_faq-switching.md';
+
+## Getting started
+
+### How do I update Gallery?
+
+Run `docker compose pull && docker compose up -d` in the folder with your `docker-compose.yml`, after reading the release
+notes. If `IMMICH_VERSION` in your `.env` names an exact version or an older major version, change it first. See
+[Upgrading](/install/upgrading).
+
+### How do I reach my server away from home?
+
+Use a VPN such as WireGuard or Tailscale, or put Gallery behind a reverse proxy with https. Do not expose port 2283 to the
+internet as it is. See [Remote access](/guides/remote-access) and [Reverse proxy](/administration/reverse-proxy).
+
+### How do I move my photos from Google Photos?
+
+Export them with Google Takeout and add the files to **Import** in the web app. Dates, locations, favorites and albums can
+come along. See [Google Photos Import](/features/google-photos-import).
+
+### How do I move my photos from iCloud Photos?
+
+Install the app on your iPhone and [back up](/features/native-apps/backup) the albums you want. Photos that are only in
+iCloud are fetched one at a time. If you have already exported your library to a computer, upload the folder with the
+[command line tool](/features/command-line-interface).
+
+### Can I switch an existing server to Gallery, and go back?
+
+<FaqSwitching />
+
+### What is the difference between Spaces, shared albums and partner sharing?
+
+- A [Space](/features/shared-spaces) is a shared library: members add the photos they choose, and each has a role.
+- A [shared album](/features/sharing) is one collection that you invite people to.
+- [Partner sharing](/features/partner-sharing) gives another person your whole library to look at.
+
+### How do I move Gallery to a new machine?
+
+Stop Gallery, take a [database backup](/administration/backup-and-restore) and copy your `UPLOAD_LOCATION` folders to the
+new machine. Install Gallery there and
+[restore from the first screen](/administration/backup-and-restore#restore-from-onboarding).
+
 ## User
 
 ### How can I reset the admin password?
@@ -16,59 +58,41 @@ View a single photo, press the three dots in the top-right to show context menu,
 
 ---
 
-## Mobile App
+## Mobile app
 
-### What is the difference between the cloud icons on the mobile app?
+More questions about the native iPhone, iPad and Android apps are answered in the
+[native apps FAQ](/features/native-apps/faq).
 
-| Icon                               | Description                                                                                                                                      |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| ![cloud](/img/cloud.svg)           | Asset is only available on the server and was uploaded from some other device (like the web client) or was deleted from this device after upload |
-| ![cloud-cross](/img/cloud-off.svg) | Asset is only available locally and has not yet been backed up                                                                                   |
-| ![cloud-done](/img/cloud-done.svg) | Asset was uploaded from this device and is now backed up to the server; the original file is still on the device                                 |
+### What does the crossed-out cloud on a photo mean?
 
-### I cannot log into the application after an update. What can I do?
+The photo is only on your phone and has not been backed up yet. You can turn the mark off in the app's
+[Photo grid settings](/features/native-apps/settings#photo-grid).
 
-Verify that the mobile app and server are both running the same version (major and minor).
+### I cannot sign in to the app. What can I do?
 
-:::note
-App store updates sometimes take longer because the stores (Google Play Store and Apple App Store)
-need to approve the update first, and it can take some time.
-:::
+- Check that the same address and login work in the web app, opened in the phone's browser.
+- Check the server address in the app. If your server does not use https, include `http://` and the port, for example
+  `http://192.168.1.20:2283`.
+- If the app says the server is too old, update the server.
+- Look at **Logs** in the app's settings.
 
-If you still cannot log in to the app, try the following:
+### Why is background backup not running?
 
-- Check the mobile logs
-- Make sure login credentials are correct by logging in on the web app
+The phone's operating system decides when an app may work in the background. See
+[When backup runs](/features/native-apps/backup#when-backup-runs) for what each platform does, and the
+[backup questions](/features/native-apps/faq#backup) in the native apps FAQ.
 
-### Why does foreground backup stop when I navigate away from the app? Shouldn't it transfer the job to background backup?
+### Does the app work with a self-signed certificate, custom headers or mutual TLS?
 
-Foreground backup and background backup are two separate mechanisms. They don't communicate or interact with each other.
-
-Foreground backup is controlled by the user's action, while background backup is controlled by your device's operating system. When the app is put in the background, the invocation of background tasks is delegated to the device's operating system scheduler. It decides when the background task can run and how long it can run.
-
-The behaviors differ based on your device manufacturer and operating system, but most are related to battery-saving policies.
-
-### Why is background backup on iOS not working?
-
-On iOS (iPhone and iPad), the operating system determines if a particular app can invoke background tasks based on multiple factors, most of which the Gallery app has no control over. To increase the likelihood that the background backup task is run, follow the steps below:
-
-- Enable Background App Refresh for Gallery in the iOS settings at `Settings > General > Background App Refresh`.
-- Disable **Low Power Mode** when not needed, as this can prevent apps from running in the background.
-- Disable Background App Refresh for apps that don't need background tasks to run. This will reduce the competition for background task invocation for Gallery.
-- Use the Gallery app more often.
-
-### Why are features in the mobile app not working with a self-signed certificate, Basic Auth, custom headers, or mutual TLS?
-
-These network features are experimental. They often do not work with video playback, asset upload or download, and other features.
-Many of these limitations are tracked in [#15230](https://github.com/immich-app/immich/issues/15230).
-Instead of these experimental features, we recommend using the URL switching feature, a VPN, or a [free trusted SSL certificate](https://letsencrypt.org/) for your domain.
-
-We are not actively developing these features and will not be able to provide support, but welcome contributions to improve them.
-Please discuss any large PRs with our dev team to ensure your time is not wasted.
+- **Your own certificate authority:** install its certificate on the phone. On iPhone and iPad, also turn on full trust for
+  it under `Settings > General > About > Certificate Trust Settings`.
+- **Custom proxy headers and client certificates:** add them in the app under
+  [Advanced](/features/native-apps/settings#advanced). On iPhone and iPad, uploads that continue with the app closed do not
+  work with a client certificate.
 
 ### Why isn't the mobile app updated yet?
 
-The app stores can take a few days to approve new builds of the app. If you're impatient, android APKs can be downloaded from the GitHub releases.
+The app stores can take a few days to approve new builds of the app.
 
 ---
 
@@ -90,7 +114,7 @@ It is recommended to read about [Storage Template](/administration/storage-templ
 
 Yes, with an [External Library](/features/libraries.md).
 
-### What happens to existing files after I choose a new [Storage Template](/administration/storage-template.mdx)?
+### What happens to existing files after I choose a new [storage template](/administration/storage-template.mdx)?
 
 Template changes will only apply to _new_ assets. To retroactively apply the template to previously uploaded assets, run the Storage Migration Job, available on the [Jobs](/administration/jobs-workers/#jobs) page.
 
@@ -121,34 +145,49 @@ See [Backup and Restore](/administration/backup-and-restore.md).
 
 ### Does Gallery support reading existing face tag metadata?
 
-Yes, it creates new faces and persons from the imported asset metadata. For details see the [feature request #4348](https://github.com/immich-app/immich/discussions/4348) and [PR #6455](https://github.com/immich-app/immich/pull/6455).
+Yes, it creates new faces and persons from the imported asset metadata.
 
 ### Does Gallery support the filtering of NSFW images?
 
-No, it currently does not. There is an [open feature request on Github](https://github.com/immich-app/immich/discussions/2451).
+No, it currently does not.
 
 ### Why are there so many thumbnail generation jobs?
 
 There are three thumbnail jobs for each asset:
 
 - Blurred (thumbhash)
-- Preview (Webp)
-- Thumbnail (Jpeg)
+- Preview (JPEG)
+- Thumbnail (WebP)
 
 Also, there are additional jobs for person (face) thumbnails.
 
 ### Why do files from WhatsApp not appear with the correct date?
 
 Files sent on WhatsApp are saved without metadata on the file. Therefore, Gallery has no way of knowing the original date of the file when files are uploaded from WhatsApp,
-not the order of arrival on the device. [See #9116](https://github.com/immich-app/immich/discussions/9116).
+not the order of arrival on the device.
 
 ### What happens if an asset exists in more than one account?
 
 There are no requirements for assets to be unique across users. If multiple users upload the same image, it is processed as if it were a distinct asset, and jobs run and thumbnails are generated accordingly.
 
-### Why do HDR videos appear pale in Gallery player but look normal after download?
+### Why do HDR videos look pale or flat?
 
-Gallery uses a player with known HDR color display issues. We are experimenting with a different player that provides better color profiles for HDR content for future improvements.
+Gallery keeps your original file, but what usually plays is a converted copy. By default the server converts HDR videos to
+standard range ([tone-mapping](/administration/system-settings)), and that copy can look flatter than the original. To watch
+a video in HDR, play the original on a screen that supports HDR:
+
+- **Web:** turn on **Play original video** under `Account Settings > App Settings`. Your browser has to be able to play the
+  video's format.
+- **iPhone and iPad:** turn on **Force original video** in the [Photo Viewer
+  settings](/features/native-apps/settings#photo-viewer). Videos on the phone always play from the phone's own file.
+- **Android:** the same setting, in **Asset Viewer**. HDR video playback needs Android 14 or later and an HDR screen, and an
+  app version newer than v6.0.1.
+
+If the converted copies look washed out, an administrator should check that **Tone-mapping** in the video transcoding
+settings is not set to disabled.
+
+For HDR **photos** in the apps, see **View Full HDR** in the
+[Photo Viewer settings](/features/native-apps/settings#photo-viewer).
 
 ### Why does Gallery transcode my videos to a lower quality?
 
@@ -174,7 +213,7 @@ If you aren't able to or prefer not to mount Samba on the host (such as Windows 
 Below is an example in the `docker-compose.yml`.
 
 Change your username, password, local IP, and share name, and see below where the line `- originals:/usr/src/app/originals`,
-correlates to the section where the volume `originals` was created. You can call this whatever you like, and map it to the docker container as you like.
+correlates to the section where the volume `originals` was created. You can call this whatever you like, and map it to the Docker container as you like.
 For example you could change `originals:` to `Photos:`, and change `- originals:/usr/src/app/originals` to `Photos:/usr/src/app/photos`.
 
 ```diff
@@ -207,15 +246,15 @@ Yes, by using the [Gallery CLI](/features/command-line-interface) along with the
 
 ### Is there a way to reorder photos within an album?
 
-No, not yet. For updates on this planned feature, follow the [GitHub discussion](https://github.com/immich-app/immich/discussions/1689).
+No, not yet.
 
 ---
 
-## External Library
+## External library
 
 ### Can I add an external library while keeping the existing album structure?
 
-We haven't implemented an official mechanism for creating albums from external libraries, but there are some [workarounds from the community](https://github.com/immich-app/immich/discussions/4279) to help you achieve that.
+We haven't implemented an official mechanism for creating albums from external libraries.
 
 ### What happens to duplicates in external libraries?
 
@@ -226,7 +265,7 @@ Duplicate checking only exists for upload libraries, using the file hash. Furthe
 Images in read-write external libraries (the default) can be edited as normal.
 In read-only libraries (`:ro` in the `docker-compose.yml`), Gallery is unable to create the `.xmp` sidecar files to store edited file metadata.
 For this reason, the metadata (timestamp, location, description, star rating, etc.) cannot be edited for files in read-only external libraries.
-The edit is not rejected up front: it is applied, then reverted when the file is re-read, with no error shown.
+The edit appears to work at first: Gallery applies it, then reverts it when the file is re-read, and shows no error.
 
 ### How are deletions of files handled in external libraries?
 
@@ -237,7 +276,7 @@ However, when the trash is emptied, the files will re-appear in the main timelin
 
 ---
 
-## Machine Learning
+## Machine learning
 
 ### How does smart search work?
 
@@ -265,21 +304,20 @@ You can delete the model cache volume, where models are downloaded. This will gi
 
 No, this is not supported. Only models listed in the [Hugging Face][huggingface] page are compatible. Feel free to make a feature request if there's a model not listed here that you think should be added.
 
-### I want to be able to search in other languages besides English. How can I do that?
+### I want to be able to search in other languages besides English, how can I do that?
 
 You can change to a multilingual CLIP model. See [here](/features/searching#clip-models) for instructions.
 
 ### Does Gallery support Facial Recognition for videos?
 
-Gallery's machine learning feature operates on the generated thumbnail. If a face is visible in the video's thumbnail it will be picked up by facial recognition.
-Scanning the entire video for faces may be implemented in the future.
+By default, Gallery's machine learning looks at one frame of a video: its poster. If a face is visible there, facial recognition picks it up.
+To scan the whole video, turn on **Detect faces across the whole video**. See [Faces in Videos](/features/video-faces).
 
 ### Does Gallery have animal recognition?
 
-No.
-:::tip
-You can use [Smart Search](/features/searching.md) for this to some extent. For example, if you have a Golden Retriever and a Chihuahua, type these words in the smart search and watch the results.
-:::
+Yes, for cats and dogs. [Pet Detection](/features/pet-detection) finds them, and [Pet Recognition](/features/pet-recognition)
+tells your pets apart so that you can name them. Both are turned on by an administrator. For other animals, try
+[Smart Search](/features/searching).
 
 ### I'm getting a lot of "faces" that aren't faces, what can I do?
 
@@ -340,7 +378,7 @@ deploy:
 ```
 
 </details>
-For more details, you can look at the [original docker docs](https://docs.docker.com/config/containers/resource_constraints/) or use this [guide](https://www.baeldung.com/ops/docker-memory-limit).
+For more details, you can look at the [original Docker docs](https://docs.docker.com/config/containers/resource_constraints/) or use this [guide](https://www.baeldung.com/ops/docker-memory-limit).
 
 Note that memory constraints work by terminating the container, so this can introduce instability if set too low.
 
@@ -360,7 +398,7 @@ The concurrency can be increased more comfortably with a GPU, but should still n
 Do not exaggerate with the job concurrency because you're probably thoroughly overloading the server.
 :::
 
-### My server shows Server Status Offline | Version Unknown. What can I do?
+### My server shows `Server Status Offline | Version Unknown`. What can I do?
 
 You need to [enable WebSockets](/administration/reverse-proxy/) on your reverse proxy.
 
@@ -382,12 +420,8 @@ To decrease Redis logs, you can add the following line to the `redis:` section o
 
 You can change the user in the container by setting the `user` argument in `docker-compose.yml` for each service.
 
-[Example docker-compose.rootless.yml file](https://github.com/immich-app/immich/blob/main/docker/docker-compose.rootless.yml)
+You may need to add mount points or Docker volumes for the following internal container paths:
 
-You may need to add mount points or docker volumes for the following internal container paths:
-
-- `immich-machine-learning:/.config`
-- `immich-machine-learning:/.cache`
 - `redis:/data`
 
 The non-root user/group needs read/write access to the volume mounts, including `UPLOAD_LOCATION` and `/cache` for machine-learning.
@@ -517,5 +551,9 @@ After taking a backup, the recommended next step is to restore the database from
 The damaged database dump can be used to manually recover any changes made since the last backup, if needed.
 
 The causes of possible corruption are many, but can include unexpected poweroffs or unmounts, use of a network share for Postgres data, or a poor storage medium such an SD card or failing HDD/SSD.
+
+### Should I upgrade the database to a newer major version?
+
+We recommend the PostgreSQL version from our default docker-compose.yml. Newer versions work too, but a major version upgrade takes more than swapping the container image tag. See [the PostgreSQL documentation](https://www.postgresql.org/docs/current/upgrading.html) for the steps.
 
 [huggingface]: https://huggingface.co/immich-app

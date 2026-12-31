@@ -1,4 +1,4 @@
-import { createZodDto } from 'nestjs-zod';
+import { createZodDto } from '@immich/nestjs-standard-schema/zod';
 import z from 'zod';
 
 export const FaceRepairRequestSchema = z
@@ -6,12 +6,12 @@ export const FaceRepairRequestSchema = z
     dryRun: z.boolean().default(true),
     ownerId: z.uuidv4().optional(),
     personId: z.uuidv4().optional(),
-    maxDistance: z.number().gt(0).max(2).optional(),
+    maxDistance: z.number().meta({ format: 'double' }).gt(0).max(2).optional(),
     minFaces: z.number().int().min(1).optional(),
     voteWindow: z.number().int().min(1).optional(),
     voteMargin: z.number().int().min(0).optional(),
-    maxAttributionDistance: z.number().gt(0).max(2).optional(),
-    maxFlaggedFraction: z.number().min(0).max(1).optional(),
+    maxAttributionDistance: z.number().meta({ format: 'double' }).gt(0).max(2).optional(),
+    maxFlaggedFraction: z.number().meta({ format: 'double' }).min(0).max(1).optional(),
   })
   .meta({ id: 'FaceRepairRequestDto' });
 
@@ -72,9 +72,9 @@ export class FaceRepairScanTriggerRequestDto extends createZodDto(FaceRepairScan
 
 export const FaceRepairScanDefaultsSchema = z
   .object({
-    maxDistance: z.number(),
+    maxDistance: z.number().meta({ format: 'double' }),
     minFaces: z.number().int(),
-    maxFlaggedFraction: z.number(),
+    maxFlaggedFraction: z.number().meta({ format: 'double' }),
   })
   .meta({ id: 'FaceRepairScanDefaultsDto' });
 export class FaceRepairScanDefaultsDto extends createZodDto(FaceRepairScanDefaultsSchema) {}
@@ -131,7 +131,27 @@ export const FaceRepairScanStatusSchema = z
   .meta({ id: 'FaceRepairScanStatusDto' });
 export class FaceRepairScanStatusDto extends createZodDto(FaceRepairScanStatusSchema) {}
 
-const FlaggedFaceSchema = z.object({ assetFaceId: z.string(), suspectedOwnerId: z.string() });
+// Enough of the source photo to judge a face in context (#1061): when it was taken, and where in the frame
+// the detection sits. Both list queries already inner-join `asset`, so these are added columns on queries
+// that already run — no new join, no second round-trip.
+//
+// FLAT, not nested: this is byte-for-byte web's existing `FaceBox` type (web/src/lib/utils/people-utils.ts),
+// so the client hands it straight to getBoundingBox/getFaceCropTransform.
+const FacePhotoContextShape = {
+  localDateTime: z.string().meta({ format: 'date-time' }),
+  boundingBoxX1: z.number(),
+  boundingBoxY1: z.number(),
+  boundingBoxX2: z.number(),
+  boundingBoxY2: z.number(),
+  imageWidth: z.number(),
+  imageHeight: z.number(),
+};
+
+const FlaggedFaceSchema = z.object({
+  assetFaceId: z.string(),
+  suspectedOwnerId: z.string(),
+  ...FacePhotoContextShape,
+});
 export const FaceRepairPersonFacesSchema = z
   .object({ personId: z.string(), flaggedFaces: z.array(FlaggedFaceSchema) })
   .meta({ id: 'FaceRepairPersonFacesDto' });
@@ -183,7 +203,7 @@ export const FaceRepairDeclineRequestSchema = z
 export class FaceRepairDeclineRequestDto extends createZodDto(FaceRepairDeclineRequestSchema) {}
 
 export const FaceRepairDeclineCreatedSchema = z
-  .object({ created: z.number() })
+  .object({ created: z.int() })
   .meta({ id: 'FaceRepairDeclineCreatedDto' });
 export class FaceRepairDeclineCreatedDto extends createZodDto(FaceRepairDeclineCreatedSchema) {}
 
@@ -222,7 +242,7 @@ export const FaceRepairDeclineRemoveRequestSchema = z
 export class FaceRepairDeclineRemoveRequestDto extends createZodDto(FaceRepairDeclineRemoveRequestSchema) {}
 
 export const FaceRepairDeclineRemovedSchema = z
-  .object({ removed: z.number() })
+  .object({ removed: z.int() })
   .meta({ id: 'FaceRepairDeclineRemovedDto' });
 export class FaceRepairDeclineRemovedDto extends createZodDto(FaceRepairDeclineRemovedSchema) {}
 
@@ -288,7 +308,7 @@ export const FaceRepairUnconfirmRequestSchema = z
 export class FaceRepairUnconfirmRequestDto extends createZodDto(FaceRepairUnconfirmRequestSchema) {}
 
 export const FaceRepairResolutionsRemovedSchema = z
-  .object({ removed: z.number() })
+  .object({ removed: z.int() })
   .meta({ id: 'FaceRepairResolutionsRemovedDto' });
 export class FaceRepairResolutionsRemovedDto extends createZodDto(FaceRepairResolutionsRemovedSchema) {}
 
@@ -303,8 +323,8 @@ export class FaceRepairClusterFacesRequestDto extends createZodDto(FaceRepairClu
 
 export const FaceRepairClusterFacesResponseSchema = z
   .object({
-    faces: z.array(z.object({ assetFaceId: z.string() })),
-    total: z.number(),
+    faces: z.array(z.object({ assetFaceId: z.string(), ...FacePhotoContextShape })),
+    total: z.int(),
     hasMore: z.boolean(),
   })
   .meta({ id: 'FaceRepairClusterFacesResponseDto' });
@@ -345,15 +365,15 @@ export type FaceRepairResolveRequest = z.infer<typeof FaceRepairResolveRequestSc
 
 export const FaceRepairResolveResponseSchema = z
   .object({
-    moved: z.number(),
-    declined: z.number(),
-    locked: z.number(),
-    detached: z.number(),
+    moved: z.int(),
+    declined: z.int(),
+    locked: z.int(),
+    detached: z.int(),
     // Faces parked in a fresh unnamed cluster of their own. Counted separately from `moved` (they never pass
     // through the moveToPerson buckets) and from `locked` (they are locked, but reporting them in both would
     // double-count them in the apply summary).
-    unknown: z.number(),
-    skipped: z.number(),
+    unknown: z.int(),
+    skipped: z.int(),
   })
   .meta({ id: 'FaceRepairResolveResponseDto' });
 export class FaceRepairResolveResponseDto extends createZodDto(FaceRepairResolveResponseSchema) {}
@@ -380,7 +400,7 @@ const FaceRepairOwnerPersonRowSchema = z.object({
 export const FaceRepairOwnerPeopleResponseSchema = z
   .object({
     people: z.array(FaceRepairOwnerPersonRowSchema),
-    total: z.number(),
+    total: z.int(),
     hasMore: z.boolean(),
   })
   .meta({ id: 'FaceRepairOwnerPeopleResponseDto' });
@@ -397,14 +417,15 @@ export const FaceRepairOwnerPersonCreatedResponseSchema = z
 export class FaceRepairOwnerPersonCreatedResponseDto extends createZodDto(FaceRepairOwnerPersonCreatedResponseSchema) {}
 
 // Slice 3 (manual face review): the manual review page has no scan to read personName/ownerId off, and the
-// user-scoped GET /people/:id does not admin-bypass for a person the admin does not own. `name` is returned
-// raw (empty string for an unnamed person) — the client applies its own display fallback.
+// user-scoped GET /people/:id does not admin-bypass for a person the admin does not own. `name` is the
+// viewer-resolved display name (trimmed local person.name, else a shared-space name the signed-in admin
+// can see; empty string when neither exists) — the client applies its own display fallback.
 export const FaceRepairPersonMetadataResponseSchema = z
   .object({
     id: z.string(),
     name: z.string(),
     ownerId: z.string(),
-    faceCount: z.number(),
+    faceCount: z.int(),
     thumbnailFaceId: z.string().nullable(),
   })
   .meta({ id: 'FaceRepairPersonMetadataResponseDto' });

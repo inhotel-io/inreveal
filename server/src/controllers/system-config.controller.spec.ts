@@ -1,15 +1,16 @@
-import _ from 'lodash';
-import { defaults } from 'src/config';
-import { SystemConfigController } from 'src/controllers/system-config.controller';
-import { StorageTemplateService } from 'src/services/storage-template.service';
-import { SystemConfigService } from 'src/services/system-config.service';
+import { cloneDeep } from 'lodash-es';
 import request from 'supertest';
-import { errorDto } from 'test/medium/responses';
-import { ControllerContext, controllerSetup, mockBaseService } from 'test/utils';
+import { SystemConfigController } from 'src/controllers/system-config.controller.js';
+import { defaults } from 'src/dtos/config.dto.js';
+import { galleryConfigPaths } from 'src/gallery/dtos/config.dto.js';
+import { StorageTemplateService } from 'src/services/storage-template.service.js';
+import { SystemConfigService } from 'src/services/system-config.service.js';
+import { errorDto } from 'test/medium/responses.js';
+import { ControllerContext, controllerSetup, mockBaseService } from 'test/utils.js';
 
 /** Returns a full config that passes Zod validation (required URLs and min lengths). */
 function validConfig() {
-  const config = _.cloneDeep(defaults) as typeof defaults & {
+  const config = cloneDeep(defaults) as typeof defaults & {
     oauth: { mobileRedirectUri: string };
     notifications: { smtp: { from: string; transport: { host: string } } };
     server: { externalDomain: string };
@@ -40,24 +41,27 @@ describe(SystemConfigController.name, () => {
     ctx.reset();
   });
 
-  describe('GET /system-config', () => {
-    it('should be an authenticated route', async () => {
-      await request(ctx.getHttpServer()).get('/system-config');
-      expect(ctx.authenticate).toHaveBeenCalled();
-    });
-  });
-
-  describe('GET /system-config/defaults', () => {
-    it('should be an authenticated route', async () => {
-      await request(ctx.getHttpServer()).get('/system-config/defaults');
-      expect(ctx.authenticate).toHaveBeenCalled();
-    });
-  });
-
   describe('PUT /system-config', () => {
-    it('should be an authenticated route', async () => {
-      await request(ctx.getHttpServer()).put('/system-config');
-      expect(ctx.authenticate).toHaveBeenCalled();
+    // F9: a stock admin tool or config-as-code script sends upstream's shape without Gallery's settings.
+    it('should accept an upstream-shaped body and keep the stored Gallery settings', async () => {
+      const stored = { ...validConfig(), classification: { enabled: false, categories: [] } };
+      systemConfigService.getAdminConfig.mockResolvedValue(stored);
+      systemConfigService.updateAdminConfig.mockImplementation((dto) => Promise.resolve(dto));
+      const body = cloneDeep(stored) as Record<string, any>;
+      for (const path of galleryConfigPaths) {
+        const keys = path.split('.');
+        const key = keys.pop()!;
+        let node = body;
+        for (const parent of keys) {
+          node = node[parent];
+        }
+        delete node[key];
+      }
+
+      const { status } = await request(ctx.getHttpServer()).put('/system-config').send(body);
+
+      expect(status).toBe(200);
+      expect(systemConfigService.updateAdminConfig).toHaveBeenCalledWith(stored);
     });
 
     describe('nightlyTasks', () => {

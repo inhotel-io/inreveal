@@ -1,26 +1,28 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Put } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Header, Headers, HttpCode, HttpStatus, Put } from '@nestjs/common';
 import { ApiNotFoundResponse, ApiTags } from '@nestjs/swagger';
-import { Endpoint, HistoryBuilder } from 'src/decorators';
-import { LicenseKeyDto, LicenseResponseDto } from 'src/dtos/license.dto';
+import type { IncomingHttpHeaders } from 'node:http';
+import { Endpoint, HistoryBuilder } from 'src/decorators.js';
+import type { AuthDto } from 'src/dtos/auth.dto.js';
+import { LicenseKeyDto, LicenseResponseDto } from 'src/dtos/license.dto.js';
 import {
   ServerAboutResponseDto,
   ServerApkLinksDto,
   ServerConfigDto,
   ServerFeaturesDto,
   ServerMediaTypesResponseDto,
-  ServerMlHealthResponseDto,
   ServerPingResponse,
   ServerStatsResponseDto,
   ServerStorageResponseDto,
   ServerVersionHistoryResponseDto,
   ServerVersionResponseDto,
-} from 'src/dtos/server.dto';
-import { VersionCheckStateResponseDto } from 'src/dtos/system-metadata.dto';
-import { ApiTag, Permission } from 'src/enum';
-import { Authenticated } from 'src/middleware/auth.guard';
-import { ServerService } from 'src/services/server.service';
-import { SystemMetadataService } from 'src/services/system-metadata.service';
-import { VersionService } from 'src/services/version.service';
+} from 'src/dtos/server.dto.js';
+import { VersionCheckStateResponseDto } from 'src/dtos/system-metadata.dto.js';
+import { ApiTag, Permission } from 'src/enum.js';
+import { GALLERY_CLIENT_VARY, forClientAbout, forClientVersionCheck } from 'src/gallery/utils/client-version.js';
+import { Auth, Authenticated } from 'src/middleware/auth.guard.js';
+import { ServerService } from 'src/services/server.service.js';
+import { SystemMetadataService } from 'src/services/system-metadata.service.js';
+import { VersionService } from 'src/services/version.service.js';
 
 @ApiTags(ApiTag.Server)
 @Controller('server')
@@ -38,19 +40,8 @@ export class ServerController {
     description: 'Retrieve a list of information about the server.',
     history: new HistoryBuilder().added('v1').beta('v1').stable('v2'),
   })
-  getAboutInfo(): Promise<ServerAboutResponseDto> {
-    return this.service.getAboutInfo();
-  }
-
-  @Get('ml-health')
-  @Authenticated({ permission: Permission.ServerAbout })
-  @Endpoint({
-    summary: 'Smart search health',
-    description: 'Reports whether the ML server is currently reachable and healthy for smart search.',
-    history: new HistoryBuilder().added('v2'),
-  })
-  getMlHealth(): Promise<ServerMlHealthResponseDto> {
-    return this.service.getMlHealth();
+  async getAboutInfo(@Auth() auth: AuthDto): Promise<ServerAboutResponseDto> {
+    return forClientAbout(auth, await this.service.getAboutInfo());
   }
 
   @Get('apk-links')
@@ -76,6 +67,7 @@ export class ServerController {
   }
 
   @Get('ping')
+  @Authenticated({ public: true })
   @Endpoint({
     summary: 'Ping',
     description: 'Pong',
@@ -86,16 +78,19 @@ export class ServerController {
   }
 
   @Get('version')
+  @Authenticated({ public: true })
   @Endpoint({
     summary: 'Get server version',
     description: 'Retrieve the current server version in semantic versioning (semver) format.',
     history: new HistoryBuilder().added('v1').beta('v1').stable('v2'),
   })
-  getServerVersion(): ServerVersionResponseDto {
-    return this.versionService.getVersion();
+  @Header('Vary', GALLERY_CLIENT_VARY)
+  getServerVersion(@Headers() headers: IncomingHttpHeaders): ServerVersionResponseDto {
+    return this.versionService.getVersion(headers);
   }
 
   @Get('version-history')
+  @Authenticated({ public: true })
   @Endpoint({
     summary: 'Get version history',
     description: 'Retrieve a list of past versions the server has been on.',
@@ -106,20 +101,30 @@ export class ServerController {
   }
 
   @Get('features')
+  @Authenticated({ public: true })
   @Endpoint({
     summary: 'Get features',
     description: 'Retrieve available features supported by this server.',
-    history: new HistoryBuilder().added('v1').beta('v1').stable('v2'),
+    history: new HistoryBuilder()
+      .added('v1')
+      .beta('v1')
+      .stable('v2')
+      .deprecated('v3.2.0', { replacementId: 'getPublicConfig' }),
   })
   getServerFeatures(): Promise<ServerFeaturesDto> {
     return this.service.getFeatures();
   }
 
   @Get('config')
+  @Authenticated({ public: true })
   @Endpoint({
     summary: 'Get config',
     description: 'Retrieve the current server configuration.',
-    history: new HistoryBuilder().added('v1').beta('v1').stable('v2'),
+    history: new HistoryBuilder()
+      .added('v1')
+      .beta('v1')
+      .stable('v2')
+      .deprecated('v3.2.0', { replacementId: 'getPublicConfig' }),
   })
   getServerConfig(): Promise<ServerConfigDto> {
     return this.service.getSystemConfig();
@@ -137,6 +142,7 @@ export class ServerController {
   }
 
   @Get('media-types')
+  @Authenticated({ public: true })
   @Endpoint({
     summary: 'Get supported media types',
     description: 'Retrieve all media types supported by the server.',
@@ -188,7 +194,7 @@ export class ServerController {
     description: 'Retrieve information about the last time the version check ran.',
     history: new HistoryBuilder().added('v1').beta('v1').stable('v2'),
   })
-  getVersionCheck(): Promise<VersionCheckStateResponseDto> {
-    return this.systemMetadataService.getVersionCheckState();
+  async getVersionCheck(@Auth() auth: AuthDto): Promise<VersionCheckStateResponseDto> {
+    return forClientVersionCheck(auth, await this.systemMetadataService.getVersionCheckState());
   }
 }

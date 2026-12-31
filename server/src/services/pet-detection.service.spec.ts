@@ -1,11 +1,12 @@
-import { AssetVisibility, ImmichWorker, JobName, JobStatus } from 'src/enum';
-import { PetDetectionService } from 'src/services/pet-detection.service';
-import { AssetFactory } from 'test/factories/asset.factory';
-import { systemConfigStub } from 'test/fixtures/system-config.stub';
-import { makeStream, newTestService, ServiceMocks } from 'test/utils';
+import { AssetVisibility, ImmichWorker, JobName, JobStatus } from 'src/enum.js';
+import { PetDetectionService } from 'src/services/pet-detection.service.js';
+import { clearConfigCache } from 'src/utils/config.js';
+import { AssetFactory } from 'test/factories/asset.factory.js';
+import { systemConfigStub } from 'test/fixtures/system-config.stub.js';
+import { ServiceMocks, makeStream, newTestService } from 'test/utils.js';
 
 const makePerson = (overrides: Record<string, unknown> = {}) => ({
-  id: 'person-id',
+  personGroupId: 'person-id',
   identityId: null,
   ownerId: 'owner-id',
   name: 'dog',
@@ -48,7 +49,7 @@ describe(PetDetectionService.name, () => {
     ({ sut, mocks } = newTestService(PetDetectionService));
 
     mocks.config.getWorker.mockReturnValue(ImmichWorker.Microservices);
-    mocks.assetJob.getForPetDetection.mockResolvedValue({
+    mocks.petFace.getForPetDetection.mockResolvedValue({
       ownerId: 'owner-id',
       visibility: AssetVisibility.Timeline,
       previewFile: '/uploads/user-id/thumbs/path.jpg',
@@ -59,6 +60,36 @@ describe(PetDetectionService.name, () => {
 
   it('should work', () => {
     expect(sut).toBeDefined();
+  });
+
+  describe('onJobSuccess', () => {
+    it('queues pet detection after a successful upload thumbnail run', async () => {
+      const data = { id: 'asset-1', source: 'upload' as const };
+      await sut.onJobSuccess({ job: { name: JobName.AssetGenerateThumbnails, data }, response: JobStatus.Success });
+      expect(mocks.job.queue).toHaveBeenCalledWith({ name: JobName.PetDetection, data });
+    });
+
+    it('queues pet detection after a skipped notify thumbnail run', async () => {
+      const data = { id: 'asset-1', notify: true };
+      await sut.onJobSuccess({ job: { name: JobName.AssetGenerateThumbnails, data }, response: JobStatus.Skipped });
+      expect(mocks.job.queue).toHaveBeenCalledWith({ name: JobName.PetDetection, data });
+    });
+
+    it('does nothing for a non-upload thumbnail run, a failed run, or another job', async () => {
+      await sut.onJobSuccess({
+        job: { name: JobName.AssetGenerateThumbnails, data: { id: 'asset-1' } },
+        response: JobStatus.Success,
+      });
+      await sut.onJobSuccess({
+        job: { name: JobName.AssetGenerateThumbnails, data: { id: 'asset-1', source: 'upload' } },
+        response: JobStatus.Failed,
+      });
+      await sut.onJobSuccess({
+        job: { name: JobName.SmartSearch, data: { id: 'asset-1', source: 'upload' } },
+        response: JobStatus.Success,
+      });
+      expect(mocks.job.queue).not.toHaveBeenCalled();
+    });
   });
 
   describe('handleQueuePetDetection', () => {
@@ -75,7 +106,7 @@ describe(PetDetectionService.name, () => {
     it('should not queue pet jobs when pet detection is disabled', async () => {
       expect(await sut.handleQueuePetDetection({ force: false })).toEqual(JobStatus.Skipped);
 
-      expect(mocks.assetJob.streamForPetDetectionJob).not.toHaveBeenCalled();
+      expect(mocks.petFace.streamForPetDetectionJob).not.toHaveBeenCalled();
       expect(mocks.job.queueAll).not.toHaveBeenCalled();
     });
 
@@ -84,12 +115,12 @@ describe(PetDetectionService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue({
         machineLearning: { enabled: true, petDetection: { enabled: true } },
       });
-      mocks.assetJob.streamForPetDetectionJob.mockReturnValue(makeStream([asset]));
+      mocks.petFace.streamForPetDetectionJob.mockReturnValue(makeStream([asset]));
 
       expect(await sut.handleQueuePetDetection({ force: false })).toEqual(JobStatus.Success);
 
       expect(mocks.job.queueAll).toHaveBeenCalledWith([{ name: JobName.PetDetection, data: { id: asset.id } }]);
-      expect(mocks.assetJob.streamForPetDetectionJob).toHaveBeenCalledWith(false);
+      expect(mocks.petFace.streamForPetDetectionJob).toHaveBeenCalledWith(false);
       expectNoQueuedJobNames(mocks, petFaceIsolationJobNames);
     });
 
@@ -98,11 +129,11 @@ describe(PetDetectionService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue({
         machineLearning: { enabled: true, petDetection: { enabled: true } },
       });
-      mocks.assetJob.streamForPetDetectionJob.mockReturnValue(makeStream([asset]));
+      mocks.petFace.streamForPetDetectionJob.mockReturnValue(makeStream([asset]));
 
       expect(await sut.handleQueuePetDetection({ force: true })).toEqual(JobStatus.Success);
 
-      expect(mocks.assetJob.streamForPetDetectionJob).toHaveBeenCalledWith(true);
+      expect(mocks.petFace.streamForPetDetectionJob).toHaveBeenCalledWith(true);
     });
 
     it('should queue pet detection jobs with force asset selection when force is true', async () => {
@@ -110,11 +141,11 @@ describe(PetDetectionService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue({
         machineLearning: { enabled: true, petDetection: { enabled: true } },
       });
-      mocks.assetJob.streamForPetDetectionJob.mockReturnValue(makeStream([asset]));
+      mocks.petFace.streamForPetDetectionJob.mockReturnValue(makeStream([asset]));
 
       expect(await sut.handleQueuePetDetection({ force: true })).toEqual(JobStatus.Success);
 
-      expect(mocks.assetJob.streamForPetDetectionJob).toHaveBeenCalledWith(true);
+      expect(mocks.petFace.streamForPetDetectionJob).toHaveBeenCalledWith(true);
       expect(mocks.job.queueAll).toHaveBeenCalledTimes(1);
       expect(mocks.job.queueAll).toHaveBeenCalledWith([{ name: JobName.PetDetection, data: { id: asset.id } }]);
       expectNoQueuedJobNames(mocks, petFaceIsolationJobNames);
@@ -125,13 +156,13 @@ describe(PetDetectionService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue({
         machineLearning: { enabled: true, petDetection: { enabled: true } },
       });
-      mocks.assetJob.streamForPetDetectionJob.mockReturnValue(makeStream([asset]));
+      mocks.petFace.streamForPetDetectionJob.mockReturnValue(makeStream([asset]));
 
       expect(await sut.handleQueuePetDetection({ force: true })).toEqual(JobStatus.Success);
 
-      expect(mocks.person.deleteAllPets).toHaveBeenCalledTimes(1);
+      expect(mocks.petFace.deleteAllPets).toHaveBeenCalledTimes(1);
       // Existing pet labels must be gone before any reprocessing job is queued.
-      expect(mocks.person.deleteAllPets.mock.invocationCallOrder[0]).toBeLessThan(
+      expect(mocks.petFace.deleteAllPets.mock.invocationCallOrder[0]).toBeLessThan(
         mocks.job.queueAll.mock.invocationCallOrder[0],
       );
     });
@@ -141,11 +172,11 @@ describe(PetDetectionService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue({
         machineLearning: { enabled: true, petDetection: { enabled: true } },
       });
-      mocks.assetJob.streamForPetDetectionJob.mockReturnValue(makeStream([asset]));
+      mocks.petFace.streamForPetDetectionJob.mockReturnValue(makeStream([asset]));
 
       expect(await sut.handleQueuePetDetection({ force: false })).toEqual(JobStatus.Success);
 
-      expect(mocks.person.deleteAllPets).not.toHaveBeenCalled();
+      expect(mocks.petFace.deleteAllPets).not.toHaveBeenCalled();
       expect(mocks.sharedSpace.deleteAllPets).not.toHaveBeenCalled();
     });
 
@@ -156,7 +187,7 @@ describe(PetDetectionService.name, () => {
       // being enabled — here it runs with detection disabled and still clears both.
       expect(await sut.handleQueuePetDetection({ force: true })).toEqual(JobStatus.Skipped);
 
-      expect(mocks.person.deleteAllPets).toHaveBeenCalledTimes(1);
+      expect(mocks.petFace.deleteAllPets).toHaveBeenCalledTimes(1);
       expect(mocks.sharedSpace.deleteAllPets).toHaveBeenCalledTimes(1);
     });
 
@@ -168,8 +199,8 @@ describe(PetDetectionService.name, () => {
       // off there is nothing to reprocess, so no jobs are requeued.
       expect(await sut.handleQueuePetDetection({ force: true })).toEqual(JobStatus.Skipped);
 
-      expect(mocks.person.deleteAllPets).toHaveBeenCalledTimes(1);
-      expect(mocks.assetJob.streamForPetDetectionJob).not.toHaveBeenCalled();
+      expect(mocks.petFace.deleteAllPets).toHaveBeenCalledTimes(1);
+      expect(mocks.petFace.streamForPetDetectionJob).not.toHaveBeenCalled();
       expect(mocks.job.queueAll).not.toHaveBeenCalled();
     });
 
@@ -178,9 +209,9 @@ describe(PetDetectionService.name, () => {
       // remain a no-op: nothing is deleted and nothing is requeued.
       expect(await sut.handleQueuePetDetection({ force: false })).toEqual(JobStatus.Skipped);
 
-      expect(mocks.person.deleteAllPets).not.toHaveBeenCalled();
+      expect(mocks.petFace.deleteAllPets).not.toHaveBeenCalled();
       expect(mocks.sharedSpace.deleteAllPets).not.toHaveBeenCalled();
-      expect(mocks.assetJob.streamForPetDetectionJob).not.toHaveBeenCalled();
+      expect(mocks.petFace.streamForPetDetectionJob).not.toHaveBeenCalled();
       expect(mocks.job.queueAll).not.toHaveBeenCalled();
     });
   });
@@ -189,7 +220,7 @@ describe(PetDetectionService.name, () => {
     const enabledConfig = {
       machineLearning: {
         enabled: true,
-        petDetection: { enabled: true, modelName: 'yolo11n', minScore: 0.6 },
+        petDetection: { enabled: true, modelName: 'rfdetr-nano', minScore: 0.3 },
       },
     };
 
@@ -200,7 +231,7 @@ describe(PetDetectionService.name, () => {
 
       expect(mocks.machineLearning.detectPets).not.toHaveBeenCalled();
       expect(mocks.job.queueAll).not.toHaveBeenCalled();
-      expect(mocks.asset.upsertJobStatus).not.toHaveBeenCalled();
+      expect(mocks.petFace.setPetsDetectedAt).not.toHaveBeenCalled();
     });
 
     it('should skip if pet detection is disabled (default)', async () => {
@@ -208,23 +239,23 @@ describe(PetDetectionService.name, () => {
 
       expect(mocks.machineLearning.detectPets).not.toHaveBeenCalled();
       expect(mocks.job.queueAll).not.toHaveBeenCalled();
-      expect(mocks.asset.upsertJobStatus).not.toHaveBeenCalled();
+      expect(mocks.petFace.setPetsDetectedAt).not.toHaveBeenCalled();
     });
 
-    it('should fail if asset not found', async () => {
+    it('should skip if the asset was deleted after its thumbnail run', async () => {
       mocks.systemMetadata.get.mockResolvedValue(enabledConfig);
-      mocks.assetJob.getForPetDetection.mockResolvedValue(void 0);
+      mocks.petFace.getForPetDetection.mockResolvedValue(void 0);
 
-      expect(await sut.handlePetDetection({ id: 'non-existent' })).toEqual(JobStatus.Failed);
+      expect(await sut.handlePetDetection({ id: 'non-existent' })).toEqual(JobStatus.Skipped);
 
       expect(mocks.machineLearning.detectPets).not.toHaveBeenCalled();
       expect(mocks.job.queueAll).not.toHaveBeenCalled();
-      expect(mocks.asset.upsertJobStatus).not.toHaveBeenCalled();
+      expect(mocks.petFace.setPetsDetectedAt).not.toHaveBeenCalled();
     });
 
     it('should fail if asset has no preview file', async () => {
       mocks.systemMetadata.get.mockResolvedValue(enabledConfig);
-      mocks.assetJob.getForPetDetection.mockResolvedValue({
+      mocks.petFace.getForPetDetection.mockResolvedValue({
         ownerId: 'owner-id',
         visibility: AssetVisibility.Timeline,
         previewFile: null,
@@ -234,12 +265,12 @@ describe(PetDetectionService.name, () => {
 
       expect(mocks.machineLearning.detectPets).not.toHaveBeenCalled();
       expect(mocks.job.queueAll).not.toHaveBeenCalled();
-      expect(mocks.asset.upsertJobStatus).not.toHaveBeenCalled();
+      expect(mocks.petFace.setPetsDetectedAt).not.toHaveBeenCalled();
     });
 
     it('should skip hidden assets', async () => {
       mocks.systemMetadata.get.mockResolvedValue(enabledConfig);
-      mocks.assetJob.getForPetDetection.mockResolvedValue({
+      mocks.petFace.getForPetDetection.mockResolvedValue({
         ownerId: 'owner-id',
         visibility: AssetVisibility.Hidden,
         previewFile: '/uploads/user-id/thumbs/path.jpg',
@@ -249,7 +280,36 @@ describe(PetDetectionService.name, () => {
 
       expect(mocks.machineLearning.detectPets).not.toHaveBeenCalled();
       expect(mocks.job.queueAll).not.toHaveBeenCalled();
-      expect(mocks.asset.upsertJobStatus).not.toHaveBeenCalled();
+      expect(mocks.petFace.setPetsDetectedAt).not.toHaveBeenCalled();
+    });
+
+    it('behaves exactly like today when pet recognition is disabled: species buckets, no embeddings requested, no recognition jobs queued (5.1 guard)', async () => {
+      const asset = AssetFactory.create();
+      mocks.systemMetadata.get.mockResolvedValue(enabledConfig);
+      mocks.machineLearning.detectPets.mockResolvedValue({
+        imageHeight: 100,
+        imageWidth: 200,
+        pets: [{ boundingBox: { x1: 10, y1: 20, x2: 30, y2: 40 }, score: 0.9, label: 'dog' }],
+      });
+      mocks.petFace.getByOwnerAndSpecies.mockResolvedValue(void 0);
+      mocks.person.createWithGroup.mockResolvedValue(makePerson());
+      mocks.person.createAssetFace.mockResolvedValue('face-id');
+      mocks.person.getByGroupIdOnly.mockResolvedValue(makePerson());
+      mocks.person.update.mockResolvedValue({} as any);
+
+      expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Success);
+
+      // detectPets must be requested WITHOUT a recognition model — byte-identical to today's request.
+      expect(mocks.machineLearning.detectPets.mock.calls[0][2]).toBeUndefined();
+      expect(mocks.petFace.getByOwnerAndSpecies).toHaveBeenCalledWith('owner-id', 'dog');
+      expect(mocks.person.createWithGroup).toHaveBeenCalledWith(
+        expect.objectContaining({ name: 'dog', type: 'pet', species: 'dog' }),
+      );
+      expect(mocks.person.createAssetFace).toHaveBeenCalledWith(
+        expect.objectContaining({ personGroupId: 'person-id' }),
+      );
+      expect(mocks.petFace.refreshPetFaces).not.toHaveBeenCalled();
+      expectNoQueuedJobNames(mocks, [JobName.PetRecognition]);
     });
 
     it('should create new pet person when none exists for species', async () => {
@@ -260,22 +320,23 @@ describe(PetDetectionService.name, () => {
         imageWidth: 200,
         pets: [{ boundingBox: { x1: 10, y1: 20, x2: 30, y2: 40 }, score: 0.9, label: 'dog' }],
       });
-      mocks.person.getByOwnerAndSpecies.mockResolvedValue(void 0);
-      mocks.person.create.mockResolvedValue(makePerson());
+      mocks.petFace.getByOwnerAndSpecies.mockResolvedValue(void 0);
+      mocks.person.createWithGroup.mockResolvedValue(makePerson());
       mocks.person.createAssetFace.mockResolvedValue('face-id');
-      mocks.person.getById.mockResolvedValue(makePerson());
+      mocks.person.getByGroupIdOnly.mockResolvedValue(makePerson());
+      mocks.person.getByGroupId.mockResolvedValue(makePerson());
       mocks.person.update.mockResolvedValue({} as any);
 
       expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Success);
 
-      expect(mocks.person.getByOwnerAndSpecies).toHaveBeenCalledWith('owner-id', 'dog');
-      expect(mocks.person.create).toHaveBeenCalledWith(
+      expect(mocks.petFace.getByOwnerAndSpecies).toHaveBeenCalledWith('owner-id', 'dog');
+      expect(mocks.person.createWithGroup).toHaveBeenCalledWith(
         expect.objectContaining({ name: 'dog', type: 'pet', species: 'dog' }),
       );
       expect(mocks.person.createAssetFace).toHaveBeenCalledWith(
         expect.objectContaining({
           assetId: asset.id,
-          personId: 'person-id',
+          personGroupId: 'person-id',
           imageHeight: 100,
           imageWidth: 200,
           boundingBoxX1: 10,
@@ -284,9 +345,13 @@ describe(PetDetectionService.name, () => {
           boundingBoxY2: 40,
         }),
       );
-      expect(mocks.person.update).toHaveBeenCalledWith({ id: 'person-id', faceAssetId: 'face-id' });
+      expect(mocks.person.update).toHaveBeenCalledWith({
+        ownerId: 'owner-id',
+        personGroupId: 'person-id',
+        faceAssetId: 'face-id',
+      });
       expect(mocks.job.queueAll).toHaveBeenCalledWith([
-        { name: JobName.PersonGenerateThumbnail, data: { id: 'person-id' } },
+        { name: JobName.PersonGenerateThumbnail, data: { ownerId: 'owner-id', personGroupId: 'person-id' } },
       ]);
       expect(mocks.job.queueAll).toHaveBeenCalledTimes(1);
       expectNoQueuedJobNames(mocks, petFaceIsolationJobNames);
@@ -300,14 +365,23 @@ describe(PetDetectionService.name, () => {
         imageWidth: 200,
         pets: [{ boundingBox: { x1: 10, y1: 20, x2: 30, y2: 40 }, score: 0.9, label: 'cat' }],
       });
-      mocks.person.getByOwnerAndSpecies.mockResolvedValue(makePerson({ id: 'existing-cat', faceAssetId: 'old-face' }));
+      mocks.petFace.getByOwnerAndSpecies.mockResolvedValue(
+        makePerson({ personGroupId: 'existing-cat', faceAssetId: 'old-face' }),
+      );
       mocks.person.createAssetFace.mockResolvedValue('face-id');
-      mocks.person.getById.mockResolvedValue(makePerson({ id: 'existing-cat', faceAssetId: 'old-face' }));
+      mocks.person.getByGroupIdOnly.mockResolvedValue(
+        makePerson({ personGroupId: 'existing-cat', faceAssetId: 'old-face' }),
+      );
+      mocks.person.getByGroupId.mockResolvedValue(
+        makePerson({ personGroupId: 'existing-cat', faceAssetId: 'old-face' }),
+      );
 
       expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Success);
 
-      expect(mocks.person.create).not.toHaveBeenCalled();
-      expect(mocks.person.createAssetFace).toHaveBeenCalledWith(expect.objectContaining({ personId: 'existing-cat' }));
+      expect(mocks.person.createWithGroup).not.toHaveBeenCalled();
+      expect(mocks.person.createAssetFace).toHaveBeenCalledWith(
+        expect.objectContaining({ personGroupId: 'existing-cat' }),
+      );
       expect(mocks.person.update).not.toHaveBeenCalled();
       expect(mocks.job.queueAll).toHaveBeenCalledWith([]);
       expect(mocks.job.queueAll).toHaveBeenCalledTimes(1);
@@ -321,19 +395,28 @@ describe(PetDetectionService.name, () => {
         imageWidth: 200,
         pets: [{ boundingBox: { x1: 10, y1: 20, x2: 30, y2: 40 }, score: 0.9, label: 'cat' }],
       });
-      mocks.person.getByOwnerAndSpecies.mockResolvedValue(makePerson({ id: 'existing-cat', faceAssetId: null }));
+      mocks.petFace.getByOwnerAndSpecies.mockResolvedValue(
+        makePerson({ personGroupId: 'existing-cat', faceAssetId: null }),
+      );
       mocks.person.createAssetFace.mockResolvedValue('new-face-id');
-      mocks.person.getById.mockResolvedValue(makePerson({ id: 'existing-cat', faceAssetId: null }));
+      mocks.person.getByGroupIdOnly.mockResolvedValue(makePerson({ personGroupId: 'existing-cat', faceAssetId: null }));
+      mocks.person.getByGroupId.mockResolvedValue(makePerson({ personGroupId: 'existing-cat', faceAssetId: null }));
       mocks.person.update.mockResolvedValue({} as any);
 
       expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Success);
 
-      expect(mocks.person.create).not.toHaveBeenCalled();
-      expect(mocks.person.createAssetFace).toHaveBeenCalledWith(expect.objectContaining({ personId: 'existing-cat' }));
-      expect(mocks.person.update).toHaveBeenCalledWith({ id: 'existing-cat', faceAssetId: 'new-face-id' });
+      expect(mocks.person.createWithGroup).not.toHaveBeenCalled();
+      expect(mocks.person.createAssetFace).toHaveBeenCalledWith(
+        expect.objectContaining({ personGroupId: 'existing-cat' }),
+      );
+      expect(mocks.person.update).toHaveBeenCalledWith({
+        ownerId: 'owner-id',
+        personGroupId: 'existing-cat',
+        faceAssetId: 'new-face-id',
+      });
       expect(mocks.job.queueAll).toHaveBeenCalledTimes(1);
       expect(mocks.job.queueAll).toHaveBeenCalledWith([
-        { name: JobName.PersonGenerateThumbnail, data: { id: 'existing-cat' } },
+        { name: JobName.PersonGenerateThumbnail, data: { ownerId: 'owner-id', personGroupId: 'existing-cat' } },
       ]);
       expectNoQueuedJobNames(mocks, petFaceIsolationJobNames);
     });
@@ -349,17 +432,18 @@ describe(PetDetectionService.name, () => {
           { boundingBox: { x1: 50, y1: 60, x2: 70, y2: 80 }, score: 0.8, label: 'dog' },
         ],
       });
-      mocks.person.getByOwnerAndSpecies.mockResolvedValue(void 0);
-      mocks.person.create.mockResolvedValue(makePerson());
+      mocks.petFace.getByOwnerAndSpecies.mockResolvedValue(void 0);
+      mocks.person.createWithGroup.mockResolvedValue(makePerson());
       mocks.person.createAssetFace.mockResolvedValue('face-id');
-      mocks.person.getById.mockResolvedValue(makePerson());
+      mocks.person.getByGroupIdOnly.mockResolvedValue(makePerson());
+      mocks.person.getByGroupId.mockResolvedValue(makePerson());
       mocks.person.update.mockResolvedValue({} as any);
 
       expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Success);
 
-      expect(mocks.person.create).toHaveBeenCalledTimes(1);
+      expect(mocks.person.createWithGroup).toHaveBeenCalledTimes(1);
       expect(mocks.person.createAssetFace).toHaveBeenCalledTimes(2);
-      expect(mocks.person.getByOwnerAndSpecies).toHaveBeenCalledTimes(1);
+      expect(mocks.petFace.getByOwnerAndSpecies).toHaveBeenCalledTimes(1);
     });
 
     it('should create separate persons for different species', async () => {
@@ -373,20 +457,20 @@ describe(PetDetectionService.name, () => {
           { boundingBox: { x1: 50, y1: 60, x2: 70, y2: 80 }, score: 0.8, label: 'cat' },
         ],
       });
-      mocks.person.getByOwnerAndSpecies.mockResolvedValue(void 0);
-      mocks.person.create
-        .mockResolvedValueOnce(makePerson({ id: 'dog-person' }))
-        .mockResolvedValueOnce(makePerson({ id: 'cat-person', name: 'cat', species: 'cat' }));
+      mocks.petFace.getByOwnerAndSpecies.mockResolvedValue(void 0);
+      mocks.person.createWithGroup
+        .mockResolvedValueOnce(makePerson({ personGroupId: 'dog-person' }))
+        .mockResolvedValueOnce(makePerson({ personGroupId: 'cat-person', name: 'cat', species: 'cat' }));
       mocks.person.createAssetFace.mockResolvedValueOnce('face-1').mockResolvedValueOnce('face-2');
-      mocks.person.getById
-        .mockResolvedValueOnce(makePerson({ id: 'dog-person' }))
-        .mockResolvedValueOnce(makePerson({ id: 'cat-person' }));
+      mocks.person.getByGroupIdOnly
+        .mockResolvedValueOnce(makePerson({ personGroupId: 'dog-person' }))
+        .mockResolvedValueOnce(makePerson({ personGroupId: 'cat-person' }));
       mocks.person.update.mockResolvedValue({} as any);
 
       expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Success);
 
-      expect(mocks.person.create).toHaveBeenCalledTimes(2);
-      expect(mocks.person.getByOwnerAndSpecies).toHaveBeenCalledTimes(2);
+      expect(mocks.person.createWithGroup).toHaveBeenCalledTimes(2);
+      expect(mocks.petFace.getByOwnerAndSpecies).toHaveBeenCalledTimes(2);
       expect(mocks.person.createAssetFace).toHaveBeenCalledTimes(2);
     });
 
@@ -398,10 +482,13 @@ describe(PetDetectionService.name, () => {
         imageWidth: 1920,
         pets: [{ boundingBox: { x1: 100, y1: 200, x2: 400, y2: 500 }, score: 0.95, label: 'cat' }],
       });
-      mocks.person.getByOwnerAndSpecies.mockResolvedValue(void 0);
-      mocks.person.create.mockResolvedValue(makePerson({ id: 'cat-person', name: 'cat', species: 'cat' }));
+      mocks.petFace.getByOwnerAndSpecies.mockResolvedValue(void 0);
+      mocks.person.createWithGroup.mockResolvedValue(
+        makePerson({ personGroupId: 'cat-person', name: 'cat', species: 'cat' }),
+      );
       mocks.person.createAssetFace.mockResolvedValue('face-id');
-      mocks.person.getById.mockResolvedValue(makePerson({ id: 'cat-person' }));
+      mocks.person.getByGroupIdOnly.mockResolvedValue(makePerson({ personGroupId: 'cat-person' }));
+      mocks.person.getByGroupId.mockResolvedValue(makePerson({ personGroupId: 'cat-person' }));
       mocks.person.update.mockResolvedValue({} as any);
 
       await sut.handlePetDetection({ id: asset.id });
@@ -424,13 +511,11 @@ describe(PetDetectionService.name, () => {
 
       expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Success);
 
-      expect(mocks.person.create).not.toHaveBeenCalled();
+      expect(mocks.person.createWithGroup).not.toHaveBeenCalled();
       expect(mocks.person.createAssetFace).not.toHaveBeenCalled();
       expect(mocks.job.queueAll).toHaveBeenCalledWith([]);
       expect(mocks.job.queueAll).toHaveBeenCalledTimes(1);
-      expect(mocks.asset.upsertJobStatus).toHaveBeenCalledWith(
-        expect.objectContaining({ assetId: asset.id, petsDetectedAt: expect.any(Date) }),
-      );
+      expect(mocks.petFace.setPetsDetectedAt).toHaveBeenCalledWith(asset.id);
     });
 
     describe('error handling', () => {
@@ -441,10 +526,10 @@ describe(PetDetectionService.name, () => {
 
         expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Failed);
 
-        expect(mocks.person.create).not.toHaveBeenCalled();
+        expect(mocks.person.createWithGroup).not.toHaveBeenCalled();
         expect(mocks.person.createAssetFace).not.toHaveBeenCalled();
         expect(mocks.job.queueAll).not.toHaveBeenCalled();
-        expect(mocks.asset.upsertJobStatus).not.toHaveBeenCalled();
+        expect(mocks.petFace.setPetsDetectedAt).not.toHaveBeenCalled();
         expect(mocks.event.emit).not.toHaveBeenCalled();
       });
 
@@ -455,9 +540,9 @@ describe(PetDetectionService.name, () => {
 
         expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Failed);
 
-        expect(mocks.person.create).not.toHaveBeenCalled();
+        expect(mocks.person.createWithGroup).not.toHaveBeenCalled();
         expect(mocks.job.queueAll).not.toHaveBeenCalled();
-        expect(mocks.asset.upsertJobStatus).not.toHaveBeenCalled();
+        expect(mocks.petFace.setPetsDetectedAt).not.toHaveBeenCalled();
         expect(mocks.event.emit).not.toHaveBeenCalled();
       });
 
@@ -469,8 +554,299 @@ describe(PetDetectionService.name, () => {
         expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Failed);
 
         expect(mocks.job.queueAll).not.toHaveBeenCalled();
-        expect(mocks.asset.upsertJobStatus).not.toHaveBeenCalled();
+        expect(mocks.petFace.setPetsDetectedAt).not.toHaveBeenCalled();
         expect(mocks.event.emit).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('when pet recognition is enabled', () => {
+      const recognitionConfig = {
+        machineLearning: {
+          enabled: true,
+          petDetection: { enabled: true, modelName: 'yolo11n', minScore: 0.6 },
+          petRecognition: { enabled: true, modelName: 'pet-recognition-base', maxDistance: 0.55, minFaces: 1 },
+        },
+      };
+
+      it('R4.1 writes faces with caller-generated ids, pairs embeddings by faceId, and queues one job per pet (5.2)', async () => {
+        const asset = AssetFactory.create();
+        mocks.systemMetadata.get.mockResolvedValue(recognitionConfig);
+        mocks.machineLearning.detectPets.mockResolvedValue({
+          imageHeight: 100,
+          imageWidth: 200,
+          pets: [
+            { boundingBox: { x1: 10, y1: 20, x2: 30, y2: 40 }, score: 0.9, label: 'dog', embedding: '[1,2,3]' },
+            { boundingBox: { x1: 50, y1: 60, x2: 70, y2: 80 }, score: 0.8, label: 'cat', embedding: '[4,5,6]' },
+          ],
+        });
+        mocks.crypto.randomUUID.mockReturnValueOnce('face-1').mockReturnValueOnce('face-2');
+        mocks.petFace.refreshPetFaces.mockResolvedValue();
+
+        expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Success);
+
+        expect(mocks.machineLearning.detectPets.mock.calls[0][2]).toEqual({ modelName: 'pet-recognition-base' });
+        expect(mocks.petFace.refreshPetFaces).toHaveBeenCalledWith(
+          [
+            expect.objectContaining({
+              id: 'face-1',
+              assetId: asset.id,
+              imageHeight: 100,
+              imageWidth: 200,
+              boundingBoxX1: 10,
+              boundingBoxY1: 20,
+              boundingBoxX2: 30,
+              boundingBoxY2: 40,
+            }),
+            expect.objectContaining({
+              id: 'face-2',
+              assetId: asset.id,
+              imageHeight: 100,
+              imageWidth: 200,
+              boundingBoxX1: 50,
+              boundingBoxY1: 60,
+              boundingBoxX2: 70,
+              boundingBoxY2: 80,
+            }),
+          ],
+          // Paired by explicit faceId, not by position, and carrying the species for the F8 fallback.
+          [
+            { faceId: 'face-1', embedding: '[1,2,3]', species: 'dog' },
+            { faceId: 'face-2', embedding: '[4,5,6]', species: 'cat' },
+          ],
+        );
+        for (const face of mocks.petFace.refreshPetFaces.mock.calls[0][0]) {
+          expect((face as Record<string, unknown>).personGroupId).toBeUndefined();
+        }
+        expect(mocks.job.queueAll).toHaveBeenCalledWith([
+          { name: JobName.PetRecognition, data: { id: 'face-1', deferred: false, label: 'dog' } },
+          { name: JobName.PetRecognition, data: { id: 'face-2', deferred: false, label: 'cat' } },
+        ]);
+        expect(mocks.petFace.getByOwnerAndSpecies).not.toHaveBeenCalled();
+        expect(mocks.person.createWithGroup).not.toHaveBeenCalled();
+        expect(mocks.person.createAssetFace).not.toHaveBeenCalled();
+      });
+
+      it('routes a species the re-ID model cannot identify to a species bucket instead of an individual', async () => {
+        const asset = AssetFactory.create();
+        mocks.systemMetadata.get.mockResolvedValue(recognitionConfig);
+        mocks.machineLearning.detectPets.mockResolvedValue({
+          imageHeight: 100,
+          imageWidth: 200,
+          pets: [{ boundingBox: { x1: 10, y1: 20, x2: 30, y2: 40 }, score: 0.9, label: 'bird', embedding: '[1,2,3]' }],
+        });
+        mocks.petFace.getByOwnerAndSpecies.mockResolvedValue(void 0);
+        mocks.person.createWithGroup.mockResolvedValue(makePerson());
+        mocks.person.createAssetFace.mockResolvedValue('face-id');
+        mocks.person.getByGroupIdOnly.mockResolvedValue(makePerson());
+        mocks.person.update.mockResolvedValue({} as any);
+
+        expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Success);
+
+        // The bird takes the pre-recognition path: one shared bucket person, no embedding stored,
+        // no PetRecognition job — so a misfired detection can never become its own identity.
+        expect(mocks.person.createWithGroup).toHaveBeenCalledWith(
+          expect.objectContaining({ name: 'bird', type: 'pet', species: 'bird' }),
+        );
+        expect(mocks.petFace.refreshPetFaces).not.toHaveBeenCalled();
+        expect(mocks.job.queueAll).not.toHaveBeenCalledWith(
+          expect.arrayContaining([expect.objectContaining({ name: JobName.PetRecognition })]),
+        );
+      });
+
+      it('splits a mixed photo: dog to individual recognition, non-recognizable species to buckets', async () => {
+        const asset = AssetFactory.create();
+        mocks.systemMetadata.get.mockResolvedValue(recognitionConfig);
+        mocks.machineLearning.detectPets.mockResolvedValue({
+          imageHeight: 100,
+          imageWidth: 200,
+          pets: [
+            { boundingBox: { x1: 10, y1: 20, x2: 30, y2: 40 }, score: 0.9, label: 'dog', embedding: '[1,2,3]' },
+            { boundingBox: { x1: 50, y1: 60, x2: 70, y2: 80 }, score: 0.8, label: 'horse', embedding: '[4,5,6]' },
+          ],
+        });
+        mocks.crypto.randomUUID.mockReturnValue('face-1');
+        mocks.petFace.refreshPetFaces.mockResolvedValue();
+        mocks.petFace.getByOwnerAndSpecies.mockResolvedValue(void 0);
+        mocks.person.createWithGroup.mockResolvedValue(makePerson());
+        mocks.person.createAssetFace.mockResolvedValue('face-id');
+        mocks.person.getByGroupIdOnly.mockResolvedValue(makePerson());
+        mocks.person.update.mockResolvedValue({} as any);
+
+        expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Success);
+
+        // Only the dog's face and embedding reach the recognition store.
+        expect(mocks.petFace.refreshPetFaces).toHaveBeenCalledWith(
+          [expect.objectContaining({ id: 'face-1', boundingBoxX1: 10, boundingBoxY1: 20 })],
+          [{ faceId: 'face-1', embedding: '[1,2,3]', species: 'dog' }],
+        );
+        expect(mocks.job.queueAll).toHaveBeenCalledWith([
+          { name: JobName.PetRecognition, data: { id: 'face-1', deferred: false, label: 'dog' } },
+        ]);
+        // ...while the horse gets a species bucket.
+        expect(mocks.person.createWithGroup).toHaveBeenCalledWith(
+          expect.objectContaining({ name: 'horse', type: 'pet', species: 'horse' }),
+        );
+        expect(mocks.person.createAssetFace).toHaveBeenCalledWith(
+          expect.objectContaining({ boundingBoxX1: 50, boundingBoxY1: 60, personGroupId: 'person-id' }),
+        );
+      });
+
+      it('R4.2 routes a recognizable pet that arrives without an embedding to the species bucket (5.3)', async () => {
+        const asset = AssetFactory.create();
+        mocks.systemMetadata.get.mockResolvedValue(recognitionConfig);
+        mocks.machineLearning.detectPets.mockResolvedValue({
+          imageHeight: 100,
+          imageWidth: 200,
+          pets: [
+            { boundingBox: { x1: 10, y1: 20, x2: 30, y2: 40 }, score: 0.9, label: 'dog', embedding: '[1,2,3]' },
+            { boundingBox: { x1: 50, y1: 60, x2: 70, y2: 80 }, score: 0.8, label: 'cat' }, // no embedding
+          ],
+        });
+        mocks.crypto.randomUUID.mockReturnValue('face-1');
+        mocks.petFace.refreshPetFaces.mockResolvedValue();
+        mocks.petFace.getByOwnerAndSpecies.mockResolvedValue(void 0);
+        mocks.person.createWithGroup.mockResolvedValue(makePerson({ species: 'cat', name: 'cat' }));
+        mocks.person.createAssetFace.mockResolvedValue('bucket-face-id');
+        mocks.person.getByGroupIdOnly.mockResolvedValue(makePerson({ species: 'cat', name: 'cat' }));
+        mocks.person.update.mockResolvedValue({} as any);
+
+        expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Success);
+
+        // Only the embedded dog reaches the individual pipeline...
+        expect(mocks.petFace.refreshPetFaces).toHaveBeenCalledWith(
+          [expect.objectContaining({ id: 'face-1', boundingBoxX1: 10 })],
+          [{ faceId: 'face-1', embedding: '[1,2,3]', species: 'dog' }],
+        );
+        expect(mocks.job.queueAll).toHaveBeenCalledWith([
+          { name: JobName.PetRecognition, data: { id: 'face-1', deferred: false, label: 'dog' } },
+        ]);
+
+        // ...the embedding-less cat becomes a species bucket instead of an unassigned face with no
+        // pet_search row, which would match neither arm of petFacePredicate and be unprotected.
+        expect(mocks.person.createWithGroup).toHaveBeenCalledWith(
+          expect.objectContaining({ name: 'cat', type: 'pet', species: 'cat' }),
+        );
+        expect(mocks.person.createAssetFace).toHaveBeenCalledWith(
+          expect.objectContaining({ boundingBoxX1: 50, personGroupId: 'person-id' }),
+        );
+      });
+
+      it('stamps petsDetectedAt with no writes or jobs when zero pets are detected (5.4)', async () => {
+        const asset = AssetFactory.create();
+        mocks.systemMetadata.get.mockResolvedValue(recognitionConfig);
+        mocks.machineLearning.detectPets.mockResolvedValue({ imageHeight: 100, imageWidth: 200, pets: [] });
+
+        expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Success);
+
+        expect(mocks.petFace.refreshPetFaces).not.toHaveBeenCalled();
+        expect(mocks.person.createWithGroup).not.toHaveBeenCalled();
+        expect(mocks.person.createAssetFace).not.toHaveBeenCalled();
+        expect(mocks.job.queueAll).toHaveBeenCalledWith([]);
+        expect(mocks.petFace.setPetsDetectedAt).toHaveBeenCalledWith(asset.id);
+      });
+
+      it('pin: fails and does not stamp petsDetectedAt when refreshPetFaces rejects', async () => {
+        const asset = AssetFactory.create();
+        mocks.systemMetadata.get.mockResolvedValue(recognitionConfig);
+        mocks.machineLearning.detectPets.mockResolvedValue({
+          imageHeight: 100,
+          imageWidth: 200,
+          pets: [{ boundingBox: { x1: 10, y1: 20, x2: 30, y2: 40 }, score: 0.9, label: 'dog', embedding: '[1,2,3]' }],
+        });
+        mocks.crypto.randomUUID.mockReturnValue('face-1');
+        mocks.petFace.refreshPetFaces.mockRejectedValue(new Error('embedding dimension mismatch'));
+
+        expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Failed);
+
+        expect(mocks.petFace.setPetsDetectedAt).not.toHaveBeenCalled();
+        expect(mocks.job.queueAll).not.toHaveBeenCalled();
+      });
+
+      it('pin: species routing accepts a capitalized label (e.g. "Dog") case-insensitively', async () => {
+        const asset = AssetFactory.create();
+        mocks.systemMetadata.get.mockResolvedValue(recognitionConfig);
+        mocks.machineLearning.detectPets.mockResolvedValue({
+          imageHeight: 100,
+          imageWidth: 200,
+          pets: [{ boundingBox: { x1: 10, y1: 20, x2: 30, y2: 40 }, score: 0.9, label: 'Dog', embedding: '[1,2,3]' }],
+        });
+        mocks.crypto.randomUUID.mockReturnValue('face-1');
+        mocks.petFace.refreshPetFaces.mockResolvedValue();
+
+        expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Success);
+
+        // 'Dog' (capitalized) still resolves as a recognizable species, so it reaches the
+        // individual recognition pipeline rather than falling through to a species bucket.
+        expect(mocks.petFace.refreshPetFaces).toHaveBeenCalledWith(
+          [expect.objectContaining({ id: 'face-1' })],
+          [{ faceId: 'face-1', embedding: '[1,2,3]', species: 'Dog' }],
+        );
+        expect(mocks.job.queueAll).toHaveBeenCalledWith([
+          { name: JobName.PetRecognition, data: { id: 'face-1', deferred: false, label: 'Dog' } },
+        ]);
+        expect(mocks.person.createWithGroup).not.toHaveBeenCalled();
+      });
+
+      it('R5.12 mid-flight model-switch guard: skips the write when the config model changed while the ML call was in flight', async () => {
+        const asset = AssetFactory.create();
+        mocks.systemMetadata.get.mockResolvedValue(recognitionConfig);
+        mocks.machineLearning.detectPets.mockImplementation(() => {
+          // Simulates a ConfigUpdate (PetRecognitionService.handleModelSwitch) landing while this
+          // ML request was in flight: it clears the shared config cache and persists a new model
+          // name, so the re-fetch below observes the switch.
+          clearConfigCache();
+          mocks.systemMetadata.get.mockResolvedValue({
+            machineLearning: {
+              enabled: true,
+              petDetection: { enabled: true, modelName: 'yolo11n', minScore: 0.6 },
+              petRecognition: { enabled: true, modelName: 'pet-recognition-large', maxDistance: 0.55, minFaces: 1 },
+            },
+          });
+          return Promise.resolve({
+            imageHeight: 100,
+            imageWidth: 200,
+            pets: [{ boundingBox: { x1: 10, y1: 20, x2: 30, y2: 40 }, score: 0.9, label: 'dog', embedding: '[1,2,3]' }],
+          });
+        });
+
+        expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Skipped);
+
+        expect(mocks.petFace.refreshPetFaces).not.toHaveBeenCalled();
+        expect(mocks.person.createAssetFace).not.toHaveBeenCalled();
+        expect(mocks.person.createWithGroup).not.toHaveBeenCalled();
+        expect(mocks.job.queueAll).not.toHaveBeenCalled();
+        expect(mocks.petFace.setPetsDetectedAt).not.toHaveBeenCalled();
+      });
+
+      it('R5.12b mid-flight guard also covers recognition being switched OFF while the ML call was in flight', async () => {
+        const asset = AssetFactory.create();
+        mocks.systemMetadata.get.mockResolvedValue(recognitionConfig);
+        mocks.machineLearning.detectPets.mockImplementation(() => {
+          clearConfigCache();
+          mocks.systemMetadata.get.mockResolvedValue({
+            machineLearning: {
+              enabled: true,
+              petDetection: { enabled: true, modelName: 'yolo11n', minScore: 0.6 },
+              petRecognition: { enabled: false, modelName: 'pet-recognition-base', maxDistance: 0.55, minFaces: 1 },
+            },
+          });
+          return Promise.resolve({
+            imageHeight: 100,
+            imageWidth: 200,
+            pets: [{ boundingBox: { x1: 10, y1: 20, x2: 30, y2: 40 }, score: 0.9, label: 'dog', embedding: '[1,2,3]' }],
+          });
+        });
+
+        // Nothing purges on a recognition-off toggle, so writing these rows would leave
+        // individual-pipeline faces and embeddings in a library that is now bucket-only. Skipping
+        // before the petsDetectedAt stamp means the next detection run redoes the asset properly.
+        expect(await sut.handlePetDetection({ id: asset.id })).toEqual(JobStatus.Skipped);
+
+        expect(mocks.petFace.refreshPetFaces).not.toHaveBeenCalled();
+        expect(mocks.person.createAssetFace).not.toHaveBeenCalled();
+        expect(mocks.person.createWithGroup).not.toHaveBeenCalled();
+        expect(mocks.job.queueAll).not.toHaveBeenCalled();
+        expect(mocks.petFace.setPetsDetectedAt).not.toHaveBeenCalled();
       });
     });
   });

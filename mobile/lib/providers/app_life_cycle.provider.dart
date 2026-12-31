@@ -7,7 +7,7 @@ import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/providers/auth.provider.dart';
 import 'package:immich_mobile/providers/background_sync.provider.dart';
-import 'package:immich_mobile/providers/backup/drift_backup.provider.dart';
+import 'package:immich_mobile/providers/backup/backup.provider.dart';
 import 'package:immich_mobile/providers/gallery_permission.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/memory.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/platform.provider.dart';
@@ -22,6 +22,8 @@ enum AppLifeCycleEnum { active, inactive, paused, resumed, detached, hidden }
 class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
   final Ref _ref;
   bool _wasPaused = false;
+  bool _firstLaunch = true;
+  bool _fullSyncPending = false;
 
   // Add operation coordination
   Completer<void>? _resumeOperation;
@@ -31,12 +33,11 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
 
   AppLifeCycleNotifier(this._ref) : super(AppLifeCycleEnum.active);
 
-  AppLifeCycleEnum getAppState() {
-    return state;
-  }
+  void requestFullResume() => _fullSyncPending = true;
 
-  void handleAppResume() async {
+  Future<void> handleAppResume() async {
     state = AppLifeCycleEnum.resumed;
+    _log.info("App resumed");
 
     // Prevent overlapping resume operations
     if (_resumeOperation != null && !_resumeOperation!.isCompleted) {
@@ -64,8 +65,16 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
   }
 
   Future<void> _performResume() async {
+    if (_firstLaunch) {
+      // a delta sync can miss photos taken after a background launch
+      _fullSyncPending =
+          await _ref.read(backgroundWorkerFgServiceProvider).wasLaunchedInBackground() || _fullSyncPending;
+      _firstLaunch = false;
+    }
+
     // no need to resume because app was never really paused
-    if (!_wasPaused) {
+    if (!_wasPaused && !_fullSyncPending) {
+      _log.info("Resume skipped, app was never paused");
       return;
     }
     _wasPaused = false;
@@ -75,12 +84,15 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
     // Needs to be logged in
     if (isAuthenticated) {
       // switch endpoint if needed
-      final endpoint = await _ref.read(authProvider.notifier).setOpenApiServiceEndpoint();
-      _log.info("Using server URL: $endpoint");
+      await _ref.read(authProvider.notifier).setOpenApiServiceEndpoint();
 
       await _ref.read(serverInfoProvider.notifier).getServerVersion();
     }
 
+    if (!_shouldContinueOperation()) {
+      _wasPaused = true;
+      return;
+    }
     _ref.read(websocketProvider.notifier).connect();
     await _handleBetaTimelineResume();
 
@@ -89,13 +101,13 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
     await _ref.read(galleryPermissionNotifier.notifier).getGalleryPermissionStatus();
   }
 
-  Future<void> _safeRun(Future<void> action, String debugName) async {
+  Future<void> _safeRun(Future<void> Function() action, String debugName) async {
     if (!_shouldContinueOperation()) {
       return;
     }
 
     try {
-      await action;
+      await action();
     } catch (e, stackTrace) {
       _log.warning("Error during $debugName operation", e, stackTrace);
     }
@@ -108,16 +120,27 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
     await Future.delayed(const Duration(milliseconds: 500));
 
     final backgroundManager = _ref.read(backgroundSyncProvider);
+
+    // Drop any sync that froze mid-flight while the app was suspended so resume
+    // starts fresh instead of awaiting the stale task (#28082). cancelResumeSyncs
+    // clears the task refs synchronously, so the syncs below see a clean slate.
+    unawaited(backgroundManager.cancelResumeSyncs());
+
     final isAlbumLinkedSyncEnable = _ref.read(appConfigProvider).backup.syncAlbums;
 
     try {
+      // immich-31557: a delta sync can miss photos taken after a background launch, so force a
+      // full local sync once. The flag is consumed when the sync is scheduled.
+      final fullLocalSync = CurrentPlatform.isAndroid || _fullSyncPending;
+      _fullSyncPending = false;
       final sync = backgroundManager.syncRemoteThenLocal(
-        fullLocalSync: CurrentPlatform.isAndroid,
+        fullLocalSync: fullLocalSync,
         shouldRunLocal: _shouldContinueOperation,
       );
       final syncSuccess = await sync.remoteSync;
       // #28983: refresh memories on resume (grafted onto fork's #513 deferred-sync restructure)
-      _ref.invalidate(driftMemoryFutureProvider);
+      _ref.invalidate(memoryLaneProvider);
+      _ref.invalidate(allMemoriesProvider);
 
       unawaited(
         sync.deferredLocalSync
@@ -128,19 +151,18 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
 
               if (syncSuccess) {
                 await Future.wait([
-                  _safeRun(backgroundManager.hashAssets(), "hashAssets").then((_) {
-                    _resumeBackup();
+                  _safeRun(backgroundManager.hashAssets, "hashAssets").then((_) {
+                    unawaited(_resumeBackup());
                   }),
                   _resumeBackup(),
-                  // TODO: Bring back when the soft freeze issue is addressed
-                  // _safeRun(backgroundManager.syncCloudIds(), "syncCloudIds"),
+                  _safeRun(backgroundManager.syncCloudIds, "syncCloudIds"),
                 ]);
               } else {
-                await _safeRun(backgroundManager.hashAssets(), "hashAssets");
+                await _safeRun(backgroundManager.hashAssets, "hashAssets");
               }
 
               if (isAlbumLinkedSyncEnable) {
-                await _safeRun(backgroundManager.syncLinkedAlbum(), "syncLinkedAlbum");
+                await _safeRun(backgroundManager.syncLinkedAlbum, "syncLinkedAlbum");
               }
             })
             .catchError((error, stackTrace) {
@@ -159,7 +181,7 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
       final currentUser = Store.tryGet(StoreKey.currentUser);
       if (currentUser != null) {
         await _safeRun(
-          _ref.read(driftBackupProvider.notifier).startForegroundBackup(currentUser.id),
+          () => _ref.read(backupProvider.notifier).startForegroundBackup(currentUser.id),
           "handleBackupResume",
         );
       }
@@ -180,6 +202,7 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
   Future<void> handleAppPause() async {
     state = AppLifeCycleEnum.paused;
     _wasPaused = true;
+    _log.info("App paused");
 
     // Prevent overlapping pause operations
     if (_pauseOperation != null && !_pauseOperation!.isCompleted) {
@@ -209,7 +232,7 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
 
   Future<void> _performPause() {
     if (_ref.read(authProvider).isAuthenticated) {
-      _ref.read(driftBackupProvider.notifier).stopForegroundBackup();
+      _ref.read(backupProvider.notifier).stopForegroundBackup(reason: "the app being sent to the background");
       _ref.read(websocketProvider.notifier).disconnect();
     }
 

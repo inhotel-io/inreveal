@@ -1,12 +1,12 @@
 import { ForbiddenException } from '@nestjs/common';
-import { FaceRepairAdminController } from 'src/controllers/face-repair-admin.controller';
-import { CacheControl } from 'src/enum';
-import { FaceRepairService } from 'src/services/face-repair.service';
-import { ImmichRedirectResponse } from 'src/utils/file';
 import request from 'supertest';
-import { errorDto } from 'test/medium/responses';
-import { factory } from 'test/small.factory';
-import { ControllerContext, controllerSetup, mockBaseService } from 'test/utils';
+import { FaceRepairAdminController } from 'src/controllers/face-repair-admin.controller.js';
+import { CacheControl } from 'src/enum.js';
+import { FaceRepairService } from 'src/services/face-repair.service.js';
+import { ImmichRedirectResponse } from 'src/utils/file.js';
+import { errorDto } from 'test/medium/responses.js';
+import { factory } from 'test/small.factory.js';
+import { ControllerContext, controllerSetup, mockBaseService } from 'test/utils.js';
 
 describe(FaceRepairAdminController.name, () => {
   let ctx: ControllerContext;
@@ -17,9 +17,12 @@ describe(FaceRepairAdminController.name, () => {
     return () => ctx.close();
   });
 
+  const adminUserId = '00000000-0000-4000-a000-000000000099';
+
   beforeEach(() => {
     service.resetAllMocks();
     ctx.reset();
+    ctx.authenticate.mockResolvedValue({ user: { id: adminUserId } });
   });
 
   describe('POST /admin/face-repair', () => {
@@ -262,7 +265,7 @@ describe(FaceRepairAdminController.name, () => {
         .get('/admin/face-repair/decline')
         .set('Authorization', 'Bearer token');
       expect(status).toBe(200);
-      expect(service.listDeclines).toHaveBeenCalled();
+      expect(service.listDeclines).toHaveBeenCalledWith(adminUserId);
       expect(body).toMatchObject({ declines: [] });
     });
   });
@@ -281,7 +284,24 @@ describe(FaceRepairAdminController.name, () => {
     });
 
     it('delegates to service.getClusterFaces and returns the page', async () => {
-      service.getClusterFaces.mockResolvedValue({ faces: [{ assetFaceId: faceId }], total: 1, hasMore: false });
+      // #1061: getClusterFaces now carries photo context alongside each face id — this test is about the
+      // HTTP delegation, not the context, so the values here are arbitrary.
+      service.getClusterFaces.mockResolvedValue({
+        faces: [
+          {
+            assetFaceId: faceId,
+            localDateTime: new Date('2019-07-04T10:30:00.000Z'),
+            boundingBoxX1: 10,
+            boundingBoxY1: 20,
+            boundingBoxX2: 30,
+            boundingBoxY2: 40,
+            imageWidth: 400,
+            imageHeight: 300,
+          },
+        ],
+        total: 1,
+        hasMore: false,
+      });
       const { status, body } = await request(ctx.getHttpServer())
         .post(`/admin/face-repair/scan/person/${personId}/cluster-faces`)
         .set('Authorization', 'Bearer token')
@@ -333,13 +353,27 @@ describe(FaceRepairAdminController.name, () => {
       );
     });
 
-    it('delegates to service.getLatestScanStatus', async () => {
+    it('answers 204 when the instance has never scanned', async () => {
+      // Not 200-with-an-empty-body: that has no content-type, and the SDK's `jsonOnly` guard
+      // (immich-31006) rejects it as malformed, which surfaced as a load error in the console.
       service.getLatestScanStatus.mockResolvedValue(null);
-      const { status } = await request(ctx.getHttpServer())
+      const { status, text } = await request(ctx.getHttpServer())
+        .get('/admin/face-repair/scan/latest')
+        .set('Authorization', 'Bearer token');
+      expect(status).toBe(204);
+      expect(text).toBe('');
+      expect(service.getLatestScanStatus).toHaveBeenCalledWith(adminUserId);
+    });
+
+    it('answers 200 with a JSON body once a scan exists', async () => {
+      service.getLatestScanStatus.mockResolvedValue({ id: 'scan-1', status: 'completed' } as never);
+      const { status, body, headers } = await request(ctx.getHttpServer())
         .get('/admin/face-repair/scan/latest')
         .set('Authorization', 'Bearer token');
       expect(status).toBe(200);
-      expect(service.getLatestScanStatus).toHaveBeenCalled();
+      expect(headers['content-type']).toContain('json');
+      expect(body).toMatchObject({ id: 'scan-1', status: 'completed' });
+      expect(service.getLatestScanStatus).toHaveBeenCalledWith(adminUserId);
     });
   });
 
@@ -418,7 +452,7 @@ describe(FaceRepairAdminController.name, () => {
         .get(`/admin/face-repair/person/${personId}`)
         .set('Authorization', 'Bearer token');
       expect(status).toBe(200);
-      expect(service.getPersonMetadata).toHaveBeenCalledWith(personId);
+      expect(service.getPersonMetadata).toHaveBeenCalledWith(personId, adminUserId);
       expect(body).toEqual(metadata);
     });
   });
@@ -653,6 +687,7 @@ describe(FaceRepairAdminController.name, () => {
       expect(service.searchOwnerPeople).toHaveBeenCalledWith(
         ownerId,
         expect.objectContaining({ query: 'al', page: 1 }),
+        adminUserId,
       );
       expect(body).toEqual({ people: [], total: 0, hasMore: false });
     });
@@ -662,7 +697,11 @@ describe(FaceRepairAdminController.name, () => {
       await request(ctx.getHttpServer())
         .get(`/admin/face-repair/owner/${ownerId}/people`)
         .set('Authorization', 'Bearer token');
-      expect(service.searchOwnerPeople).toHaveBeenCalledWith(ownerId, expect.objectContaining({ page: 0 }));
+      expect(service.searchOwnerPeople).toHaveBeenCalledWith(
+        ownerId,
+        expect.objectContaining({ page: 0 }),
+        adminUserId,
+      );
     });
 
     it('rejects a non-uuid ownerId with 400', async () => {
@@ -751,7 +790,7 @@ describe(FaceRepairAdminController.name, () => {
         .get('/admin/face-repair/resolutions')
         .set('Authorization', 'Bearer token');
       expect(status).toBe(200);
-      expect(service.listResolutions).toHaveBeenCalled();
+      expect(service.listResolutions).toHaveBeenCalledWith(expect.objectContaining({ page: 1, size: 50 }), adminUserId);
       expect(body).toMatchObject({ total: 0, resolutions: [] });
     });
 
@@ -764,7 +803,7 @@ describe(FaceRepairAdminController.name, () => {
         .query({ page: 2, size: 10 })
         .set('Authorization', 'Bearer token');
       expect(status).toBe(200);
-      expect(service.listResolutions).toHaveBeenCalledWith(expect.objectContaining({ page: 2, size: 10 }));
+      expect(service.listResolutions).toHaveBeenCalledWith(expect.objectContaining({ page: 2, size: 10 }), adminUserId);
     });
 
     it('S11: defaults page/size when omitted', async () => {
@@ -773,7 +812,7 @@ describe(FaceRepairAdminController.name, () => {
         .get('/admin/face-repair/resolutions')
         .set('Authorization', 'Bearer token');
       expect(status).toBe(200);
-      expect(service.listResolutions).toHaveBeenCalledWith(expect.objectContaining({ page: 1, size: 50 }));
+      expect(service.listResolutions).toHaveBeenCalledWith(expect.objectContaining({ page: 1, size: 50 }), adminUserId);
     });
 
     it('S11: rejects a size above the 200 ceiling', async () => {
@@ -936,6 +975,13 @@ describe(FaceRepairAdminController.name, () => {
     const assetFaceId = '00000000-0000-4000-a000-000000000060';
 
     it('should be an authenticated route', async () => {
+      // Mocked so sendFile takes its ImmichRedirectResponse branch instead of the unmocked-call
+      // path, which reads `file.path` off an undefined response and throws inside sendFile's
+      // catch (caught -> 404, but it's still an uncaught-looking TypeError logged on every run,
+      // and an auth-check test has no business exercising the handler's file-serving logic at all).
+      service.getAdminFaceThumbnail.mockResolvedValue(
+        new ImmichRedirectResponse({ url: 'https://example.com/face.jpg', cacheControl: CacheControl.None }),
+      );
       await request(ctx.getHttpServer()).get(`/admin/face-repair/faces/${assetFaceId}/thumbnail`);
       expect(ctx.authenticate).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -964,6 +1010,50 @@ describe(FaceRepairAdminController.name, () => {
         .set('Authorization', 'Bearer token');
       expect(status).toBe(400);
       expect(service.getAdminFaceThumbnail).not.toHaveBeenCalled();
+    });
+  });
+
+  // Same shape as the thumbnail route's coverage above, and for the same reason: this route is new and
+  // returns any user's source photo by face id, so it must not be the one route on this controller with no
+  // coverage.
+  describe('GET /admin/face-repair/faces/:assetFaceId/preview', () => {
+    const assetFaceId = '00000000-0000-4000-a000-000000000061';
+
+    it('T3.1: should be an authenticated admin route', async () => {
+      // Mocked so sendFile takes its ImmichRedirectResponse branch instead of the unmocked-call
+      // path, which reads `file.path` off an undefined response and throws inside sendFile's
+      // catch (caught -> 404, but it's still an uncaught-looking TypeError logged on every run,
+      // and an auth-check test has no business exercising the handler's file-serving logic at all).
+      service.getAdminFacePreview.mockResolvedValue(
+        new ImmichRedirectResponse({ url: 'https://example.com/photo.jpg', cacheControl: CacheControl.None }),
+      );
+      await request(ctx.getHttpServer()).get(`/admin/face-repair/faces/${assetFaceId}/preview`);
+      expect(ctx.authenticate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          metadata: expect.objectContaining({ adminRoute: true }),
+        }),
+      );
+    });
+
+    it('T3.2: delegates to service.getAdminFacePreview with the assetFaceId', async () => {
+      // ImmichRedirectResponse exercises sendFile's real dispatch without touching the filesystem.
+      service.getAdminFacePreview.mockResolvedValue(
+        new ImmichRedirectResponse({ url: 'https://example.com/photo.jpg', cacheControl: CacheControl.None }),
+      );
+      const { status, headers } = await request(ctx.getHttpServer())
+        .get(`/admin/face-repair/faces/${assetFaceId}/preview`)
+        .set('Authorization', 'Bearer token');
+      expect(status).toBe(302);
+      expect(headers.location).toBe('https://example.com/photo.jpg');
+      expect(service.getAdminFacePreview).toHaveBeenCalledWith(assetFaceId);
+    });
+
+    it('rejects a non-uuid assetFaceId with 400', async () => {
+      const { status } = await request(ctx.getHttpServer())
+        .get('/admin/face-repair/faces/not-a-uuid/preview')
+        .set('Authorization', 'Bearer token');
+      expect(status).toBe(400);
+      expect(service.getAdminFacePreview).not.toHaveBeenCalled();
     });
   });
 });

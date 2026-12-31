@@ -47,7 +47,7 @@ abstract final class SyncStreamStub {
 
   static final memoryV1 = SyncEvent(
     type: SyncEntityType.memoryV1,
-    data: SyncMemoryV1(
+    data: SyncMemoryV2(
       createdAt: DateTime(2023, 1, 1),
       data: {"year": 2023, "title": "Test Memory"},
       deletedAt: null,
@@ -64,6 +64,25 @@ abstract final class SyncStreamStub {
     ack: "5",
   );
 
+  static final memoryV2 = SyncEvent(
+    type: SyncEntityType.memoryV2,
+    data: SyncMemoryV2(
+      createdAt: DateTime(2023, 1, 1),
+      data: {"year": 2023},
+      deletedAt: null,
+      hideAt: null,
+      id: "memory-3",
+      isSaved: false,
+      memoryAt: DateTime(2023, 1, 1),
+      ownerId: "user-1",
+      seenAt: null,
+      showAt: DateTime(2023, 1, 1),
+      type: MemoryType.birthday,
+      updatedAt: DateTime(2023, 1, 1),
+    ),
+    ack: "9",
+  );
+
   static final memoryDeleteV1 = SyncEvent(
     type: SyncEntityType.memoryDeleteV1,
     data: SyncMemoryDeleteV1(memoryId: "memory-2"),
@@ -74,6 +93,12 @@ abstract final class SyncStreamStub {
     type: SyncEntityType.memoryToAssetV1,
     data: SyncMemoryAssetV1(assetId: "asset-1", memoryId: "memory-1"),
     ack: "7",
+  );
+
+  static final memoryToAssetV2 = SyncEvent(
+    type: SyncEntityType.memoryToAssetV2,
+    data: SyncMemoryAssetV1(assetId: "asset-1", memoryId: "memory-3"),
+    ack: "10",
   );
 
   static final memoryToAssetDeleteV1 = SyncEvent(
@@ -404,6 +429,9 @@ abstract final class SyncStreamStub {
       albumId: 'album-stub-1',
       showInTimeline: true,
       addedById: null,
+      // null = at the space root. Do not change to a non-null value — see the
+      // note on `makeAlbumLink` in sync_stream_repository_test.dart.
+      folderId: null,
       createdAt: DateTime(2026, 6, 1),
       updatedAt: DateTime(2026, 6, 1),
     ),
@@ -417,6 +445,7 @@ abstract final class SyncStreamStub {
       albumId: 'album-stub-2',
       showInTimeline: false,
       addedById: null,
+      folderId: null,
       createdAt: DateTime(2026, 6, 1),
       updatedAt: DateTime(2026, 6, 1),
     ),
@@ -427,6 +456,34 @@ abstract final class SyncStreamStub {
     type: SyncEntityType.sharedSpaceAlbumLinkDeleteV1,
     data: SyncSharedSpaceAlbumLinkDeleteV1(spaceId: 'space-3', albumId: 'album-stub-3'),
     ack: 'sa-album-link-delete-ack',
+  );
+
+  static SyncSharedSpaceAlbumFolderV1 _makeAlbumFolderV1({String id = 'folder-stub-1', String spaceId = 'space-1'}) =>
+      SyncSharedSpaceAlbumFolderV1(
+        id: id,
+        spaceId: spaceId,
+        parentId: null,
+        name: 'Stub Folder',
+        createdAt: DateTime(2026, 6, 1),
+        updatedAt: DateTime(2026, 6, 1),
+      );
+
+  static final sharedSpaceAlbumFolderV1 = SyncEvent(
+    type: SyncEntityType.sharedSpaceAlbumFolderV1,
+    data: _makeAlbumFolderV1(),
+    ack: 'sa-album-folder-v1-ack',
+  );
+
+  static final sharedSpaceAlbumFolderBackfillV1 = SyncEvent(
+    type: SyncEntityType.sharedSpaceAlbumFolderBackfillV1,
+    data: _makeAlbumFolderV1(id: 'folder-stub-2', spaceId: 'space-2'),
+    ack: 'sa-album-folder-backfill-ack',
+  );
+
+  static final sharedSpaceAlbumFolderDeleteV1 = SyncEvent(
+    type: SyncEntityType.sharedSpaceAlbumFolderDeleteV1,
+    data: SyncSharedSpaceAlbumFolderDeleteV1(folderId: 'folder-stub-3'),
+    ack: 'sa-album-folder-delete-ack',
   );
 
   static final sharedSpaceAlbumToAssetV1 = SyncEvent(
@@ -532,5 +589,38 @@ abstract final class SyncStreamStub {
     type: SyncEntityType.sharedSpaceAlbumAssetExifBackfillV1,
     data: _makeExifV1(assetId: 'sa-asset-stub-3'),
     ack: 'sa-exif-backfill-ack',
+  );
+
+  // gallery-fork (#1041): per-member "hidden from my timeline" album rows.
+  static final sharedSpaceAlbumHiddenV1 = SyncEvent(
+    type: SyncEntityType.sharedSpaceAlbumHiddenV1,
+    data: SyncSharedSpaceAlbumHiddenV1(spaceId: 'space-1', albumId: 'album-stub-1', userId: 'user-1'),
+    ack: 'sa-album-hidden-v1-ack',
+  );
+
+  static final sharedSpaceAlbumHiddenBackfillV1 = SyncEvent(
+    type: SyncEntityType.sharedSpaceAlbumHiddenBackfillV1,
+    data: SyncSharedSpaceAlbumHiddenV1(spaceId: 'space-2', albumId: 'album-stub-2', userId: 'user-1'),
+    ack: 'sa-album-hidden-backfill-ack',
+  );
+
+  static final sharedSpaceAlbumHiddenDeleteV1 = SyncEvent(
+    type: SyncEntityType.sharedSpaceAlbumHiddenDeleteV1,
+    data: SyncSharedSpaceAlbumHiddenDeleteV1(spaceId: 'space-3', albumId: 'album-stub-3', userId: 'user-1'),
+    ack: 'sa-album-hidden-delete-ack',
+  );
+
+  // --- gallery-fork: per-user favorites sync stubs (#763) ---
+
+  static final assetFavoriteV1 = SyncEvent(
+    type: SyncEntityType.assetFavoriteV1,
+    data: SyncAssetFavoriteV1(assetId: 'asset-favorite-1'),
+    ack: 'asset-favorite-v1-ack',
+  );
+
+  static final assetFavoriteDeleteV1 = SyncEvent(
+    type: SyncEntityType.assetFavoriteDeleteV1,
+    data: SyncAssetFavoriteDeleteV1(assetId: 'asset-favorite-2'),
+    ack: 'asset-favorite-delete-ack',
   );
 }

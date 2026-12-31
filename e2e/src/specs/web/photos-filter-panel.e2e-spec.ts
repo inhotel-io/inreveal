@@ -2,7 +2,7 @@ import type { LoginResponseDto } from '@immich/sdk';
 import { updateAsset } from '@immich/sdk';
 import { expect, test } from '@playwright/test';
 import { readFileSync } from 'node:fs';
-import { asBearerAuth, testAssetDir, utils } from 'src/utils';
+import { asBearerAuth, testAssetDir, utils } from 'src/utils.js';
 
 test.describe('Photos FilterPanel', () => {
   let admin: LoginResponseDto;
@@ -66,7 +66,7 @@ test.describe('Photos FilterPanel', () => {
     const person = await utils.createPerson(admin.accessToken, { name: '#910 Person' });
     // sourceType: 'manual' — this spec uploads real assets, so detection runs and would delete a
     // machine-learning-sourced seed (see utils.createFace).
-    await utils.createFace({ assetId: asset1.id, personId: person.id, sourceType: 'manual' });
+    await utils.createFace({ assetId: asset1.id, personGroupId: person.id, sourceType: 'manual' });
   });
 
   async function gotoPhotos(context: import('@playwright/test').BrowserContext, page: import('@playwright/test').Page) {

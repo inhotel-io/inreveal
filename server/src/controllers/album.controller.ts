@@ -1,26 +1,26 @@
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
-import { Endpoint, HistoryBuilder } from 'src/decorators';
-import { AlbumNameDto } from 'src/dtos/album-name.dto';
+import { Endpoint, HistoryBuilder } from 'src/decorators.js';
 import {
   AddUsersDto,
+  AlbumContributionResponseDto,
   AlbumResponseDto,
-  AlbumsAddAssetsDto,
-  AlbumsAddAssetsResponseDto,
   AlbumStatisticsResponseDto,
   AlbumUserParamDto,
+  AlbumsAddAssetsDto,
+  AlbumsAddAssetsResponseDto,
   CreateAlbumDto,
   GetAlbumsDto,
   UpdateAlbumDto,
   UpdateAlbumUserDto,
-} from 'src/dtos/album.dto';
-import { BulkIdResponseDto, BulkIdsDto } from 'src/dtos/asset-ids.response.dto';
-import { AuthDto } from 'src/dtos/auth.dto';
-import { MapMarkerResponseDto } from 'src/dtos/map.dto';
-import { ApiTag, Permission } from 'src/enum';
-import { Auth, Authenticated } from 'src/middleware/auth.guard';
-import { AlbumService } from 'src/services/album.service';
-import { UUIDParamDto } from 'src/validation';
+} from 'src/dtos/album.dto.js';
+import { BulkIdResponseDto, BulkIdsDto } from 'src/dtos/asset-ids.response.dto.js';
+import type { AuthDto } from 'src/dtos/auth.dto.js';
+import { MapMarkerResponseDto } from 'src/dtos/map.dto.js';
+import { ApiTag, Permission } from 'src/enum.js';
+import { Auth, Authenticated } from 'src/middleware/auth.guard.js';
+import { AlbumService } from 'src/services/album.service.js';
+import { UUIDParamDto } from 'src/validation.js';
 
 @ApiTags(ApiTag.Albums)
 @Controller('albums')
@@ -58,17 +58,6 @@ export class AlbumController {
   })
   getAlbumStatistics(@Auth() auth: AuthDto): Promise<AlbumStatisticsResponseDto> {
     return this.service.getStatistics(auth);
-  }
-
-  @Get('names')
-  @Authenticated()
-  @Endpoint({
-    summary: 'Retrieve album names',
-    description: 'Returns a lightweight list of albums available to the authenticated user for quick palette lookups.',
-    history: new HistoryBuilder().added('v2'),
-  })
-  getAlbumNames(@Auth() auth: AuthDto): Promise<AlbumNameDto[]> {
-    return this.service.getNames(auth);
   }
 
   @Authenticated({ permission: Permission.AlbumRead, sharedLink: true })
@@ -109,6 +98,17 @@ export class AlbumController {
   })
   deleteAlbum(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto) {
     return this.service.delete(auth, id);
+  }
+
+  @Get(':id/contributions')
+  @Authenticated({ permission: Permission.AlbumRead })
+  @Endpoint({
+    summary: 'Retrieve album contributions',
+    description: 'Retrieve the number of assets each user added to a specific album.',
+    history: new HistoryBuilder().added('v4.0.1').alpha('v4.0.1'),
+  })
+  getAlbumContributions(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto): Promise<AlbumContributionResponseDto[]> {
+    return this.service.getContributions(auth, id);
   }
 
   @Authenticated({ permission: Permission.AlbumRead, sharedLink: true })

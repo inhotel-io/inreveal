@@ -1,6 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { StorageAsset } from 'src/database';
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { StorageAsset } from 'src/database.js';
 import {
   AssetFileType,
   AssetPathType,
@@ -10,21 +9,25 @@ import {
   RawExtractedFormat,
   StorageFolder,
   UserPathType,
-} from 'src/enum';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { ConfigRepository } from 'src/repositories/config.repository';
-import { CryptoRepository } from 'src/repositories/crypto.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { MoveRepository } from 'src/repositories/move.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { StorageRepository } from 'src/repositories/storage.repository';
-import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
-import { VideoInterfaces } from 'src/types';
-import { getAssetFile } from 'src/utils/asset.util';
-import { getConfig } from 'src/utils/config';
+} from 'src/enum.js';
+import { moveS3File } from 'src/gallery/utils/s3-file-move.js';
+import { isInStorageFolder } from 'src/gallery/utils/s3-key.js';
+import { AssetRepository } from 'src/repositories/asset.repository.js';
+import { ConfigRepository } from 'src/repositories/config.repository.js';
+import { CryptoRepository } from 'src/repositories/crypto.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { MoveRepository } from 'src/repositories/move.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { StorageRepository } from 'src/repositories/storage.repository.js';
+import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+import type { VideoInterfaces } from 'src/types.js';
+import { getAssetFile } from 'src/utils/asset.util.js';
+import { getConfig } from 'src/utils/config.js';
 
 export interface MoveRequest {
   entityId: string;
+  /** a person is owned, so the owner is needed to save the new path */
+  ownerId?: string;
   pathType: PathType;
   oldPath: string | null;
   newPath: string;
@@ -35,6 +38,8 @@ export interface MoveRequest {
 }
 
 export type ThumbnailPathEntity = { id: string; ownerId: string };
+
+export type PersonThumbnailPathEntity = { personGroupId: string; ownerId: string };
 
 export type HlsSessionFolder = { ownerId: string; sessionId: string };
 
@@ -114,8 +119,8 @@ export class StorageCore {
     return join(StorageCore.getMediaLocation(), folder);
   }
 
-  static getPersonThumbnailPath(person: ThumbnailPathEntity) {
-    return StorageCore.getNestedPath(StorageFolder.Thumbnails, person.ownerId, `${person.id}.jpeg`);
+  static getPersonThumbnailPath(person: PersonThumbnailPathEntity, format: ImageFormat) {
+    return StorageCore.getNestedPath(StorageFolder.Thumbnails, person.ownerId, `${person.personGroupId}.${format}`);
   }
 
   static getImagePath(asset: ThumbnailPathEntity, { fileType, format, isEdited }: ImagePathOptions) {
@@ -143,7 +148,7 @@ export class StorageCore {
   }
 
   static isAndroidMotionPath(originalPath: string) {
-    return originalPath.startsWith(StorageCore.getBaseFolder(StorageFolder.EncodedVideo));
+    return isInStorageFolder(originalPath, StorageFolder.EncodedVideo, StorageCore.getMediaLocation());
   }
 
   static isImmichPath(path: string) {
@@ -180,28 +185,39 @@ export class StorageCore {
     });
   }
 
-  async movePersonFile(person: { id: string; ownerId: string; thumbnailPath: string }, pathType: PersonPathType) {
-    const { id: entityId, thumbnailPath } = person;
+  async movePersonFile(person: PersonThumbnailPathEntity & { thumbnailPath: string }, pathType: PersonPathType) {
+    const { ownerId, personGroupId, thumbnailPath } = person;
     switch (pathType) {
       case PersonPathType.Face: {
         await this.moveFile({
-          entityId,
+          entityId: personGroupId,
+          ownerId,
           pathType,
           oldPath: thumbnailPath,
-          newPath: StorageCore.getPersonThumbnailPath(person),
+          newPath: StorageCore.getPersonThumbnailPath(person, extname(thumbnailPath).slice(1) as ImageFormat),
         });
       }
     }
   }
 
   async moveFile(request: MoveRequest) {
-    const { entityId, pathType, oldPath, newPath, assetInfo } = request;
+    const { entityId, ownerId, pathType, oldPath, newPath, assetInfo } = request;
     if (!oldPath || oldPath === newPath) {
       return;
     }
 
-    if (!isAbsolute(oldPath)) {
-      return;
+    // fs.rename only moves disk files; an S3 key moves inside S3
+    if (!isAbsolute(oldPath) || !isAbsolute(newPath)) {
+      return moveS3File(request, {
+        mediaLocation: StorageCore.getMediaLocation(),
+        moveRepository: this.moveRepository,
+        cryptoRepository: this.cryptoRepository,
+        configRepository: this.configRepository,
+        systemMetadataRepository: this.systemMetadataRepository,
+        logger: this.logger,
+        moveDiskFile: (diskRequest): Promise<void> => this.moveFile(diskRequest),
+        savePath: (path) => this.savePath(pathType, entityId, path, ownerId),
+      });
     }
 
     this.ensureFolders(newPath);
@@ -272,7 +288,7 @@ export class StorageCore {
       }
     }
 
-    await this.savePath(pathType, entityId, newPath);
+    await this.savePath(pathType, entityId, newPath, ownerId);
     await this.moveRepository.delete(move.id);
   }
 
@@ -316,12 +332,16 @@ export class StorageCore {
     this.storageRepository.mkdirSync(dirname(input));
   }
 
+  removeEmptyDirs(folder: StorageFolder) {
+    return this.storageRepository.removeEmptyDirs(StorageCore.getBaseFolder(folder));
+  }
+
   async getVideoInterfaces(): Promise<VideoInterfaces> {
     const [dri, mali] = await Promise.all([this.getDevices(), this.hasMaliOpenCL()]);
     return { dri, mali };
   }
 
-  private savePath(pathType: PathType, id: string, newPath: string) {
+  private savePath(pathType: PathType, id: string, newPath: string, ownerId?: string) {
     switch (pathType) {
       case AssetPathType.Original: {
         return this.assetRepository.update({ id, originalPath: newPath });
@@ -337,7 +357,12 @@ export class StorageCore {
       }
 
       case PersonPathType.Face: {
-        return this.personRepository.update({ id, thumbnailPath: newPath });
+        if (!ownerId) {
+          this.logger.warn('Unable to save person path without an owner');
+          return;
+        }
+
+        return this.personRepository.update({ ownerId, personGroupId: id, thumbnailPath: newPath });
       }
 
       case UserPathType.Profile: {
@@ -347,59 +372,12 @@ export class StorageCore {
     }
   }
 
-  // --- Relative key methods (for S3 / backend-agnostic paths) ---
-
-  static getRelativeNestedPath(folder: StorageFolder, ownerId: string, filename: string): string {
-    return join(folder, ownerId, filename.slice(0, 2), filename.slice(2, 4), filename);
-  }
-
-  static getRelativeImagePath(asset: ThumbnailPathEntity, { fileType, format, isEdited }: ImagePathOptions): string {
-    const filename = `${asset.id}_${fileType}${isEdited ? '_edited' : ''}.${format}`;
-    return StorageCore.getRelativeNestedPath(StorageFolder.Thumbnails, asset.ownerId, filename);
-  }
-
-  static getRelativeEncodedVideoPath(asset: ThumbnailPathEntity): string {
-    return StorageCore.getRelativeNestedPath(StorageFolder.EncodedVideo, asset.ownerId, `${asset.id}.mp4`);
-  }
-
-  private static getEditedEncodedVideoFilename(asset: ThumbnailPathEntity): string {
-    return `${asset.id}_edited.mp4`;
-  }
-
-  static getEditedEncodedVideoPath(asset: ThumbnailPathEntity): string {
-    return StorageCore.getNestedPath(
-      StorageFolder.EncodedVideo,
-      asset.ownerId,
-      StorageCore.getEditedEncodedVideoFilename(asset),
-    );
-  }
-
-  static getRelativeEditedEncodedVideoPath(asset: ThumbnailPathEntity): string {
-    return StorageCore.getRelativeNestedPath(
-      StorageFolder.EncodedVideo,
-      asset.ownerId,
-      StorageCore.getEditedEncodedVideoFilename(asset),
-    );
-  }
-
-  static getRelativePersonThumbnailPath(person: ThumbnailPathEntity): string {
-    return StorageCore.getRelativeNestedPath(StorageFolder.Thumbnails, person.ownerId, `${person.id}.jpeg`);
-  }
-
-  static getRelativeProfileImagePath(userId: string, filename: string): string {
-    return StorageCore.getRelativeNestedPath(StorageFolder.Profile, userId, filename);
-  }
-
   static getNestedFolder(folder: StorageFolder, ownerId: string, filename: string): string {
     return join(StorageCore.getFolderLocation(folder, ownerId), filename.slice(0, 2), filename.slice(2, 4));
   }
 
   static getNestedPath(folder: StorageFolder, ownerId: string, filename: string): string {
     return join(StorageCore.getNestedFolder(folder, ownerId, filename), filename);
-  }
-
-  static getTempPathInDir(dir: string): string {
-    return join(dir, `${randomUUID()}.tmp`);
   }
 
   private async getDevices() {

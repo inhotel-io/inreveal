@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:immich_mobile/data/server/person.dart';
 import 'package:immich_mobile/domain/models/person.model.dart';
-import 'package:immich_mobile/repositories/person_api.repository.dart';
 import 'package:immich_mobile/services/api.service.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:openapi/api.dart' as api;
@@ -53,6 +53,7 @@ void main() {
         withSharedSpaces: any(named: 'withSharedSpaces'),
         page: any(named: 'page'),
         size: any(named: 'size'),
+        type: any(named: 'type'),
       ),
     ).thenAnswer((_) => answer());
   }
@@ -91,7 +92,7 @@ void main() {
 
   // Face-tap entry to the person detail page (open a photo → info → tap a face). The asset-info
   // endpoint carries the space-person id separately (spacePersonId) from the global identity id
-  // (dto.id), and the space id on the asset (resolvedSpaceId). To make the face-tap DriftPerson
+  // (dto.id), and the space id on the asset (resolvedSpaceId). To make the face-tap Person
   // shape-identical to the People-page one — so buildPersonTimelineRouteService takes the space
   // branch and the detail page loads photos — a shared-space person must be mapped with
   // id = spacePersonId and spaceId = resolvedSpaceId. This is the face-tap sibling of #727/#737.
@@ -157,12 +158,12 @@ void main() {
     // Regression test for the People-page sibling of issue #727: the web People page
     // surfaces Space-shared people via getAllPeople(withSharedSpaces: true) but mobile
     // read only the owner-scoped local Drift DB, so a viewer's People page was empty.
-    test('requests the shared-space-inclusive list and returns it mapped to DriftPerson', () async {
+    test('requests the shared-space-inclusive list and returns it mapped to Person', () async {
       stubGetAllPeople(() async => peopleResponse([personDto('space-person', name: 'Alice')]));
 
       final result = await repository.getAllPeopleWithSharedSpaces(sortBy: PeopleSortBy.photoCount);
 
-      expect(result, isA<List<DriftPerson>>());
+      expect(result, isA<List<Person>>());
       expect(result.map((p) => p.id), ['space-person']);
       expect(result.single.name, 'Alice');
       // withSharedSpaces mirrors the web People page; withHidden:false matches the local
@@ -173,6 +174,7 @@ void main() {
           withSharedSpaces: true,
           page: any(named: 'page'),
           size: any(named: 'size'),
+          type: any(named: 'type'),
         ),
       ).called(1);
     });
@@ -223,8 +225,71 @@ void main() {
           withSharedSpaces: any(named: 'withSharedSpaces'),
           page: any(named: 'page'),
           size: any(named: 'size'),
+          type: any(named: 'type'),
         ),
       ).called(2);
+    });
+
+    // M5: the People/Pets filter maps to the server's `type` query param. `filterBy` defaults
+    // to PeopleFilterBy.all, which must translate to type: null (unfiltered) — not omitted.
+    test('passes type=null for the default (all) filter', () async {
+      stubGetAllPeople(() async => peopleResponse([personDto('p1', name: 'A')]));
+
+      await repository.getAllPeopleWithSharedSpaces(sortBy: PeopleSortBy.name);
+
+      verify(
+        () => mockApi.getAllPeople(
+          withHidden: any(named: 'withHidden'),
+          withSharedSpaces: any(named: 'withSharedSpaces'),
+          page: any(named: 'page'),
+          size: any(named: 'size'),
+          type: null,
+        ),
+      ).called(1);
+    });
+
+    test('passes type=person for the people filter', () async {
+      stubGetAllPeople(() async => peopleResponse([personDto('p1', name: 'A')]));
+
+      await repository.getAllPeopleWithSharedSpaces(sortBy: PeopleSortBy.name, filterBy: PeopleFilterBy.people);
+
+      verify(
+        () => mockApi.getAllPeople(
+          withHidden: any(named: 'withHidden'),
+          withSharedSpaces: any(named: 'withSharedSpaces'),
+          page: any(named: 'page'),
+          size: any(named: 'size'),
+          type: 'person',
+        ),
+      ).called(1);
+    });
+
+    // The paging walk builds its request fresh on every iteration, so a test that only checks
+    // page 1 proves nothing about later pages. Stub two full pages plus a short one and assert
+    // `type` on every captured call.
+    test('sends the type parameter on every page of the paging walk', () async {
+      final capturedTypes = <String?>[];
+      var call = 0;
+      when(
+        () => mockApi.getAllPeople(
+          withHidden: any(named: 'withHidden'),
+          withSharedSpaces: any(named: 'withSharedSpaces'),
+          page: any(named: 'page'),
+          size: any(named: 'size'),
+          type: any(named: 'type'),
+        ),
+      ).thenAnswer((invocation) async {
+        capturedTypes.add(invocation.namedArguments[#type] as String?);
+        call++;
+        return call < 3
+            ? peopleResponse([personDto('p$call', name: 'P$call')], hasNextPage: true)
+            : peopleResponse([personDto('p$call', name: 'P$call')]);
+      });
+
+      await repository.getAllPeopleWithSharedSpaces(sortBy: PeopleSortBy.name, filterBy: PeopleFilterBy.pets);
+
+      expect(capturedTypes.length, greaterThan(1)); // page 1 alone proves nothing
+      expect(capturedTypes, everyElement('pet'));
     });
 
     test('throws when the API returns null', () async {
@@ -283,16 +348,83 @@ void main() {
       expect(result.single.spaceId, isNull);
     });
 
-    // Slice 3: the picker's per-row photo count reads DriftPerson.numberOfAssets, sourced
+    // Slice 3: the picker's per-row photo count reads Person.numberOfAssets, sourced
     // straight from the already-fetched PersonResponseDto — no extra network call.
-    test('carries numberOfAssets from the DTO onto DriftPerson', () async {
-      stubGetAllPeople(
-        () async => peopleResponse([personDto('counted', name: 'Alice', numberOfAssets: 1204)]),
-      );
+    test('carries numberOfAssets from the DTO onto Person', () async {
+      stubGetAllPeople(() async => peopleResponse([personDto('counted', name: 'Alice', numberOfAssets: 1204)]));
 
       final result = await repository.getAllPeopleWithSharedSpaces(sortBy: PeopleSortBy.name);
 
       expect(result.single.numberOfAssets, 1204);
+    });
+
+    // Edges of the unified-model mapping. updatedAt became genuinely nullable (the old
+    // two-class mapping substituted an epoch-0 sentinel), and isFavorite must survive the
+    // mapping or the client-side "favorites first" sort silently stops working — a break the
+    // type system cannot catch, because the field simply falls back to its default.
+    group('unified-person mapping edges', () {
+      test('an absent updatedAt stays null rather than becoming an epoch-0 sentinel', () async {
+        stubGetAllPeople(() async => peopleResponse([personDto('p1', name: 'Alice')]));
+
+        final result = await repository.getAllPeopleWithSharedSpaces(sortBy: PeopleSortBy.name);
+
+        expect(result.single.updatedAt, isNull);
+      });
+
+      test('an absent isFavorite maps to false', () async {
+        stubGetAllPeople(
+          () async => peopleResponse([
+            api.PersonResponseDto(
+              id: 'p1',
+              name: 'Alice',
+              thumbnailPath: '',
+              isHidden: false,
+              birthDate: null,
+              isFavorite: const api.Optional.absent(),
+            ),
+          ]),
+        );
+
+        final result = await repository.getAllPeopleWithSharedSpaces(sortBy: PeopleSortBy.name);
+
+        expect(result.single.isFavorite, isFalse);
+      });
+
+      test('a present isFavorite is carried onto Person', () async {
+        stubGetAllPeople(() async => peopleResponse([personDto('p1', name: 'Alice', isFavorite: true)]));
+
+        final result = await repository.getAllPeopleWithSharedSpaces(sortBy: PeopleSortBy.name);
+
+        expect(result.single.isFavorite, isTrue);
+      });
+
+      test('an empty page stops paging immediately even when hasNextPage is set', () async {
+        var calls = 0;
+        stubGetAllPeople(() async {
+          calls++;
+          return peopleResponse(const [], hasNextPage: true);
+        });
+
+        final result = await repository.getAllPeopleWithSharedSpaces(sortBy: PeopleSortBy.name);
+
+        expect(result, isEmpty);
+        expect(calls, 1);
+      });
+
+      test('a server that never clears hasNextPage stops at the page ceiling', () async {
+        var calls = 0;
+        stubGetAllPeople(() async {
+          calls++;
+          return peopleResponse([personDto('p$calls', name: 'A$calls')], hasNextPage: true);
+        });
+
+        final result = await repository.getAllPeopleWithSharedSpaces(sortBy: PeopleSortBy.name);
+
+        // The runaway guard is maxPages = 100 in the repository: the call terminates with what
+        // it has instead of looping forever against a misbehaving server.
+        expect(calls, 100);
+        expect(result, hasLength(100));
+      });
     });
   });
 }

@@ -4,8 +4,8 @@
 # Why this exists: the upstream release workflow pushes to ghcr.io/open-noodle/gallery-server,
 # which this fork cannot write to, and platform-ops requires every deployed image to be pinned
 # to a tag whose source is available (AGPLv3 section 13). The image tag here is
-# <date>-<short sha>, so the source is always the commit named in the tag. Lives on the
-# inhotel/build-image branch only; it is not part of any upstream PR.
+# <date>-<short sha>, so the source is always the commit named in the tag. It is not part of
+# any upstream PR.
 name: inreveal-build-server
 
 # workflow_dispatch only, now that this file is on the default branch. The GHCR package it
@@ -50,6 +50,10 @@ jobs:
 
       - name: Apply branding
         uses: ./.github/actions/apply-branding
+        with:
+          # The Gallery release this code is based on. Without it the script takes the nearest tag in
+          # this repository, and the newest one here is from the v5 line.
+          version: v6.0.1
 
       - name: Build and push
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
@@ -60,7 +64,6 @@ jobs:
           platforms: linux/amd64
           push: true
           build-args: |
-            DEVICE=cpu
             BUILD_ID=${{ github.run_id }}
             BUILD_SOURCE_REF=${{ github.ref_name }}
             BUILD_SOURCE_COMMIT=${{ steps.meta.outputs.sha }}

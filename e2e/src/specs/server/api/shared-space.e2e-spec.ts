@@ -1,8 +1,17 @@
-import { AssetMediaResponseDto, AssetVisibility, LoginResponseDto, SharedSpaceRole, updateAssets } from '@immich/sdk';
-import { authHeaders, forEachActor, type Actor } from 'src/actors';
-import { createUserDto } from 'src/fixtures';
-import { errorDto } from 'src/responses';
-import { app, asBearerAuth, utils } from 'src/utils';
+import {
+  AdminConfigDto,
+  AssetMediaResponseDto,
+  AssetVisibility,
+  getConfig,
+  LoginResponseDto,
+  SharedSpaceRole,
+  updateAssets,
+  updateConfig,
+} from '@immich/sdk';
+import { authHeaders, forEachActor, type Actor } from 'src/actors.js';
+import { createUserDto } from 'src/fixtures.js';
+import { errorDto } from 'src/responses.js';
+import { app, asBearerAuth, utils } from 'src/utils.js';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -13,6 +22,13 @@ function currentMonthBucketString(): string {
   const yyyy = now.getUTCFullYear();
   const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
   return `${yyyy}-${mm}-01`;
+}
+
+/** A space owned by `ownerToken`'s user with `editorId` as an editor. */
+async function createSpaceWithEditor(ownerToken: string, editorId: string, name: string) {
+  const space = await utils.createSpace(ownerToken, { name });
+  await utils.addSpaceMember(ownerToken, space.id, { userId: editorId, role: SharedSpaceRole.Editor });
+  return space;
 }
 
 describe('/shared-spaces', () => {
@@ -566,6 +582,109 @@ describe('/shared-spaces', () => {
         .get(`/shared-spaces/${space.id}/members`)
         .set('Authorization', `Bearer ${user1.accessToken}`);
       expect(members).toContainEqual(expect.objectContaining({ userId: user1.userId, role: SharedSpaceRole.Owner }));
+    });
+  });
+
+  // One HTTP path per operation for the opt-in editor member management: proves the admin config and the
+  // controller wiring that the medium role matrix (shared-space-member-management-role-matrix.spec.ts) bypasses.
+  describe('editor member management (opt-in)', () => {
+    let baseConfig: AdminConfigDto;
+
+    // Every case turns adding members on; the cases differ only in whether editors may change roles.
+    const setServerSwitches = (spaceEditorsCanChangeRoles: boolean) =>
+      updateConfig(
+        {
+          adminConfigDto: {
+            ...baseConfig,
+            server: { ...baseConfig.server, spaceEditorsCanAddMembers: true, spaceEditorsCanChangeRoles },
+          },
+        },
+        { headers: asBearerAuth(admin.accessToken) },
+      );
+
+    beforeAll(async () => {
+      baseConfig = await getConfig({ headers: asBearerAuth(admin.accessToken) });
+    });
+
+    afterAll(async () => {
+      await updateConfig({ adminConfigDto: baseConfig }, { headers: asBearerAuth(admin.accessToken) });
+    });
+
+    it('lets an editor add a member as a viewer once the admin turns the server setting on', async () => {
+      await setServerSwitches(false);
+      const space = await createSpaceWithEditor(user1.accessToken, user2.userId, 'Editor Adds Member');
+
+      const { status, body } = await request(app)
+        .post(`/shared-spaces/${space.id}/members`)
+        .set('Authorization', `Bearer ${user2.accessToken}`)
+        .send({ userId: user3.userId });
+
+      expect(status).toBe(201);
+      expect(body).toEqual(expect.objectContaining({ userId: user3.userId, role: SharedSpaceRole.Viewer }));
+    });
+
+    it('rejects the editor once the owner turns the space setting off', async () => {
+      await setServerSwitches(false);
+      const space = await createSpaceWithEditor(user1.accessToken, user2.userId, 'Owner Overrides Off');
+
+      const patch = await request(app)
+        .patch(`/shared-spaces/${space.id}`)
+        .set('Authorization', `Bearer ${user1.accessToken}`)
+        .send({ editorsCanAddMembers: false });
+      expect(patch.status).toBe(200);
+      expect(patch.body.memberManagement).toEqual(expect.objectContaining({ editorsCanAddMembers: false }));
+
+      const { status } = await request(app)
+        .post(`/shared-spaces/${space.id}/members`)
+        .set('Authorization', `Bearer ${user2.accessToken}`)
+        .send({ userId: user3.userId });
+
+      expect(status).toBe(403);
+    });
+
+    it('rejects an editor changing the space setting', async () => {
+      await setServerSwitches(true);
+      const space = await createSpaceWithEditor(user1.accessToken, user2.userId, 'Editor Changes Setting');
+
+      const { status } = await request(app)
+        .patch(`/shared-spaces/${space.id}`)
+        .set('Authorization', `Bearer ${user2.accessToken}`)
+        .send({ editorsCanAddMembers: null });
+
+      expect(status).toBe(403);
+    });
+
+    it('lets an editor switch a viewer to editor with both server settings on', async () => {
+      await setServerSwitches(true);
+      const space = await createSpaceWithEditor(user1.accessToken, user2.userId, 'Editor Changes Role');
+      await utils.addSpaceMember(user1.accessToken, space.id, { userId: user3.userId });
+
+      const { status, body } = await request(app)
+        .patch(`/shared-spaces/${space.id}/members/${user3.userId}`)
+        .set('Authorization', `Bearer ${user2.accessToken}`)
+        .send({ role: SharedSpaceRole.Editor });
+
+      expect(status).toBe(200);
+      expect(body).toEqual(expect.objectContaining({ userId: user3.userId, role: SharedSpaceRole.Editor }));
+    });
+
+    it('reports the effective permissions to the editor on GET', async () => {
+      await setServerSwitches(false);
+      const space = await createSpaceWithEditor(user1.accessToken, user2.userId, 'Editor Reads Permissions');
+
+      const { status, body } = await request(app)
+        .get(`/shared-spaces/${space.id}`)
+        .set('Authorization', `Bearer ${user2.accessToken}`);
+
+      expect(status).toBe(200);
+      expect(body.memberManagement).toEqual({
+        editorsCanAddMembers: null,
+        editorsCanChangeRoles: null,
+        serverEditorsCanAddMembers: true,
+        serverEditorsCanChangeRoles: false,
+        canAddMembers: true,
+        canChangeRoles: false,
+      });
     });
   });
 
@@ -1428,14 +1547,14 @@ describe('/shared-spaces', () => {
 
   describe('checkSpaceAccess visibility gate (Slice 3) — Hidden/Locked assets blocked', () => {
     /**
-     * user1 owns the space and assets. user2 is a plain viewer member.
-     * For each test a fresh space + asset pair is created to avoid state leakage.
-     *
-     * Endpoints tested per the brief:
-     *   GET /assets/:id            (AssetRead)
-     *   GET /assets/:id/original   (AssetDownload)
-     *   GET /assets/:id/thumbnail  (AssetView)
-     */
+    user1 owns the space and assets. user2 is a plain viewer member.
+    For each test a fresh space + asset pair is created to avoid state leakage.
+    
+    Endpoints tested per the brief:
+      GET /assets/:id            (AssetRead)
+      GET /assets/:id/original   (AssetDownload)
+      GET /assets/:id/thumbnail  (AssetView)
+    */
 
     it('member CANNOT read a Locked direct-space asset (GET /assets/:id → 400)', async () => {
       // Add while Timeline (the add-assets endpoint rejects Locked and filters Hidden), THEN flip —
@@ -1718,6 +1837,16 @@ describe('/shared-spaces', () => {
 
       const rexRes = await utils.createSpacePerson(spaceId, 'Rex', owner.userId, spaceAssetId, { type: 'pet' });
       petPersonId = rexRes.spacePersonId;
+      // Give Rex a pet_search row on its face — the repository's type=pet filter (design doc
+      // "Trap 2") excludes any pet whose faces have NO pet_search row as a species bucket
+      // (the detector's undifferentiated output), so a fixture pet needs one to be treated as
+      // the individual re-ID result S31 is testing, not a bucket.
+      const petSearchDbClient = await utils.connectDatabase();
+      const petEmbedding = `[${Array.from({ length: 512 }, () => Math.random()).join(',')}]`;
+      await petSearchDbClient.query('INSERT INTO pet_search ("faceId", embedding) VALUES ($1, $2)', [
+        rexRes.faceId,
+        petEmbedding,
+      ]);
 
       // Fifth person whose underlying global thumbnailPath we'll blank — used by test 11
       // (the "minFaces gate" pin). Created here so test 11 can mutate and restore it
@@ -1843,6 +1972,80 @@ describe('/shared-spaces', () => {
       } finally {
         await dbClient.query('UPDATE shared_space SET "petsEnabled" = true WHERE id = $1', [spaceId]);
       }
+    });
+
+    it('filters the space people list by type and keeps the statistics in agreement (S31)', async () => {
+      // People/Pets filter parity (design doc 2026-09-04-people-pets-filter-parity): the same
+      // `type` query param filters both the listing and the /statistics counter, and the two
+      // must agree — this is the contract the mobile/web filter UI relies on.
+      const { status, body } = await request(app)
+        .get(`/shared-spaces/${spaceId}/people`)
+        .query({ type: 'pet' })
+        .set('Authorization', `Bearer ${owner.accessToken}`);
+      expect(status).toBe(200);
+      expect(body.every((p: { type: string }) => p.type === 'pet')).toBe(true);
+      // Rex (petPersonId) is the only pet fixture in T09 — pin it's actually there, not just
+      // that an accidentally-empty list vacuously satisfies the .every() above.
+      const petIds = (body as Array<{ id: string }>).map((p) => p.id);
+      expect(petIds).toContain(petPersonId);
+
+      const stats = await request(app)
+        .get(`/shared-spaces/${spaceId}/people/statistics`)
+        .query({ type: 'pet' })
+        .set('Authorization', `Bearer ${owner.accessToken}`);
+      expect(stats.status).toBe(200);
+      expect(stats.body.total).toBe(body.length);
+
+      // Sanity: the unfiltered list is strictly bigger and includes non-pet people — proves the
+      // filter is actually narrowing, not that the endpoint always returns pets-only.
+      const unfiltered = await request(app)
+        .get(`/shared-spaces/${spaceId}/people`)
+        .set('Authorization', `Bearer ${owner.accessToken}`);
+      expect(unfiltered.status).toBe(200);
+      expect((unfiltered.body as Array<{ id: string; type: string }>).some((p) => p.type === 'person')).toBe(true);
+      expect((unfiltered.body as unknown[]).length).toBeGreaterThan((body as unknown[]).length);
+    });
+
+    it('type=person on the space people list excludes pets and matches the statistics count', async () => {
+      const { status, body } = await request(app)
+        .get(`/shared-spaces/${spaceId}/people`)
+        .query({ type: 'person' })
+        .set('Authorization', `Bearer ${owner.accessToken}`);
+      expect(status).toBe(200);
+      const ids = (body as Array<{ id: string; type: string }>).map((p) => p.id);
+      expect(body.every((p: { type: string }) => p.type === 'person')).toBe(true);
+      expect(ids).not.toContain(petPersonId);
+      expect(ids).toContain(namedPersonId);
+
+      const stats = await request(app)
+        .get(`/shared-spaces/${spaceId}/people/statistics`)
+        .query({ type: 'person' })
+        .set('Authorization', `Bearer ${owner.accessToken}`);
+      expect(stats.status).toBe(200);
+      // Unlike the S31 case (no hidden pets in the fixture), the type=person set includes
+      // Hannah (hidden). The listing defaults to withHidden=false and excludes her, but
+      // /statistics has no withHidden param — its `total` always counts hidden rows too
+      // (that's what the separate `hidden` field is for). So the apples-to-apples comparison
+      // is total minus hidden, not total against the (hidden-excluding) list length directly.
+      expect(stats.body.total - stats.body.hidden).toBe(body.length);
+    });
+
+    it('the type filter does not change the face-statistics endpoint (server design decision)', async () => {
+      // shared-space.controller.ts:387-400 — GET .../people/face-statistics shares
+      // SpacePeopleQueryDto with the two endpoints above, but getPeopleFaceStatisticsBySpaceId
+      // has no `type` option and ignores it by design (#1065's decision not to filter face
+      // statistics — see server/src/services/shared-space.service.spec.ts's S32 for the unit-level
+      // pin of this same decision).
+      const unfiltered = await request(app)
+        .get(`/shared-spaces/${spaceId}/people/face-statistics`)
+        .set('Authorization', `Bearer ${owner.accessToken}`);
+      const filtered = await request(app)
+        .get(`/shared-spaces/${spaceId}/people/face-statistics`)
+        .query({ type: 'pet' })
+        .set('Authorization', `Bearer ${owner.accessToken}`);
+      expect(unfiltered.status).toBe(200);
+      expect(filtered.status).toBe(200);
+      expect(filtered.body).toEqual(unfiltered.body);
     });
 
     describe('pagination', () => {
@@ -2012,7 +2215,7 @@ describe('/shared-spaces', () => {
           try {
             await dbClient.query(
               `UPDATE person SET "thumbnailPath" = $1
-               WHERE id = (SELECT "personId" FROM asset_face WHERE id =
+               WHERE "personGroupId" = (SELECT "personGroupId" FROM asset_face WHERE id =
                  (SELECT "representativeFaceId" FROM shared_space_person WHERE id = $2))`,
               ['', namedPersonId],
             );
@@ -2026,7 +2229,7 @@ describe('/shared-spaces', () => {
           } finally {
             await dbClient.query(
               `UPDATE person SET "thumbnailPath" = $1
-               WHERE id = (SELECT "personId" FROM asset_face WHERE id =
+               WHERE "personGroupId" = (SELECT "personGroupId" FROM asset_face WHERE id =
                  (SELECT "representativeFaceId" FROM shared_space_person WHERE id = $2))`,
               ['/my/awesome/thumbnail.jpg', namedPersonId],
             );
@@ -2211,7 +2414,10 @@ describe('/shared-spaces', () => {
 
           // Verify the global person exists before
           const dbClient = await utils.connectDatabase();
-          const beforeRes = await dbClient.query('SELECT id FROM person WHERE id = $1', [scratch.globalPersonId]);
+          const beforeRes = await dbClient.query(
+            'SELECT "personGroupId" AS id FROM person WHERE "personGroupId" = $1',
+            [scratch.globalPersonId],
+          );
           expect(beforeRes.rowCount).toBe(1);
 
           await request(app)
@@ -2219,7 +2425,9 @@ describe('/shared-spaces', () => {
             .set('Authorization', `Bearer ${owner.accessToken}`);
 
           // Global person row still exists after the space person is deleted
-          const afterRes = await dbClient.query('SELECT id FROM person WHERE id = $1', [scratch.globalPersonId]);
+          const afterRes = await dbClient.query('SELECT "personGroupId" AS id FROM person WHERE "personGroupId" = $1', [
+            scratch.globalPersonId,
+          ]);
           expect(afterRes.rowCount).toBe(1);
 
           // The space-person side IS gone
@@ -2454,7 +2662,9 @@ describe('/shared-spaces', () => {
           .send({ alias: 'AliasName' });
 
         const dbClient = await utils.connectDatabase();
-        const personRow = await dbClient.query('SELECT name FROM person WHERE id = $1', [scratch.globalPersonId]);
+        const personRow = await dbClient.query('SELECT name FROM person WHERE "personGroupId" = $1', [
+          scratch.globalPersonId,
+        ]);
         expect(personRow.rowCount).toBe(1);
         expect(personRow.rows[0].name).toBe('OriginalName');
       });
@@ -3037,7 +3247,10 @@ describe('/shared-spaces', () => {
       // state — the space person has its own representativeFaceId for display.
       const dbClient = await utils.connectDatabase();
       try {
-        await dbClient.query('UPDATE person SET "thumbnailPath" = $1 WHERE id = $2', ['', zeroThumbGlobalId]);
+        await dbClient.query('UPDATE person SET "thumbnailPath" = $1 WHERE "personGroupId" = $2', [
+          '',
+          zeroThumbGlobalId,
+        ]);
         const { status, body } = await request(app)
           .get(`/shared-spaces/${spaceId}/people`)
           .set('Authorization', `Bearer ${owner.accessToken}`);
@@ -3045,7 +3258,7 @@ describe('/shared-spaces', () => {
         const ids = (body as Array<{ id: string }>).map((p) => p.id);
         expect(ids).toContain(zeroThumbPersonId);
       } finally {
-        await dbClient.query('UPDATE person SET "thumbnailPath" = $1 WHERE id = $2', [
+        await dbClient.query('UPDATE person SET "thumbnailPath" = $1 WHERE "personGroupId" = $2', [
           '/my/awesome/thumbnail.jpg',
           zeroThumbGlobalId,
         ]);

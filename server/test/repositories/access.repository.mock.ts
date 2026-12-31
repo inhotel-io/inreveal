@@ -1,6 +1,6 @@
-import { AccessRepository } from 'src/repositories/access.repository';
-import { RepositoryInterface } from 'src/types';
 import { Mocked, vitest } from 'vitest';
+import { AccessRepository } from 'src/repositories/access.repository.js';
+import type { RepositoryInterface } from 'src/types.js';
 
 type IAccessRepository = { [K in keyof AccessRepository]: RepositoryInterface<AccessRepository[K]> };
 
@@ -16,22 +16,31 @@ export const newAccessRepositoryMock = (): IAccessRepositoryMock => {
       checkCreateAccess: vitest.fn().mockResolvedValue(new Set()),
     },
 
+    clusterGroup: {
+      checkOwnerAccess: vitest.fn().mockResolvedValue(new Set()),
+      checkInviteAccess: vitest.fn().mockResolvedValue(new Set()),
+    },
+
+    clusterGroupRequest: {
+      checkOwnerAccess: vitest.fn().mockResolvedValue(new Set()),
+      checkGroupAccess: vitest.fn().mockResolvedValue(new Set()),
+    },
+
     asset: {
       checkOwnerAccess: vitest.fn().mockResolvedValue(new Set()),
       checkAlbumAccess: vitest.fn().mockResolvedValue(new Set()),
       checkPartnerAccess: vitest.fn().mockResolvedValue(new Set()),
-      checkSpaceAccess: vitest.fn().mockResolvedValue(new Set()),
-      checkSpaceAccessForSpace: vitest.fn().mockResolvedValue(new Set()),
-      checkSpaceEditAccess: vitest.fn().mockResolvedValue(new Set()),
       checkSharedLinkAccess: vitest.fn().mockResolvedValue(new Set()),
+    },
+
+    assetFile: {
+      checkOwnerAccess: vitest.fn().mockResolvedValue(new Set()),
     },
 
     album: {
       checkOwnerAccess: vitest.fn().mockResolvedValue(new Set()),
       checkSharedAlbumAccess: vitest.fn().mockResolvedValue(new Set()),
       checkSharedLinkAccess: vitest.fn().mockResolvedValue(new Set()),
-      checkSpaceLinkedAlbumAccess: vitest.fn().mockResolvedValue(new Set()),
-      checkSpaceLinkedAlbumReadAccess: vitest.fn().mockResolvedValue(new Set()),
     },
 
     authDevice: {
@@ -51,23 +60,20 @@ export const newAccessRepositoryMock = (): IAccessRepositoryMock => {
     },
 
     person: {
+      checkAccess: vitest.fn().mockResolvedValue(new Set()),
       checkFaceOwnerAccess: vitest.fn().mockResolvedValue(new Set()),
-      checkOwnerAccess: vitest.fn().mockResolvedValue(new Set()),
-      checkSharedSpaceAccess: vitest.fn().mockResolvedValue(new Set()),
-      checkSharedSpaceEditAccess: vitest.fn().mockResolvedValue(new Set()),
-      checkUnlockedThumbnailAccess: vitest.fn().mockResolvedValue(new Set()),
     },
 
     partner: {
       checkUpdateAccess: vitest.fn().mockResolvedValue(new Set()),
     },
 
-    session: {
+    passkey: {
       checkOwnerAccess: vitest.fn().mockResolvedValue(new Set()),
     },
 
-    sharedSpace: {
-      checkMemberAccess: vitest.fn().mockResolvedValue(new Set()),
+    session: {
+      checkOwnerAccess: vitest.fn().mockResolvedValue(new Set()),
     },
 
     stack: {
@@ -84,6 +90,30 @@ export const newAccessRepositoryMock = (): IAccessRepositoryMock => {
 
     workflow: {
       checkOwnerAccess: vitest.fn().mockResolvedValue(new Set()),
+    },
+
+    spaceAlbum: {
+      checkSpaceLinkedAlbumAccess: vitest.fn().mockResolvedValue(new Set()),
+      checkSpaceLinkedAlbumReadAccess: vitest.fn().mockResolvedValue(new Set()),
+    },
+
+    spaceAsset: {
+      checkSpaceAccess: vitest.fn().mockResolvedValue(new Set()),
+      checkSpaceStackAccess: vitest.fn().mockResolvedValue(new Set()),
+      checkSpaceAccessForSpace: vitest.fn().mockResolvedValue(new Set()),
+      checkSpaceEditAccess: vitest.fn().mockResolvedValue(new Set()),
+    },
+
+    galleryPerson: {
+      checkOwnerAccess: vitest.fn().mockResolvedValue(new Set()),
+      checkSharedSpaceAccess: vitest.fn().mockResolvedValue(new Set()),
+      checkSharedSpaceEditAccess: vitest.fn().mockResolvedValue(new Set()),
+      checkUnlockedThumbnailAccess: vitest.fn().mockResolvedValue(new Set()),
+    },
+
+    sharedSpace: {
+      checkMemberAccess: vitest.fn().mockResolvedValue(new Set()),
+      checkTagAccess: vitest.fn().mockResolvedValue(new Set()),
     },
   };
 };

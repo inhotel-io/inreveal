@@ -1,11 +1,13 @@
 import { Injectable } from '@nestjs/common';
-import { Expression, ExpressionBuilder, Kysely, SelectQueryBuilder, sql, SqlBool, Transaction } from 'kysely';
+import { Expression, ExpressionBuilder, Kysely, SelectQueryBuilder, SqlBool, Transaction, sql } from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
-import { DummyValue, GenerateSql } from 'src/decorators';
-import { DB } from 'src/schema';
-import { FacePersonVerdictSource } from 'src/schema/tables/face-person-verdict.table';
-import { reviewableAssetVisibility } from 'src/utils/face-review';
-import { spaceAssetPathBranches } from 'src/utils/shared-space-album-scope';
+import { DummyValue, GenerateSql } from 'src/decorators.js';
+import { personDisplayName } from 'src/gallery/utils/person-display-name.js';
+import { personIdentityId, personIsPet } from 'src/gallery/utils/person-sidecar.js';
+import { DB } from 'src/schema/index.js';
+import { FacePersonVerdictSource } from 'src/schema/tables/face-person-verdict.table.js';
+import { reviewableAssetVisibility } from 'src/utils/face-review.js';
+import { spaceAssetPathBranches } from 'src/utils/shared-space-album-scope.js';
 
 export interface NegativeVerdictListRow {
   id: string;
@@ -35,18 +37,18 @@ const BULK_CHUNK_SIZE = 1000;
 export class FacePersonVerdictRepository {
   constructor(@InjectKysely() private db: Kysely<DB>) {}
 
-  @GenerateSql({ params: [[{ personId: DummyValue.UUID, assetFaceId: DummyValue.UUID, distance: 0.6 }]] })
-  async upsertPending(rows: Array<{ personId: string; assetFaceId: string; distance: number }>): Promise<void> {
+  @GenerateSql({ params: [[{ personGroupId: DummyValue.UUID, assetFaceId: DummyValue.UUID, distance: 0.6 }]] })
+  async upsertPending(rows: Array<{ personGroupId: string; assetFaceId: string; distance: number }>): Promise<void> {
     if (rows.length === 0) {
       return;
     }
     await this.db
       .insertInto('face_person_verdict')
-      .values(rows.map((r) => ({ personId: r.personId, assetFaceId: r.assetFaceId, distance: r.distance })))
+      .values(rows.map((r) => ({ personGroupId: r.personGroupId, assetFaceId: r.assetFaceId, distance: r.distance })))
       .onConflict((oc) =>
         oc
-          .columns(['personId', 'assetFaceId'])
-          .where('personId', 'is not', null)
+          .columns(['personGroupId', 'assetFaceId'])
+          .where('personGroupId', 'is not', null)
           .doUpdateSet({
             distance: (eb) => eb.ref('excluded.distance'),
             updatedAt: sql`now()`,
@@ -56,18 +58,9 @@ export class FacePersonVerdictRepository {
       .execute();
   }
 
-  @GenerateSql({ params: [DummyValue.UUID] })
-  async resolveAssignedFace(assetFaceId: string, db: Kysely<DB> | Transaction<DB> = this.db): Promise<void> {
-    await db
-      .deleteFrom('face_person_verdict')
-      .where('assetFaceId', '=', assetFaceId)
-      .where('status', '=', 'pending')
-      .execute();
-  }
-
   // Bulk drain of pending queue rows for a set of faces. The cleanup console calls this after a resolve so a
   // moved/detached/confirmed face leaves no stale suggestion behind — leak 3: without it the never-reappear
-  // guarantee was held only by the read path's `af.personId IS NULL` filter, and would break the moment such
+  // guarantee was held only by the read path's `af.personGroupId IS NULL` filter, and would break the moment such
   // a face was later unassigned (e.g. a reset). Negative-verdict rows are left intact.
   @GenerateSql({ params: [[DummyValue.UUID]] })
   async drainPendingForFaces(assetFaceIds: string[], db: Kysely<DB> | Transaction<DB> = this.db): Promise<number> {
@@ -133,7 +126,7 @@ export class FacePersonVerdictRepository {
       qb
         .where('fpv.distance', '>', opts.maxDistance)
         .where('fpv.distance', '<=', opts.suggestionMaxDistance)
-        .where('af.personId', 'is', null)
+        .where('af.personGroupId', 'is', null)
         .where('af.deletedAt', 'is', null)
         .where('af.isVisible', 'is', true)
         .where('asset.deletedAt', 'is', null)
@@ -156,7 +149,7 @@ export class FacePersonVerdictRepository {
 
   // The negative-verdict anti-join, target-specific (matched by the caller-supplied `matchTarget`) but
   // otherwise identical shape for every scope. `matchTarget` receives the negative-verdict subquery's own
-  // expression builder (already correlated to the outer `fpv` row) and returns the OR-list match — a personId
+  // expression builder (already correlated to the outer `fpv` row) and returns the OR-list match — a personGroupId
   // / spacePersonId equality plus an identityId equality (literal or column/subquery reference).
   // `matchTarget`'s `eb` is deliberately untyped (`any`): it is the exists-subquery's own expression builder,
   // correlated to `neg` plus every outer alias (fpv/af/asset and whatever the call site joined) — a shape
@@ -192,7 +185,7 @@ export class FacePersonVerdictRepository {
   // second round-trip.
   @GenerateSql({ params: [DummyValue.UUID, DummyValue.UUID, { maxDistance: 0.5, suggestionMaxDistance: 0.8 }] })
   async claimPending(
-    personId: string,
+    personGroupId: string,
     assetFaceId: string,
     opts: { maxDistance: number; suggestionMaxDistance: number },
     db: Kysely<DB> | Transaction<DB> = this.db,
@@ -203,15 +196,15 @@ export class FacePersonVerdictRepository {
           .selectFrom('face_person_verdict as fpv')
           .innerJoin('asset_face as af', 'af.id', 'fpv.assetFaceId')
           .innerJoin('asset', 'asset.id', 'af.assetId')
-          .leftJoin('person', 'person.id', 'fpv.personId')
+          .leftJoin('person', 'person.personGroupId', 'fpv.personGroupId')
           .select('fpv.id as id')
-          .where('fpv.personId', '=', personId)
+          .where('fpv.personGroupId', '=', personGroupId)
           .where('fpv.assetFaceId', '=', assetFaceId)
           .where('fpv.status', '=', 'pending'),
         opts,
       ),
       (inner) =>
-        inner.or([inner('neg.personId', '=', personId), inner('neg.identityId', '=', inner.ref('person.identityId'))]),
+        inner.or([inner('neg.personGroupId', '=', personGroupId), inner('neg.identityId', '=', personIdentityId())]),
     );
 
     const result = await db.deleteFrom('face_person_verdict').where('id', 'in', eligibleIds).executeTakeFirst();
@@ -260,7 +253,7 @@ export class FacePersonVerdictRepository {
   // row to update. `identityId` is resolved by the caller and stored alongside the target so one verdict
   // answers the question in personal scope and in every space.
   private async recordPersonalVerdict(input: {
-    personId: string;
+    personGroupId: string;
     assetFaceId: string;
     status: 'rejected' | 'ignored';
     identityId?: string | null;
@@ -270,7 +263,7 @@ export class FacePersonVerdictRepository {
     const result = await this.db
       .insertInto('face_person_verdict')
       .values({
-        personId: input.personId,
+        personGroupId: input.personGroupId,
         assetFaceId: input.assetFaceId,
         identityId: input.identityId ?? null,
         status: input.status,
@@ -280,8 +273,8 @@ export class FacePersonVerdictRepository {
       })
       .onConflict((oc) =>
         oc
-          .columns(['personId', 'assetFaceId'])
-          .where('personId', 'is not', null)
+          .columns(['personGroupId', 'assetFaceId'])
+          .where('personGroupId', 'is not', null)
           .doUpdateSet({
             status: input.status,
             // D10: never null a stronger existing key — keep the existing identity when the incoming write
@@ -298,37 +291,39 @@ export class FacePersonVerdictRepository {
 
   @GenerateSql({ params: [DummyValue.UUID, DummyValue.UUID, { source: 'cleanup' }] })
   async markRejected(
-    personId: string,
+    personGroupId: string,
     assetFaceId: string,
     opts?: { identityId?: string | null; source?: FacePersonVerdictSource; actorId?: string | null },
   ): Promise<number> {
-    return this.recordPersonalVerdict({ personId, assetFaceId, status: 'rejected', ...opts });
+    return this.recordPersonalVerdict({ personGroupId, assetFaceId, status: 'rejected', ...opts });
   }
 
   // Set-at-a-time form of markRejected, for the cleanup console's "keep here" bucket. That bucket used to loop
   // markRejected once per face — one round-trip each, which the 1000-face DTO cap kept merely slow and the
   // 25 000-face cap would turn into a timeout on the exact large cluster the raise exists to serve.
   //
-  // `status`, `source` and `actorId` are uniform per call (one admin, one action), so only `personId`,
+  // `status`, `source` and `actorId` are uniform per call (one admin, one action), so only `personGroupId`,
   // `assetFaceId` and `identityId` vary per row and the whole bucket collapses into chunked multi-row upserts.
-  // Rows are deduplicated on (personId, assetFaceId) FIRST: Postgres refuses an ON CONFLICT DO UPDATE that
+  // Rows are deduplicated on (personGroupId, assetFaceId) FIRST: Postgres refuses an ON CONFLICT DO UPDATE that
   // would touch the same row twice in one statement ("cannot affect row a second time"), and a client may
   // legitimately repeat a face — the per-face loop absorbed that silently, so this must too.
   @GenerateSql({
     params: [
-      [{ personId: DummyValue.UUID, assetFaceId: DummyValue.UUID, identityId: DummyValue.UUID }],
+      [{ personGroupId: DummyValue.UUID, assetFaceId: DummyValue.UUID, identityId: DummyValue.UUID }],
       { source: 'cleanup' },
     ],
   })
   async markRejectedMany(
-    rows: Array<{ personId: string; assetFaceId: string; identityId?: string | null }>,
+    rows: Array<{ personGroupId: string; assetFaceId: string; identityId?: string | null }>,
     opts?: { source?: FacePersonVerdictSource; actorId?: string | null },
     db: Kysely<DB> | Transaction<DB> = this.db,
   ): Promise<number> {
     if (rows.length === 0) {
       return 0;
     }
-    const deduplicated = new Map(rows.map((row) => [`${row.personId}|${row.assetFaceId}`, row])).values().toArray();
+    const deduplicated = new Map(rows.map((row) => [`${row.personGroupId}|${row.assetFaceId}`, row]))
+      .values()
+      .toArray();
     const source = opts?.source ?? 'suggestion';
     const actorId = opts?.actorId ?? null;
 
@@ -338,7 +333,7 @@ export class FacePersonVerdictRepository {
         .insertInto('face_person_verdict')
         .values(
           deduplicated.slice(index, index + BULK_CHUNK_SIZE).map((row) => ({
-            personId: row.personId,
+            personGroupId: row.personGroupId,
             assetFaceId: row.assetFaceId,
             identityId: row.identityId ?? null,
             status: 'rejected' as const,
@@ -349,8 +344,8 @@ export class FacePersonVerdictRepository {
         )
         .onConflict((oc) =>
           oc
-            .columns(['personId', 'assetFaceId'])
-            .where('personId', 'is not', null)
+            .columns(['personGroupId', 'assetFaceId'])
+            .where('personGroupId', 'is not', null)
             .doUpdateSet({
               status: 'rejected',
               // D10: never null a stronger existing key — same coalesce the single-row path uses.
@@ -368,22 +363,25 @@ export class FacePersonVerdictRepository {
 
   @GenerateSql({ params: [DummyValue.UUID, DummyValue.UUID, { source: 'suggestion' }] })
   async markIgnored(
-    personId: string,
+    personGroupId: string,
     assetFaceId: string,
     opts?: { identityId?: string | null; source?: FacePersonVerdictSource; actorId?: string | null },
   ): Promise<number> {
-    return this.recordPersonalVerdict({ personId, assetFaceId, status: 'ignored', ...opts });
+    return this.recordPersonalVerdict({ personGroupId, assetFaceId, status: 'ignored', ...opts });
   }
 
-  private async recordSpacePersonVerdict(input: {
-    spacePersonId: string;
-    assetFaceId: string;
-    status: 'rejected' | 'ignored';
-    identityId?: string | null;
-    source?: FacePersonVerdictSource;
-    actorId?: string | null;
-  }): Promise<number> {
-    const result = await this.db
+  private async recordSpacePersonVerdict(
+    input: {
+      spacePersonId: string;
+      assetFaceId: string;
+      status: 'rejected' | 'ignored';
+      identityId?: string | null;
+      source?: FacePersonVerdictSource;
+      actorId?: string | null;
+    },
+    db: Kysely<DB> | Transaction<DB> = this.db,
+  ): Promise<number> {
+    const result = await db
       .insertInto('face_person_verdict')
       .values({
         spacePersonId: input.spacePersonId,
@@ -412,13 +410,19 @@ export class FacePersonVerdictRepository {
     return Number(result.numInsertedOrUpdatedRows ?? 0n);
   }
 
+  // §6.3.1/F-13: `db` defaults to `this.db`, but `attachFaceToSpacePerson` (Slice 2) is the first caller
+  // that passes its own `trx` — the negative verdict it writes must land in the SAME transaction as the
+  // reassign/override it accompanies, or a mid-transaction failure could leave the projection write rolled
+  // back while the verdict survives (or vice versa), reopening the suggestion re-offer this call exists to
+  // close.
   @GenerateSql({ params: [DummyValue.UUID, DummyValue.UUID, { source: 'cleanup' }] })
   async markRejectedForSpacePerson(
     spacePersonId: string,
     assetFaceId: string,
     opts?: { identityId?: string | null; source?: FacePersonVerdictSource; actorId?: string | null },
+    db: Kysely<DB> | Transaction<DB> = this.db,
   ): Promise<number> {
-    return this.recordSpacePersonVerdict({ spacePersonId, assetFaceId, status: 'rejected', ...opts });
+    return this.recordSpacePersonVerdict({ spacePersonId, assetFaceId, status: 'rejected', ...opts }, db);
   }
 
   @GenerateSql({ params: [DummyValue.UUID, DummyValue.UUID, { source: 'suggestion' }] })
@@ -426,8 +430,9 @@ export class FacePersonVerdictRepository {
     spacePersonId: string,
     assetFaceId: string,
     opts?: { identityId?: string | null; source?: FacePersonVerdictSource; actorId?: string | null },
+    db: Kysely<DB> | Transaction<DB> = this.db,
   ): Promise<number> {
-    return this.recordSpacePersonVerdict({ spacePersonId, assetFaceId, status: 'ignored', ...opts });
+    return this.recordSpacePersonVerdict({ spacePersonId, assetFaceId, status: 'ignored', ...opts }, db);
   }
 
   // The shared negative-verdict read, identity-first with target fallback. Both engines call this: the
@@ -442,17 +447,20 @@ export class FacePersonVerdictRepository {
   // 1-indexed, matching PersonFaceSuggestionPageQueryDto's convention. Ordered by createdAt DESC with `id`
   // (a UUID v7, itself roughly time-ordered but never EQUAL between rows) as a tie-break, so paging is stable
   // even across rows written in the same instant.
-  @GenerateSql({ params: [{ page: 1, size: 50 }] })
-  async listNegativeVerdicts(opts: {
-    page: number;
-    size: number;
-  }): Promise<{ total: number; items: NegativeVerdictListRow[] }> {
+  @GenerateSql({ params: [{ page: 1, size: 50 }, DummyValue.UUID] })
+  async listNegativeVerdicts(
+    opts: {
+      page: number;
+      size: number;
+    },
+    viewerId: string,
+  ): Promise<{ total: number; items: NegativeVerdictListRow[] }> {
     const base = this.db.selectFrom('face_person_verdict as fpv').where('fpv.status', 'in', ['rejected', 'ignored']);
 
     const totalRow = await base.select((eb) => eb.fn.countAll<string>().as('total')).executeTakeFirstOrThrow();
 
     const rows = await base
-      .leftJoin('person', 'person.id', 'fpv.personId')
+      .leftJoin('person', 'person.personGroupId', 'fpv.personGroupId')
       .leftJoin('shared_space_person as ssp', 'ssp.id', 'fpv.spacePersonId')
       .leftJoin('shared_space', 'shared_space.id', 'ssp.spaceId')
       .leftJoin('user as actor', 'actor.id', 'fpv.actorId')
@@ -462,8 +470,12 @@ export class FacePersonVerdictRepository {
         'fpv.status as status',
         'fpv.source as source',
         'fpv.createdAt as createdAt',
-        'fpv.personId as personId',
-        'person.name as personName',
+        'fpv.personGroupId as personId',
+        sql<
+          string | null
+        >`COALESCE(${personDisplayName('person', viewerId)}, CASE WHEN "person"."personGroupId" IS NOT NULL THEN '' END)`.as(
+          'personName',
+        ),
         'person.faceAssetId as personThumbnailFaceId',
         'fpv.spacePersonId as spacePersonId',
         'ssp.name as spacePersonName',
@@ -489,17 +501,17 @@ export class FacePersonVerdictRepository {
 
   // Slice 8 (F15): a human placing face F on target T states a fact that contradicts any durable
   // rejected/ignored row for that SAME (T, F) pairing — the newer human decision wins, so that row must go.
-  // Matched exactly like the read paths match a negative: by personId, by spacePersonId, OR by identityId
+  // Matched exactly like the read paths match a negative: by personGroupId, by spacePersonId, OR by identityId
   // when the target carries one (the D3 self-heal match `excludeNegativeVerdict` already applies) — never a
   // blanket match, or a verdict against a DIFFERENT target for the same face would be destroyed too, which
   // is the whole scoping point (S8.2).
   //
   // Deliberately does NOT touch `status='pending'` rows — a pending row is drained by
-  // resolveAssignedFace/drainPendingForFaces, not cleared here; this method's WHERE always includes
+  // drainPendingForFaces, not cleared here; this method's WHERE always includes
   // `status IN ('rejected','ignored')`.
-  @GenerateSql({ params: [{ personId: DummyValue.UUID }, [DummyValue.UUID]] })
+  @GenerateSql({ params: [{ personGroupId: DummyValue.UUID }, [DummyValue.UUID]] })
   async clearNegativeForTarget(
-    target: { personId?: string; spacePersonId?: string; identityId?: string | null },
+    target: { personGroupId?: string; spacePersonId?: string; identityId?: string | null },
     assetFaceIds: string[],
     db: Kysely<DB> | Transaction<DB> = this.db,
   ): Promise<number> {
@@ -507,8 +519,8 @@ export class FacePersonVerdictRepository {
       return 0;
     }
     const matchers: Array<(eb: ExpressionBuilder<DB, 'face_person_verdict'>) => Expression<SqlBool>> = [];
-    if (target.personId) {
-      matchers.push((eb) => eb('face_person_verdict.personId', '=', target.personId!));
+    if (target.personGroupId) {
+      matchers.push((eb) => eb('face_person_verdict.personGroupId', '=', target.personGroupId!));
     }
     if (target.spacePersonId) {
       matchers.push((eb) => eb('face_person_verdict.spacePersonId', '=', target.spacePersonId!));
@@ -536,10 +548,10 @@ export class FacePersonVerdictRepository {
     return cleared;
   }
 
-  // Slice 8 (F16): a row with `personId`, `spacePersonId` AND `identityId` all NULL is unreachable by every
+  // Slice 8 (F16): a row with `personGroupId`, `spacePersonId` AND `identityId` all NULL is unreachable by every
   // read predicate in this file (every read matches on at least one of those three) — a "reset all people"
   // (unassignFaces -> handlePersonCleanup -> deleteUnreferencedIdentities) degrades a row to exactly this
-  // shape: the person is gone (personId SET NULL), it was never space-scoped (spacePersonId already NULL),
+  // shape: the person is gone (personGroupId SET NULL), it was never space-scoped (spacePersonId already NULL),
   // and its identity became unreferenced and was GC'd (identityId SET NULL). Called from
   // PersonService.handleQueueRecognizeFaces, after deleteUnreferencedIdentities — the identity GC is what
   // nulls the row's last remaining key, so calling this any earlier in that flow would miss exactly the rows
@@ -559,7 +571,7 @@ export class FacePersonVerdictRepository {
           eb
             .selectFrom('face_person_verdict')
             .select('id')
-            .where('personId', 'is', null)
+            .where('personGroupId', 'is', null)
             .where('spacePersonId', 'is', null)
             .where('identityId', 'is', null)
             .limit(BULK_CHUNK_SIZE),
@@ -596,7 +608,7 @@ export class FacePersonVerdictRepository {
     return removed;
   }
 
-  // H6: chunked at BULK_CHUNK_SIZE, matching every other bulk face path in this file. face-verdict.service.ts
+  // H6: chunked at BULK_CHUNK_SIZE, matching every other bulk face path in this file. face-assignment.service.ts
   // calls this for every flagged face in a scan; minFaces is admin-settable, so a full-library scan can pass
   // every flagged face in the instance — one id is one bind parameter, so an unchunked IN-list breaks at
   // Postgres's 65 535-parameter ceiling.
@@ -609,7 +621,7 @@ export class FacePersonVerdictRepository {
     for (let index = 0; index < assetFaceIds.length; index += BULK_CHUNK_SIZE) {
       const rows = await this.db
         .selectFrom('face_person_verdict')
-        .select(['assetFaceId', 'personId', 'spacePersonId', 'identityId'])
+        .select(['assetFaceId', 'personGroupId', 'spacePersonId', 'identityId'])
         .where('assetFaceId', 'in', assetFaceIds.slice(index, index + BULK_CHUNK_SIZE))
         .where('status', 'in', ['rejected', 'ignored'])
         .execute();
@@ -619,8 +631,8 @@ export class FacePersonVerdictRepository {
         if (row.identityId) {
           tokens.add(`identity:${row.identityId}`);
         }
-        if (row.personId) {
-          tokens.add(`person:${row.personId}`);
+        if (row.personGroupId) {
+          tokens.add(`person:${row.personGroupId}`);
         }
         if (row.spacePersonId) {
           tokens.add(`space-person:${row.spacePersonId}`);
@@ -635,7 +647,7 @@ export class FacePersonVerdictRepository {
     params: [DummyValue.UUID, { maxDistance: 0.5, suggestionMaxDistance: 0.8, page: 1, size: 10 }],
   })
   async getPendingForPerson(
-    personId: string,
+    personGroupId: string,
     opts: { maxDistance: number; suggestionMaxDistance: number; page: number; size: number },
   ) {
     // Read gate: feature disabled when suggestion band is empty
@@ -647,18 +659,18 @@ export class FacePersonVerdictRepository {
     // here for the negative-verdict anti-join below, rather than a correlated subquery per row.
     const scannable = await this.db
       .selectFrom('person')
-      .select(['person.id', 'person.identityId'])
-      .where('person.id', '=', personId)
-      .where('person.name', '!=', '')
+      .select(['person.personGroupId', personIdentityId().as('identityId')])
+      .where('person.personGroupId', '=', personGroupId)
+      .where(sql`BTRIM("person"."name")`, '<>', '')
       .where('person.isHidden', '=', false)
-      .where('person.type', '=', 'person')
+      .where((eb) => eb.not(personIsPet()))
       .executeTakeFirst();
     if (!scannable) {
       return { total: 0, items: [] };
     }
 
     // The count and items queries below are two separate round-trips with no wrapping transaction.
-    // A concurrent resolveAssignedFace between them can make total > items.length. This is an
+    // A concurrent drainPendingForFaces between them can make total > items.length. This is an
     // acceptable trade-off for a background review queue where stale counts cause no harm.
     // Slice 3: band + af/asset visibility gates + manual-link anti-join now come from the shared eligibility
     // predicate also used by claimPending — this must keep emitting the same SQL, apart from Slice 1's
@@ -669,16 +681,16 @@ export class FacePersonVerdictRepository {
           .selectFrom('face_person_verdict as fpv')
           .innerJoin('asset_face as af', 'af.id', 'fpv.assetFaceId')
           .innerJoin('asset', 'asset.id', 'af.assetId')
-          .where('fpv.personId', '=', personId)
+          .where('fpv.personGroupId', '=', personGroupId)
           .where('fpv.status', '=', 'pending'),
         opts,
       ),
       // D3 self-heal: a face a human has already said "not this person" about — matched identity-first (so
       // a rejection recorded in another scope sharing this person's identity is honoured here too), with a
-      // personId fallback for verdicts recorded before an identity existed.
+      // personGroupId fallback for verdicts recorded before an identity existed.
       (inner) =>
         inner.or([
-          inner('neg.personId', '=', personId),
+          inner('neg.personGroupId', '=', personGroupId),
           ...(scannable.identityId ? [inner('neg.identityId', '=', scannable.identityId)] : []),
         ]),
     );
@@ -686,6 +698,8 @@ export class FacePersonVerdictRepository {
     const totalRow = await base.select((eb) => eb.fn.countAll<string>().as('total')).executeTakeFirstOrThrow();
 
     const items = await base
+      .leftJoin('asset_face_video_frame', 'asset_face_video_frame.faceId', 'af.id')
+      .leftJoin('asset_video_trim', 'asset_video_trim.assetId', 'af.assetId')
       .select([
         'fpv.assetFaceId as assetFaceId',
         'fpv.distance as distance',
@@ -697,6 +711,9 @@ export class FacePersonVerdictRepository {
         'af.boundingBoxY1 as boundingBoxY1',
         'af.boundingBoxY2 as boundingBoxY2',
         'asset.fileCreatedAt as fileCreatedAt',
+        'asset_face_video_frame.timeSeconds as frameTimeSeconds',
+        'asset_video_trim.startTime as trimStart',
+        'asset_video_trim.endTime as trimEnd',
       ])
       .orderBy('fpv.distance', 'asc')
       .limit(opts.size)
@@ -762,6 +779,7 @@ export class FacePersonVerdictRepository {
                 correlateAssetId: 'asset.id',
                 correlateLibraryId: 'asset.libraryId',
                 scope: { spaceId },
+                albumTimelineGate: 'none',
               }),
             ),
           ),
@@ -780,6 +798,8 @@ export class FacePersonVerdictRepository {
     const totalRow = await base.select((eb) => eb.fn.countAll<string>().as('total')).executeTakeFirstOrThrow();
 
     const items = await base
+      .leftJoin('asset_face_video_frame', 'asset_face_video_frame.faceId', 'af.id')
+      .leftJoin('asset_video_trim', 'asset_video_trim.assetId', 'af.assetId')
       .select([
         'fpv.assetFaceId as assetFaceId',
         'fpv.distance as distance',
@@ -791,6 +811,9 @@ export class FacePersonVerdictRepository {
         'af.boundingBoxY1 as boundingBoxY1',
         'af.boundingBoxY2 as boundingBoxY2',
         'asset.fileCreatedAt as fileCreatedAt',
+        'asset_face_video_frame.timeSeconds as frameTimeSeconds',
+        'asset_video_trim.startTime as trimStart',
+        'asset_video_trim.endTime as trimEnd',
       ])
       .orderBy('fpv.distance', 'asc')
       .limit(opts.size)
@@ -847,6 +870,7 @@ export class FacePersonVerdictRepository {
                 correlateAssetId: 'asset.id',
                 correlateLibraryId: 'asset.libraryId',
                 scope: { spaceId },
+                albumTimelineGate: 'none',
               }),
             ),
           ),
@@ -888,10 +912,153 @@ export class FacePersonVerdictRepository {
             correlateAssetId: 'asset.id',
             correlateLibraryId: 'asset.libraryId',
             scope: { spaceId },
+            albumTimelineGate: 'none',
           }),
         ),
       )
       .executeTakeFirst();
     return row !== undefined;
+  }
+
+  /**
+  "May an editor assign this face in this space?" — `isFaceReachableInSpace` plus the
+  hidden-person exclusion (spec §6.1).
+  
+  The exclusion is here, not at the call site, so the read (§6.1) and the write (§6.3)
+  cannot disagree: an editor must never be able to attach a face the list would not show
+  them by guessing its id (F-8/F-9).
+  
+  Scoped to the OWNER's `person.isHidden`. A space person's own `isHidden` is a separate
+  concern handled by the read's projection filter.
+  */
+  @GenerateSql({ params: [DummyValue.UUID, DummyValue.UUID] })
+  async isFaceAssignableInSpace(spaceId: string, assetFaceId: string): Promise<boolean> {
+    const row = await this.db
+      .selectFrom('asset_face')
+      .innerJoin('asset', 'asset.id', 'asset_face.assetId')
+      .leftJoin('person', 'person.personGroupId', 'asset_face.personGroupId')
+      .select('asset_face.id')
+      .where('asset_face.id', '=', assetFaceId)
+      .where('asset_face.deletedAt', 'is', null)
+      .where('asset_face.isVisible', 'is', true)
+      .where('asset.deletedAt', 'is', null)
+      .where('asset.isOffline', 'is', false)
+      .where((eb) => reviewableAssetVisibility(eb))
+      .where((eb) => eb.or([eb('person.personGroupId', 'is', null), eb('person.isHidden', '=', false)]))
+      .where((eb) =>
+        eb.or(
+          spaceAssetPathBranches(eb as unknown as ExpressionBuilder<DB, keyof DB>, {
+            correlateAssetId: 'asset.id',
+            correlateLibraryId: 'asset.libraryId',
+            scope: { spaceId },
+            // 'none', exactly as `isFaceReachableInSpace` above: whether a face may be assigned
+            // must not depend on a timeline display toggle.
+            albumTimelineGate: 'none',
+          }),
+        ),
+      )
+      .executeTakeFirst();
+    return row !== undefined;
+  }
+
+  /**
+  §6.3.1: the face's own `personGroupId`, plus — when it is set — that OWNER `person`'s
+  `identityId`. This is the pair `attachFaceToSpacePerson` needs to decide whether the face
+  already belongs to one of the owner's own people, and if so, whether that person's identity
+  already matches the space person being attached to (row 2) or differs (row 3, where the
+  identity write must be skipped).
+  
+  Also carries `assetOwnerId` — the asset (not the space role) that §6.7's owner-self
+  attribution rule keys off. Piggybacking it here avoids a second round-trip in the same
+  attach/detach transaction that already calls this method.
+  
+  `ownerPersonName` is that owner person's name, which `linkFaceToSpacePerson` compares against
+  an identity-less space person's name to decide whether they are the same human (§6.3.1).
+  
+  Also carries `ownerIsSpaceMember` — whether the asset owner is a member of `spaceId`. Only
+  then may a space edit propagate into the owner's own people layer (§3, §6.3.1): an owner who
+  never joined the space, e.g. one reached through a linked album, keeps their library untouched
+  and the edit stays in the space's projection. Same owner-is-member rule as #992's
+  `checkSpaceEditAccess`.
+  
+  Never throws for a missing face: callers reach this only after `isFaceAssignableInSpace`
+  has already confirmed the face exists, but a null-safe read here costs nothing and avoids a
+  second implicit contract on call order.
+  */
+  @GenerateSql({ params: [DummyValue.UUID, DummyValue.UUID] })
+  async getFaceOwnerLink(
+    spaceId: string,
+    assetFaceId: string,
+    db: Kysely<DB> | Transaction<DB> = this.db,
+  ): Promise<
+    | {
+        personGroupId: string | null;
+        identityId: string | null;
+        ownerPersonName: string | null;
+        assetOwnerId: string;
+        ownerIsSpaceMember: boolean;
+      }
+    | undefined
+  > {
+    return db
+      .selectFrom('asset_face')
+      .innerJoin('asset', 'asset.id', 'asset_face.assetId')
+      .leftJoin('person', 'person.personGroupId', 'asset_face.personGroupId')
+      .select((eb) => [
+        'asset_face.personGroupId as personGroupId',
+        personIdentityId().as('identityId'),
+        'person.name as ownerPersonName',
+        'asset.ownerId as assetOwnerId',
+        eb
+          .exists(
+            eb
+              .selectFrom('shared_space_member')
+              .select('shared_space_member.userId')
+              .where('shared_space_member.spaceId', '=', spaceId)
+              .whereRef('shared_space_member.userId', '=', 'asset.ownerId'),
+          )
+          .$castTo<boolean>()
+          .as('ownerIsSpaceMember'),
+      ])
+      .where('asset_face.id', '=', assetFaceId)
+      .executeTakeFirst();
+  }
+
+  /**
+  F-37: serializes concurrent `attachFaceToSpacePerson` calls that target the SAME face.
+  `shared_space_person_face`'s primary key is `(personId, assetFaceId)`, not `assetFaceId`
+  alone, so nothing at the schema level stops two different target space people from each
+  inserting their own row for the same face if their transactions interleave. Taking this lock
+  as the FIRST statement in the attach transaction forces a second concurrent attach on the
+  same face to wait for the first to commit, then see its result (via the reassign read) rather
+  than race past it — the loser becomes an ordinary sequential reassign, never a duplicate row.
+  */
+  @GenerateSql({ params: [DummyValue.UUID] })
+  async lockFaceForAssignment(assetFaceId: string, db: Kysely<DB> | Transaction<DB> = this.db): Promise<void> {
+    await db.selectFrom('asset_face').select('id').where('id', '=', assetFaceId).forUpdate().executeTakeFirst();
+  }
+
+  /**
+  Spec §6.6: who drew this box by hand, if anyone. NEVER `sourceType` — `PersonService.createFace`
+  already writes `SourceType.Manual` for an OWNER-drawn box too, so `sourceType` cannot tell the
+  two apart. `undefined` means the face row does not exist; `null` means it exists but was not
+  editor-drawn (a detection, or an existing row from before this column existed).
+  */
+  async getFaceCreatedBy(
+    assetFaceId: string,
+    db: Kysely<DB> | Transaction<DB> = this.db,
+  ): Promise<string | null | undefined> {
+    const row = await db
+      .selectFrom('asset_face')
+      .leftJoin('asset_face_creator', 'asset_face_creator.assetFaceId', 'asset_face.id')
+      .select('asset_face_creator.userId')
+      .where('asset_face.id', '=', assetFaceId)
+      .executeTakeFirst();
+    return row && row.userId;
+  }
+
+  /** Spec §6.5: records that `userId` drew this box by hand (see `getFaceCreatedBy`). */
+  async addFaceCreator(assetFaceId: string, userId: string, db: Kysely<DB> | Transaction<DB> = this.db): Promise<void> {
+    await db.insertInto('asset_face_creator').values({ assetFaceId, userId }).execute();
   }
 }

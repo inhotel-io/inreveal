@@ -1,6 +1,6 @@
 import { LoginResponseDto, SharedSpaceRole } from '@immich/sdk';
-import { createUserDto } from 'src/fixtures';
-import { app, utils } from 'src/utils';
+import { createUserDto } from 'src/fixtures.js';
+import { app, utils } from 'src/utils.js';
 import request from 'supertest';
 import { beforeEach, describe, expect, it } from 'vitest';
 
@@ -79,7 +79,10 @@ const createSpaceProfile = async (db: Db, spaceId: string, name: string, identit
 };
 
 const personIdentity = async (db: Db, personId: string): Promise<string> => {
-  const { rows } = await db.query(`SELECT "identityId" FROM "person" WHERE id = $1`, [personId]);
+  const { rows } = await db.query(
+    `SELECT "identityId" FROM "person" LEFT JOIN "person_identity" USING ("personGroupId") WHERE "personGroupId" = $1`,
+    [personId],
+  );
   return rows[0].identityId as string;
 };
 
@@ -129,8 +132,8 @@ describe('merge un-editable-space collapse over HTTP (#733 follow-up, toggle-gov
       utils.createAsset(actor.accessToken),
     ]);
     await Promise.all([
-      utils.createFace({ assetId: assetA.id, personId: personA.id }),
-      utils.createFace({ assetId: assetB.id, personId: personB.id }),
+      utils.createFace({ assetId: assetA.id, personGroupId: personA.id }),
+      utils.createFace({ assetId: assetB.id, personGroupId: personB.id }),
     ]);
     const identityT = await personIdentity(db, personA.id);
     const identityS = await personIdentity(db, personB.id);
@@ -143,7 +146,7 @@ describe('merge un-editable-space collapse over HTTP (#733 follow-up, toggle-gov
   const setupScoped = async () => {
     const personA = await utils.createPerson(actor.accessToken, { name: 'Own A' });
     const assetA = await utils.createAsset(actor.accessToken);
-    await utils.createFace({ assetId: assetA.id, personId: personA.id });
+    await utils.createFace({ assetId: assetA.id, personGroupId: personA.id });
     const identityT = await personIdentity(db, personA.id);
 
     const editorSpace = await utils.createSpace(stranger.accessToken, { name: 'Editor Source Space' });

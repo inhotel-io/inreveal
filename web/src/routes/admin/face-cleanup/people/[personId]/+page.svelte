@@ -1,10 +1,15 @@
 <script lang="ts">
-  import { goto } from '$app/navigation';
-  import AdminPageLayout from '$lib/components/layouts/AdminPageLayout.svelte';
-  import InfiniteScrollSentinel from '$lib/components/shared-components/infinite-scroll-sentinel.svelte';
-  import { Route } from '$lib/route';
-  import { handleError } from '$lib/utils/handle-error';
-  import { getAdminFaceThumbnailUrl } from '$lib/utils/people-utils';
+  import FaceActionsHelpModal from '#lib/components/face-cleanup/FaceActionsHelpModal.svelte';
+  import FacePhotoModal from '#lib/components/face-cleanup/FacePhotoModal.svelte';
+  import FaceReviewDock from '#lib/components/face-cleanup/FaceReviewDock.svelte';
+  import FaceTileOverlay from '#lib/components/face-cleanup/FaceTileOverlay.svelte';
+  import type { FaceActionId } from '#lib/components/face-cleanup/face-actions.ts';
+  import type { FacePhotoFace } from '#lib/components/face-cleanup/face-photo.ts';
+  import AdminPageLayout from '#lib/components/layouts/AdminPageLayout.svelte';
+  import InfiniteScrollSentinel from '#lib/components/shared-components/infinite-scroll-sentinel.svelte';
+  import { Route } from '#lib/route.ts';
+  import { handleError } from '#lib/utils/handle-error.ts';
+  import { getAdminFaceThumbnailUrl } from '#lib/utils/people-utils.ts';
   import {
     getFaceRepairClusterFaces,
     getFaceRepairPersonMetadata,
@@ -17,16 +22,14 @@
   import { mdiArrowLeft, mdiArrowRight, mdiClose, mdiInformationOutline } from '@mdi/js';
   import { onMount } from 'svelte';
   import { t } from 'svelte-i18n';
-  import FaceActionsHelpModal from '$lib/components/face-cleanup/FaceActionsHelpModal.svelte';
-  import FaceReviewDock from '$lib/components/face-cleanup/FaceReviewDock.svelte';
-  import type { FaceActionId } from '$lib/components/face-cleanup/face-actions';
-  import { faceCleanupBreadcrumbs, manualCrumb } from '../../breadcrumbs';
+  import { goto } from '$app/navigation';
   import PersonPicker from '../../[personId]/PersonPicker.svelte';
+  import { faceCleanupBreadcrumbs, manualCrumb } from '../../breadcrumbs';
   import type { PageData } from './$types';
   import {
-    createManualReviewModel,
     MANUAL_STATE_COLOR,
     MANUAL_STATE_ICON,
+    createManualReviewModel,
     type ManualFaceState,
   } from './manual-review.svelte';
 
@@ -203,6 +206,19 @@
 
   const handleTileClick = (assetFaceId: string, event: MouseEvent) => {
     vm.toggle(assetFaceId, event.shiftKey);
+  };
+
+  // #1061: opens the source photo behind a face crop. Same helper as the guided page — see its comment for
+  // why `faces` is the array the magnifier was clicked from rather than some cluster-wide list.
+  // Selection is handed in so the admin can stage a face without closing the lightbox — manual has one grid
+  // and no destination gate, so there is no `canSelect` here.
+  const openPhoto = (faces: FacePhotoFace[], index: number) => {
+    void modalManager.show(FacePhotoModal, {
+      faces,
+      index,
+      isSelected: (assetFaceId: string) => vm.isSelected(assetFaceId),
+      onToggleSelect: (assetFaceId: string) => vm.toggle(assetFaceId),
+    });
   };
 
   // ---- Bulk actions (slice 9) ----
@@ -566,53 +582,58 @@
           class="grid grid-cols-4 gap-2.5 bg-gray-50 p-4 sm:grid-cols-6 lg:grid-cols-8 dark:bg-gray-800/50"
           data-testid="manual-review-face-grid"
         >
-          {#each vm.faces as face (face.assetFaceId)}
-            {@const selected = vm.isSelected(face.assetFaceId)}
-            {@const state = vm.stateOf(face.assetFaceId)}
-            <button
-              type="button"
-              class={[
-                'relative aspect-square overflow-hidden rounded-xl border-2 transition-all',
-                selected ? 'border-primary' : 'border-transparent',
-              ].join(' ')}
-              style={selected ? 'box-shadow: 0 0 0 3px rgba(79,70,229,0.32);' : ''}
-              onclick={(event) => handleTileClick(face.assetFaceId, event)}
-              data-testid="face-tile"
-              data-faceid={face.assetFaceId}
-              data-state={state}
-              data-selected={selected}
-            >
-              <img
-                src={faceThumbnailUrl(face.assetFaceId)}
-                alt=""
-                class="size-full object-cover"
-                style={state === 'detach' ? 'filter: grayscale(1) opacity(0.55);' : ''}
-                loading="lazy"
-              />
-              {#if selected}
-                <div class="absolute inset-0 bg-primary/15"></div>
-              {/if}
-              <!-- The visual inversion (§6.4): `keep` (the default) renders NEITHER the badge nor the ribbon
-                   below — it is signalled by absence, not a 7th colour swatch. Every other state reuses
-                   guided's exact STATE_COLOR/STATE_ICON tokens via MANUAL_STATE_COLOR/MANUAL_STATE_ICON, so
-                   one glyph means one thing across both pages. -->
-              {#if state !== 'keep'}
-                {@const nonKeepState = state as Exclude<ManualFaceState, 'keep'>}
-                <div
-                  class="absolute top-1.5 left-1.5 flex size-5 items-center justify-center rounded-md border-2 border-white shadow-sm"
-                  style="background: {MANUAL_STATE_COLOR[nonKeepState]}"
-                  data-state-icon={state}
-                >
-                  <Icon icon={MANUAL_STATE_ICON[nonKeepState]} size="11" color="white" />
-                </div>
-                <div
-                  class="absolute inset-x-0 bottom-0 p-1 text-center text-[9.5px] font-bold text-white"
-                  style="background: {MANUAL_STATE_COLOR[nonKeepState]}"
-                >
-                  {ribbonLabel(face.assetFaceId, state)}
-                </div>
-              {/if}
-            </button>
+          {#each vm.faces as face, tileIndex (face.assetFaceId)}
+            {const selected = $derived(vm.isSelected(face.assetFaceId))}
+            {const state = $derived(vm.stateOf(face.assetFaceId))}
+            <div class="relative aspect-square">
+              <button
+                type="button"
+                class={[
+                  'absolute inset-0 overflow-hidden rounded-xl border-2 transition-all',
+                  selected ? 'border-primary' : 'border-transparent',
+                ].join(' ')}
+                style={selected ? 'box-shadow: 0 0 0 3px rgba(79,70,229,0.32);' : ''}
+                onclick={(event) => handleTileClick(face.assetFaceId, event)}
+                data-testid="face-tile"
+                data-faceid={face.assetFaceId}
+                data-state={state}
+                data-selected={selected}
+              >
+                <img
+                  src={faceThumbnailUrl(face.assetFaceId)}
+                  alt=""
+                  class="size-full object-cover"
+                  style={state === 'detach' ? 'filter: grayscale(1) opacity(0.55);' : ''}
+                  loading="lazy"
+                />
+                {#if selected}
+                  <div class="absolute inset-0 bg-primary/15"></div>
+                {/if}
+                <!-- The visual inversion (§6.4): `keep` (the default) renders NEITHER the badge nor the ribbon
+                     below — it is signalled by absence, not a 7th colour swatch. Every other state reuses
+                     guided's exact STATE_COLOR/STATE_ICON tokens via MANUAL_STATE_COLOR/MANUAL_STATE_ICON, so
+                     one glyph means one thing across both pages. -->
+                {#if state !== 'keep'}
+                  {const nonKeepState = $derived(state as Exclude<ManualFaceState, 'keep'>)}
+                  <div
+                    class="absolute top-1.5 left-1.5 flex size-5 items-center justify-center rounded-md border-2 border-white shadow-sm"
+                    style="background: {MANUAL_STATE_COLOR[nonKeepState]}"
+                    data-state-icon={state}
+                  >
+                    <Icon icon={MANUAL_STATE_ICON[nonKeepState]} size="11" color="white" />
+                  </div>
+                  <!-- Right-aligned and capped short of full width so it never overpaints the date pill
+                       (FaceTileOverlay, a sibling of this button) sitting in the bottom-left corner. -->
+                  <div
+                    class="absolute right-0 bottom-0 max-w-[70%] truncate rounded-tl-sm p-1 text-center text-[9.5px] font-bold text-white"
+                    style="background: {MANUAL_STATE_COLOR[nonKeepState]}"
+                  >
+                    {ribbonLabel(face.assetFaceId, state)}
+                  </div>
+                {/if}
+              </button>
+              <FaceTileOverlay localDateTime={face.localDateTime} onOpen={() => openPhoto(vm.faces, tileIndex)} />
+            </div>
           {/each}
         </div>
 
@@ -652,7 +673,7 @@
         {#snippet summary()}
           <div class="flex flex-1 flex-wrap items-center gap-3.5" data-testid="manual-review-tally">
             {#each ['move', 'lock', 'unknown', 'detach'] as const as state (state)}
-              {@const count = vm.tally[state]}
+              {const count = $derived(vm.tally[state])}
               <span
                 class={[
                   'inline-flex items-center gap-1.5 rounded-full border border-gray-200 bg-white px-3 py-1 text-xs font-bold dark:border-gray-700 dark:bg-gray-800',
@@ -662,9 +683,9 @@
               >
                 <Icon icon={MANUAL_STATE_ICON[state]} size="13" color={MANUAL_STATE_COLOR[state]} />
                 <span>{count}</span>
-                <span class="font-normal text-gray-500 dark:text-gray-400"
-                  >{$t(`admin.face_cleanup_review_tally_${TALLY_KEY_SUFFIX[state]}`)}</span
-                >
+                <span class="font-normal text-gray-500 dark:text-gray-400">
+                  {$t(`admin.face_cleanup_review_tally_${TALLY_KEY_SUFFIX[state]}`)}
+                </span>
               </span>
             {/each}
           </div>

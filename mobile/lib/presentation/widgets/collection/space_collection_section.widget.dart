@@ -4,7 +4,7 @@ import 'package:immich_mobile/constants/collection.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/collection_target.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
-import 'package:immich_mobile/extensions/translate_extensions.dart';
+import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/presentation/widgets/images/thumbnail.widget.dart';
 import 'package:immich_mobile/providers/infrastructure/space_album.provider.dart';
 import 'package:immich_mobile/providers/shared_space.provider.dart';
@@ -68,7 +68,9 @@ class _SpaceCollectionSectionState extends ConsumerState<SpaceCollectionSection>
   bool _emitted = false;
 
   void _emit(CollectionTarget target) {
-    if (_emitted || widget.isBusy) return;
+    if (_emitted || widget.isBusy) {
+      return;
+    }
     _emitted = true;
     widget.onTargetSelected(target);
   }
@@ -94,7 +96,9 @@ class _SpaceCollectionSectionState extends ConsumerState<SpaceCollectionSection>
     final spaces = spacesAsync.valueOrNull;
     // Offline or still loading: the album half of the picker still works, so stay out of
     // the way rather than surfacing an error into someone else's sheet.
-    if (spaces == null) return const SizedBox.shrink();
+    if (spaces == null) {
+      return const SizedBox.shrink();
+    }
 
     final query = widget.searchQuery.trim().toLowerCase();
     final writable =
@@ -107,18 +111,17 @@ class _SpaceCollectionSectionState extends ConsumerState<SpaceCollectionSection>
             )
             .toList()
           ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-    if (writable.isEmpty) return const SizedBox.shrink();
+    if (writable.isEmpty) {
+      return const SizedBox.shrink();
+    }
 
     final String? notice;
     if (selectionHasNonOwned(selection, userId)) {
-      notice = 'spaces_hidden_non_owned_selection'.t(context: context);
+      notice = context.t.spaces_hidden_non_owned_selection;
     } else if (selectionHasLocked(selection)) {
-      notice = 'spaces_hidden_non_owned_selection'.t(context: context);
+      notice = context.t.spaces_hidden_non_owned_selection;
     } else if (selectionExceedsSpaceCap(selection)) {
-      notice = 'spaces_hidden_too_many_assets'.t(
-        context: context,
-        args: {'count': kMaxSpaceAssetsPerRequest.toString()},
-      );
+      notice = context.t.spaces_hidden_too_many_assets(count: kMaxSpaceAssetsPerRequest);
     } else {
       notice = null;
     }
@@ -130,7 +133,7 @@ class _SpaceCollectionSectionState extends ConsumerState<SpaceCollectionSection>
         Padding(
           key: const Key('space-collection-header'),
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-          child: Text('spaces'.t(context: context), style: context.textTheme.labelLarge),
+          child: Text(context.t.spaces, style: context.textTheme.labelLarge),
         ),
         if (notice != null)
           Padding(
@@ -152,10 +155,10 @@ class _SpaceCollectionSectionState extends ConsumerState<SpaceCollectionSection>
   }
 
   List<Widget> _rowsFor(SharedSpaceResponseDto space) {
-    // albumCount is Optional<num?> and is the ONLY way to know a row is expandable without
+    // albumCount is Optional<int?> and is the ONLY way to know a row is expandable without
     // subscribing to its Drift stream. An absent count reads as 0 -- a plain row, which
     // still reaches the pool.
-    final albumCount = (space.albumCount.orElse(null) ?? 0).toInt();
+    final albumCount = space.albumCount.orElse(null) ?? 0;
     final expandable = albumCount > 0;
     final expanded = _expandedSpaceId == space.id;
 
@@ -198,7 +201,7 @@ class _SpaceCollectionSectionState extends ConsumerState<SpaceCollectionSection>
         key: Key('space-pool-child-${space.id}'),
         contentPadding: const EdgeInsets.only(left: 48, right: 16),
         leading: const Icon(Icons.workspaces_outline),
-        title: Text('add_to_space'.t(context: context)),
+        title: Text(context.t.add_to_space),
         enabled: !widget.isBusy,
         onTap: widget.isBusy ? null : () => _emit(SpacePoolTarget(space)),
       ),
@@ -208,7 +211,7 @@ class _SpaceCollectionSectionState extends ConsumerState<SpaceCollectionSection>
         Padding(
           key: Key('space-albums-empty-${space.id}'),
           padding: const EdgeInsets.only(left: 48, right: 16, bottom: 8),
-          child: Text('no_albums_in_space_yet'.t(context: context), style: context.textTheme.bodySmall),
+          child: Text(context.t.no_albums_in_space_yet, style: context.textTheme.bodySmall),
         )
       else
         for (final album in albums)

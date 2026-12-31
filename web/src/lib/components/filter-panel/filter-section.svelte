@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { mediaQueryManager } from '$lib/stores/media-query-manager.svelte';
+  import { mediaQueryManager } from '#lib/stores/media-query-manager.svelte.ts';
   import { Icon } from '@immich/ui';
   import { mdiChevronDown } from '@mdi/js';
   import type { Snippet } from 'svelte';
@@ -59,9 +59,11 @@
 
 <style>
   .filter-section-content {
-    transition: opacity 0.2s ease 150ms;
+    transition: opacity 0.2s ease;
   }
+  /* Delayed on the way in only: a quick refetch never dims, a slow one still says it is working. */
   .filter-section-content.refetching {
-    opacity: 0.5;
+    opacity: 0.6;
+    transition-delay: 500ms;
   }
 </style>

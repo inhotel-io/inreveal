@@ -1,13 +1,14 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { AssetFace } from 'src/database';
-import { OnJob } from 'src/decorators';
-import { FaceRepairResolveRequest, FaceRepairResolveResponse, FaceRepairScanParams } from 'src/dtos/face-repair.dto';
-import { JobName, JobStatus, QueueName } from 'src/enum';
-import { RepairScanPerson, RepairScanRow, ScanInProgressError } from 'src/repositories/face-repair-scan.repository';
-import { OwnerPersonRow, PersonMetadataRow } from 'src/repositories/face-repair.repository';
-import { BaseService } from 'src/services/base.service';
-import { RepairReport, summarizeRepairPlan } from 'src/services/face-repair.summary';
-import { JobOf } from 'src/types';
+import { AssetFace } from 'src/database.js';
+import { OnJob } from 'src/decorators.js';
+import { FaceRepairResolveRequest, FaceRepairResolveResponse, FaceRepairScanParams } from 'src/dtos/face-repair.dto.js';
+import { CacheControl, JobName, JobStatus, QueueName } from 'src/enum.js';
+import { trimPersonDisplayName } from 'src/gallery/utils/person-display-name.js';
+import { RepairScanPerson, RepairScanRow, ScanInProgressError } from 'src/repositories/face-repair-scan.repository.js';
+import { OwnerPersonRow, PersonMetadataRow } from 'src/repositories/face-repair.repository.js';
+import { BaseService } from 'src/services/base.service.js';
+import { RepairReport, summarizeRepairPlan } from 'src/services/face-repair.summary.js';
+import type { JobOf } from 'src/types.js';
 import {
   FlagParams,
   ReattributionTally,
@@ -18,9 +19,11 @@ import {
   findOverlappingIds,
   findUnresolvableIds,
   tallyReattribution,
-} from 'src/utils/face-repair';
-import { ImmichMediaResponse } from 'src/utils/file';
-import { spaceVisibleAssetVisibilities } from 'src/utils/shared-space-album-scope';
+} from 'src/utils/face-repair.js';
+import { FaceWithPhotoContext } from 'src/utils/face-review.js';
+import { ImmichMediaResponse } from 'src/utils/file.js';
+import { mimeTypes } from 'src/utils/mime-types.js';
+import { spaceVisibleAssetVisibilities } from 'src/utils/shared-space-album-scope.js';
 
 export interface ReattributionCandidate extends ReattributionTally {
   assetFaceId: string;
@@ -46,7 +49,7 @@ export interface RepairPlan {
   reviewOnlyFaces: (FlaggedFace & { reason: ReviewOnlyReason })[];
   reviewOnlyPersonIds: string[];
   unAttributableFaces: { assetFaceId: string; currentPersonId: string }[];
-  perPerson: { personId: string; eligible: number; flagged: number; flaggedFraction: number }[];
+  perPerson: { personGroupId: string; eligible: number; flagged: number; flaggedFraction: number }[];
 }
 
 // Stable reason codes carried alongside a resolve's 400 message, for the failures an admin can genuinely hit
@@ -99,7 +102,7 @@ const STALE_SCAN_TIMEOUT_MS = 30 * 60 * 1000;
 export interface RunRepairOptions {
   dryRun?: boolean;
   ownerId?: string;
-  personId?: string;
+  personGroupId?: string;
   maxDistance?: number;
   minFaces?: number;
   voteWindow?: number;
@@ -126,26 +129,26 @@ export interface RunRepairResult {
   executed?: RepairExecution;
 }
 
-export { RepairReport } from 'src/services/face-repair.summary';
+export type { RepairReport } from 'src/services/face-repair.summary.js';
 
 @Injectable()
 export class FaceRepairService extends BaseService {
-  // Delegates to the shared FaceVerdictService (Slice 3 extraction) — the suggestion engine's scan handlers
-  // consult the SAME method via `this.faceVerdictService`, so a face a user confirmed or rejected is never
-  // re-proposed to an admin, and vice versa. See FaceVerdictService.buildVerdictMaps for the implementation.
+  // Delegates to the shared FaceAssignmentService, which the suggestion engine's scan handlers consult too
+  // (getSettledFaceIds), so a face a user confirmed or rejected is never re-proposed to an admin, and vice versa.
   private buildVerdictMaps(scope: {
     assetFaceIds: string[];
-    personIds: string[];
+    personGroupIds: string[];
     suspectedOwnerIds: string[];
   }): Promise<VerdictMaps> {
-    return this.faceVerdictService.buildVerdictMaps(scope);
+    const { personGroupIds, ...rest } = scope;
+    return this.faceAssignmentService.buildVerdictMaps({ ...rest, personIds: personGroupIds });
   }
 
   async buildRepairPlan(
     options: {
       ownerId?: string;
-      personId?: string;
-      personIds?: string[];
+      personGroupId?: string;
+      personGroupIds?: string[];
       approvedPersonIds?: string[];
       maxDistance: number;
       voteWindow: number;
@@ -195,7 +198,7 @@ export class FaceRepairService extends BaseService {
     const flaggedPersonIds = flaggedByPerson.keys().toArray();
     const verdictMaps = await this.buildVerdictMaps({
       assetFaceIds: flaggedFaceIds,
-      personIds: flaggedPersonIds,
+      personGroupIds: flaggedPersonIds,
       suspectedOwnerIds: flaggedByPerson
         .values()
         .toArray()
@@ -205,24 +208,24 @@ export class FaceRepairService extends BaseService {
     applyVerdictFilters(flaggedByPerson, verdictMaps);
 
     const reviewOnlyPersonIds = new Set<string>();
-    for (const [personId, eligible] of eligibleByPerson) {
-      const flagged = flaggedByPerson.get(personId)?.length ?? 0;
+    for (const [personGroupId, eligible] of eligibleByPerson) {
+      const flagged = flaggedByPerson.get(personGroupId)?.length ?? 0;
       if (eligible > 0 && flagged / eligible > options.maxFlaggedFraction) {
-        reviewOnlyPersonIds.add(personId);
+        reviewOnlyPersonIds.add(personGroupId);
       }
     }
 
     const approved = new Set(options.approvedPersonIds);
     const toRepair: FlaggedFace[] = [];
     const reviewOnlyFaces: (FlaggedFace & { reason: ReviewOnlyReason })[] = [];
-    for (const [personId, faces] of flaggedByPerson) {
-      if (approved.has(personId)) {
+    for (const [personGroupId, faces] of flaggedByPerson) {
+      if (approved.has(personGroupId)) {
         for (const face of faces) {
           toRepair.push(face); // approved: exempt from over-cap AND bad-target
         }
         continue;
       }
-      if (reviewOnlyPersonIds.has(personId)) {
+      if (reviewOnlyPersonIds.has(personGroupId)) {
         for (const face of faces) {
           reviewOnlyFaces.push({ ...face, reason: 'over-cap' });
         }
@@ -237,9 +240,9 @@ export class FaceRepairService extends BaseService {
       }
     }
 
-    const perPerson = [...eligibleByPerson].map(([personId, eligible]) => {
-      const flagged = flaggedByPerson.get(personId)?.length ?? 0;
-      return { personId, eligible, flagged, flaggedFraction: eligible > 0 ? flagged / eligible : 0 };
+    const perPerson = [...eligibleByPerson].map(([personGroupId, eligible]) => {
+      const flagged = flaggedByPerson.get(personGroupId)?.length ?? 0;
+      return { personGroupId, eligible, flagged, flaggedFraction: eligible > 0 ? flagged / eligible : 0 };
     });
 
     return { toRepair, reviewOnlyFaces, reviewOnlyPersonIds: [...reviewOnlyPersonIds], unAttributableFaces, perPerson };
@@ -273,7 +276,7 @@ export class FaceRepairService extends BaseService {
     const ownerOf = new Map<string, string | undefined>();
     const resolveOwner = async (id: string): Promise<string | undefined> => {
       if (!ownerOf.has(id)) {
-        const person = await this.personRepository.getById(id);
+        const person = await this.personRepository.getByGroupIdOnly(id);
         ownerOf.set(id, person?.ownerId);
       }
       return ownerOf.get(id);
@@ -295,35 +298,15 @@ export class FaceRepairService extends BaseService {
         continue;
       }
 
-      // Wrap the re-attribution and its identity relink in one transaction (A1). Without this a crash between
-      // the two writes leaves a face on `to` still carrying `from`'s identity, which a later FaceIdentityBackfill
-      // can resolve back to `from` and silently revert the approved move. One transaction makes the pair atomic.
-      // Slice 9 (D14): the pending-queue drain for these faces is IN the same transaction — a moved face that
-      // rolls back must not leave its suggestion queue row drained (and vice versa: a committed move must never
-      // leave a stale pending row behind for a face that just left `from`).
-      const movedIds = await this.databaseRepository.transaction(async (trx) => {
-        const ids = await this.faceRepairRepository.reattributeFaces(from, to, faceIds, trx);
-        if (ids.length > 0) {
-          const identity = await this.faceIdentityRepository.ensurePersonIdentity(to, trx);
-          await this.faceIdentityRepository.replaceFaceIdentities(
-            // B2: the relink always happens — leaving the face on `to` while it still carries `from`'s
-            // identity is the torn state FaceIdentityBackfill resolves back to `from`. Only the STRENGTH
-            // is conditional: `manual` is the durable lock, `owner-person` is an ordinary placement that a
-            // later scan may still question.
-            { assetFaceIds: ids, identityId: identity.id, source: lock ? 'manual' : 'owner-person' },
-            trx,
-          );
-          await this.facePersonVerdictRepository.drainPendingForFaces(ids, trx);
-          // Slice 8 (F15): the move just stated a fact ("these faces ARE this person") that contradicts any
-          // durable rejected/ignored row for this SAME destination (e.g. an earlier decline against `to`,
-          // now overridden by this move). Scoped to `to` only — see clearNegativeForTarget.
-          await this.facePersonVerdictRepository.clearNegativeForTarget(
-            { personId: to, identityId: identity.id },
-            ids,
-            trx,
-          );
-        }
-        return ids;
+      // One atomic move (A1/D14): only faces still on `from` move. B2: the identity relink always happens; only
+      // its STRENGTH is conditional (`manual` is the durable lock, `owner-person` a placement a later scan may
+      // still question).
+      const movedIds = await this.faceAssignmentService.assignFaces({
+        personGroupId: to,
+        faceIds,
+        strength: lock ? 'manual' : 'owner-person',
+        from,
+        movableOnly: true,
       });
       skipped += faceIds.length - movedIds.length;
       if (movedIds.length === 0) {
@@ -341,7 +324,10 @@ export class FaceRepairService extends BaseService {
       // card keeps showing the crop of a face that just moved away (the very artifact this console fixes).
       if (repointedIds.length > 0) {
         await this.jobRepository.queueAll(
-          repointedIds.map((id) => ({ name: JobName.PersonGenerateThumbnail, data: { id } })),
+          repointedIds.map(({ ownerId, personGroupId }) => ({
+            name: JobName.PersonGenerateThumbnail,
+            data: { ownerId, personGroupId },
+          })),
         );
       }
     }
@@ -360,7 +346,7 @@ export class FaceRepairService extends BaseService {
 
     const planOptions = {
       ownerId: options.ownerId,
-      personId: options.personId,
+      personGroupId: options.personGroupId,
       maxDistance: options.maxDistance ?? recognition.maxDistance,
       minFaces: options.minFaces ?? recognition.minFaces,
       voteWindow: options.voteWindow ?? DEFAULT_VOTE_WINDOW,
@@ -384,8 +370,8 @@ export class FaceRepairService extends BaseService {
 
   async *findReattributionCandidates(options: {
     ownerId?: string;
-    personId?: string;
-    personIds?: string[];
+    personGroupId?: string;
+    personGroupIds?: string[];
     maxDistance: number;
     voteWindow: number;
   }): AsyncIterableIterator<ReattributionCandidate> {
@@ -396,8 +382,8 @@ export class FaceRepairService extends BaseService {
     for (;;) {
       const page = await this.faceRepairRepository.getEligibleFacePage({
         ownerId: options.ownerId,
-        personId: options.personId,
-        personIds: options.personIds,
+        personGroupId: options.personGroupId,
+        personGroupIds: options.personGroupIds,
         afterId,
         limit: SCAN_PAGE_SIZE,
       });
@@ -405,7 +391,7 @@ export class FaceRepairService extends BaseService {
         return;
       }
       const candidates = await mapWithConcurrency(page, SCAN_SEARCH_CONCURRENCY, async (face) => {
-        const matches = await this.searchRepository.searchFaces({
+        const matches = await this.faceSearchRepository.searchFaces({
           userIds: [face.ownerId],
           embedding: face.embedding,
           maxDistance: options.maxDistance,
@@ -416,11 +402,11 @@ export class FaceRepairService extends BaseService {
         // searchFaces includes the query face itself — drop it by id.
         const neighbors = matches
           .filter((match) => match.id !== face.assetFaceId)
-          .map((match) => ({ assetFaceId: match.id, personId: match.personId, distance: match.distance }));
+          .map((match) => ({ assetFaceId: match.id, personGroupId: match.personGroupId, distance: match.distance }));
         return {
           assetFaceId: face.assetFaceId,
-          currentPersonId: face.personId,
-          ...tallyReattribution(face.personId, neighbors),
+          currentPersonId: face.personGroupId,
+          ...tallyReattribution(face.personGroupId, neighbors),
         };
       });
       for (const candidate of candidates) {
@@ -456,6 +442,10 @@ export class FaceRepairService extends BaseService {
         | undefined;
 
       const ownerId = storedParams?.ownerId;
+      // Names from shared spaces are resolved only where the scan requester can see them. Older scans
+      // without a requester have no viewer (the nil UUID matches no membership) and therefore resolve
+      // local person.name only.
+      const viewerId = storedScan?.requestedBy ?? '00000000-0000-0000-0000-000000000000';
       const maxDistance = storedParams?.maxDistance ?? recognition.maxDistance;
       const minFaces = storedParams?.minFaces ?? recognition.minFaces;
       const voteWindow = storedParams?.voteWindow ?? DEFAULT_VOTE_WINDOW;
@@ -512,21 +502,21 @@ export class FaceRepairService extends BaseService {
       const enrichInput = plan.perPerson
         .filter((p) => p.flagged > 0)
         .map((p) => ({
-          personId: p.personId,
+          personGroupId: p.personGroupId,
           eligible: p.eligible,
           flagged: p.flagged,
           flaggedFraction: p.flaggedFraction,
-          suspectedOwnerIds: suspectedOwnersByPerson.get(p.personId) ?? [],
+          suspectedOwnerIds: suspectedOwnersByPerson.get(p.personGroupId) ?? [],
         }));
 
       // Step 7: enrich with person metadata
-      const enriched = await this.faceRepairScanRepository.enrichReportPersons(enrichInput);
+      const enriched = await this.faceRepairScanRepository.enrichReportPersons(enrichInput, viewerId);
 
       // Step 8: classify each flagged person and overwrite placeholder recommendation/reviewReasons
       for (const p of enriched) {
         const decision = classifyFlaggedPerson(
           {
-            personId: p.personId,
+            personGroupId: p.personGroupId,
             personName: p.personName,
             faceCount: p.faceCount,
             suspectedOwnerIds: p.suspectedOwners.map((o) => o.ownerPersonId),
@@ -545,7 +535,7 @@ export class FaceRepairService extends BaseService {
         scanId,
         allFlaggedFaces.map((f) => ({
           assetFaceId: f.assetFaceId,
-          personId: f.currentPersonId,
+          personGroupId: f.currentPersonId,
           suspectedOwnerId: f.suspectedOwnerId,
         })),
       );
@@ -604,7 +594,10 @@ export class FaceRepairService extends BaseService {
     };
   }
 
-  async getLatestScanStatus() {
+  async getLatestScanStatus(viewerId: string) {
+    // Self-heal on read as well: a scan whose worker vanished (container restart, flushed Redis) otherwise
+    // stays "running" until someone triggers a new scan, and the console disables Re-scan while it does (#1105).
+    await this.faceRepairScanRepository.failStaleScans(STALE_SCAN_TIMEOUT_MS);
     const scan = await this.faceRepairScanRepository.getLatestScan();
     if (!scan) {
       return null;
@@ -618,8 +611,22 @@ export class FaceRepairService extends BaseService {
     // order alone does NOT reproduce the drop, because withCurrentNames re-adds the fields unconditionally
     // whichever pass runs last — the spread, not the order, is the load-bearing piece). Pinned by
     // face-repair.scan.spec.ts ("carries the destination overlay through the live flagged-count recompute").
-    const withNames = await this.faceRepairScanRepository.withCurrentNames(scan);
-    return this.withLiveFlaggedCounts(withNames);
+    const withNames = await this.faceRepairScanRepository.withCurrentNames(scan, viewerId);
+    const live = await this.withLiveFlaggedCounts(withNames);
+
+    // Option M renamed the persisted/internal person key to `personGroupId` (the storage-layer name), but the
+    // DTO — and the web console — read `personId`, which under M IS the person_group id. Alias it back out
+    // here, at the boundary, exactly as the repositories do for face rows. Without this the console receives
+    // rows with no `personId` and cannot render or act on them.
+    //
+    // `tsc` cannot catch this: the controller returns `... as Promise<FaceRepairScanStatusDto | null>`, so the
+    // cast asserts a shape nothing verifies. Only an e2e that reads the rendered console sees it.
+    const persons = ((live.persons ?? []) as unknown as RepairScanPerson[]).map((person) => ({
+      ...person,
+      personId: person.personGroupId,
+    }));
+
+    return { ...live, persons } as typeof live;
   }
 
   // D12 (Slice 9): the persisted scan report's flagged counts are a point-in-time snapshot. A verdict
@@ -639,19 +646,19 @@ export class FaceRepairService extends BaseService {
       return scan;
     }
 
-    const personIds = persons.map((p) => p.personId);
-    const stored = await this.faceRepairScanRepository.getScanFlaggedFacesForPersons(scan.id, personIds);
+    const personGroupIds = persons.map((p) => p.personGroupId);
+    const stored = await this.faceRepairScanRepository.getScanFlaggedFacesForPersons(scan.id, personGroupIds);
     const verdictMaps = await this.buildVerdictMaps({
-      personIds,
+      personGroupIds,
       assetFaceIds: stored.map((face) => face.assetFaceId),
       suspectedOwnerIds: stored.map((face) => face.suspectedOwnerId),
     });
 
-    const byPerson = new Map<string, FlaggedFace[]>(personIds.map((id) => [id, []]));
+    const byPerson = new Map<string, FlaggedFace[]>(personGroupIds.map((id) => [id, []]));
     for (const face of stored) {
-      byPerson.get(face.personId)?.push({
+      byPerson.get(face.personGroupId)?.push({
         assetFaceId: face.assetFaceId,
-        currentPersonId: face.personId,
+        currentPersonId: face.personGroupId,
         suspectedOwnerId: face.suspectedOwnerId,
       });
     }
@@ -659,7 +666,7 @@ export class FaceRepairService extends BaseService {
 
     const refreshed = persons
       .map((p) => {
-        const surviving = byPerson.get(p.personId) ?? [];
+        const surviving = byPerson.get(p.personGroupId) ?? [];
         const countByOwner = new Map<string, number>();
         for (const face of surviving) {
           countByOwner.set(face.suspectedOwnerId, (countByOwner.get(face.suspectedOwnerId) ?? 0) + 1);
@@ -683,10 +690,10 @@ export class FaceRepairService extends BaseService {
   }
 
   getClusterFaces(
-    personId: string,
+    personGroupId: string,
     options: { excludeFaceIds: string[]; page: number; size: number },
-  ): Promise<{ faces: { assetFaceId: string }[]; total: number; hasMore: boolean }> {
-    return this.faceRepairRepository.getClusterFacePage(personId, {
+  ): Promise<{ faces: FaceWithPhotoContext[]; total: number; hasMore: boolean }> {
+    return this.faceRepairRepository.getClusterFacePage(personGroupId, {
       excludeFaceIds: options.excludeFaceIds,
       limit: options.size,
       offset: options.page * options.size,
@@ -694,41 +701,63 @@ export class FaceRepairService extends BaseService {
   }
 
   async getPersonFlaggedFaces(
-    personId: string,
-  ): Promise<{ personId: string; flaggedFaces: { assetFaceId: string; suspectedOwnerId: string }[] }> {
+    personGroupId: string,
+  ): Promise<{ personId: string; flaggedFaces: (FaceWithPhotoContext & { suspectedOwnerId: string })[] }> {
     const latest = await this.faceRepairScanRepository.getLatestScan();
     if (!latest) {
-      return { personId, flaggedFaces: [] };
+      return { personId: personGroupId, flaggedFaces: [] };
     }
-    const stored = await this.faceRepairScanRepository.getScanFlaggedFaces(latest.id, personId);
+    const stored = await this.faceRepairScanRepository.getScanFlaggedFaces(latest.id, personGroupId);
     const verdictMaps = await this.buildVerdictMaps({
-      personIds: [personId],
+      personGroupIds: [personGroupId],
       assetFaceIds: stored.map((s) => s.assetFaceId),
       suspectedOwnerIds: stored.map((s) => s.suspectedOwnerId),
     });
     const byPerson = new Map([
       [
-        personId,
+        personGroupId,
         stored.map((s) => ({
           assetFaceId: s.assetFaceId,
-          currentPersonId: personId,
+          currentPersonId: personGroupId,
           suspectedOwnerId: s.suspectedOwnerId,
         })),
       ],
     ]);
+
+    // FlaggedFace is shared with withLiveFlaggedCounts (the dashboard recompute), so the photo context does
+    // not go on it. Keep it in a side map keyed by face id and re-join after filtering — a face the verdict
+    // layer drops then contributes nothing, rather than leaking a context row for a face the admin will
+    // never see.
+    const contextByFace = new Map(
+      stored.map((s) => [
+        s.assetFaceId,
+        {
+          localDateTime: s.localDateTime,
+          boundingBoxX1: s.boundingBoxX1,
+          boundingBoxY1: s.boundingBoxY1,
+          boundingBoxX2: s.boundingBoxX2,
+          boundingBoxY2: s.boundingBoxY2,
+          imageWidth: s.imageWidth,
+          imageHeight: s.imageHeight,
+        },
+      ]),
+    );
+
     applyVerdictFilters(byPerson, verdictMaps);
-    const flaggedFaces = (byPerson.get(personId) ?? []).map((f) => ({
-      assetFaceId: f.assetFaceId,
-      suspectedOwnerId: f.suspectedOwnerId,
-    }));
-    return { personId, flaggedFaces };
+
+    // flatMap, not map: a survivor with no context row is dropped rather than emitted half-populated.
+    const flaggedFaces = (byPerson.get(personGroupId) ?? []).flatMap((f) => {
+      const context = contextByFace.get(f.assetFaceId);
+      return context ? { assetFaceId: f.assetFaceId, suspectedOwnerId: f.suspectedOwnerId, ...context } : [];
+    });
+    return { personId: personGroupId, flaggedFaces };
   }
 
   // Slice 3 (manual face review): the manual review page has no scan to derive personName/ownerId from, and
   // ownerId is what scopes the move-picker. Admin-gated at the controller; not owner-scoped here by design —
   // an admin must be able to look up any person, not just their own.
-  async getPersonMetadata(personId: string): Promise<PersonMetadataRow> {
-    const person = await this.faceRepairRepository.getPersonMetadata(personId);
+  async getPersonMetadata(personGroupId: string, viewerId: string): Promise<PersonMetadataRow> {
+    const person = await this.faceRepairRepository.getPersonMetadata(personGroupId, viewerId);
     if (!person) {
       throw new NotFoundException('Person not found');
     }
@@ -748,8 +777,8 @@ export class FaceRepairService extends BaseService {
     return { created };
   }
 
-  async listDeclines() {
-    const rows = await this.faceRepairDeclineRepository.listDeclines();
+  async listDeclines(viewerId: string) {
+    const rows = await this.faceRepairDeclineRepository.listDeclines(viewerId);
     return { declines: rows };
   }
 
@@ -767,8 +796,8 @@ export class FaceRepairService extends BaseService {
   // asking "why did this face disappear from my queue?".
   // Slice 11 (F23): unscoped (no owner/person filter), so this now paginates — see
   // FacePersonVerdictRepository.listNegativeVerdicts.
-  async listResolutions(opts: { page: number; size: number }) {
-    const { total, items } = await this.facePersonVerdictRepository.listNegativeVerdicts(opts);
+  async listResolutions(opts: { page: number; size: number }, viewerId: string) {
+    const { total, items } = await this.facePersonVerdictRepository.listNegativeVerdicts(opts, viewerId);
     return { total, resolutions: items };
   }
 
@@ -802,7 +831,7 @@ export class FaceRepairService extends BaseService {
   // on the same raw-snapshot membership check; Slice 6 wires `entireCluster` (server-enumerated whole-cluster
   // move, mutually exclusive with the per-face buckets) — the old `apply` endpoint has since been retired.
   async resolveFaces(input: FaceRepairResolveRequest, resolvedBy: string): Promise<FaceRepairResolveResponse> {
-    const { personId, moveToPerson, stay, lock, detach, unknown, entireCluster } = input;
+    const { personId: personGroupId, moveToPerson, stay, lock, detach, unknown, entireCluster } = input;
     const moveFaceIds = moveToPerson.flatMap((group) => group.faceIds);
 
     // E12/M13: entireCluster (server-enumerated whole-cluster move) is mutually exclusive with every per-face
@@ -862,7 +891,7 @@ export class FaceRepairService extends BaseService {
     // any client that bypasses the picker. Slice 6 (M13) extends the same guard to entireCluster's
     // destination — it is just another destination the reviewed cluster's faces get routed to.
     if (moveToPerson.length > 0 || entireCluster) {
-      const reviewedPerson = await this.personRepository.getById(personId);
+      const reviewedPerson = await this.personRepository.getByGroupIdOnly(personGroupId);
       if (!reviewedPerson) {
         throw new BadRequestException({
           message: 'Reviewed person not found',
@@ -874,7 +903,7 @@ export class FaceRepairService extends BaseService {
         destinationIds.add(entireCluster.destinationPersonId);
       }
       for (const destinationId of destinationIds) {
-        const destination = await this.personRepository.getById(destinationId);
+        const destination = await this.personRepository.getByGroupIdOnly(destinationId);
         if (!destination) {
           throw new BadRequestException({
             message: `Destination person ${destinationId} does not exist`,
@@ -890,7 +919,7 @@ export class FaceRepairService extends BaseService {
     // Read this person's stored flagged-face snapshot (per-face suspected owner) and apply the same
     // declined-since-scan filtering the review page uses (and the now-retired applyRepair used to).
     const stored = latest
-      ? await this.faceRepairScanRepository.getScanFlaggedFacesForPersons(latest.id, [personId])
+      ? await this.faceRepairScanRepository.getScanFlaggedFacesForPersons(latest.id, [personGroupId])
       : [];
     // Raw snapshot membership (E15/M14) — a face that was genuinely never flagged for this person has no
     // suspected owner and no keep/lock/detach meaning, and is rejected. This is intentionally NOT
@@ -900,22 +929,22 @@ export class FaceRepairService extends BaseService {
     const flaggedIds = new Set(stored.map((face) => face.assetFaceId));
     const snapshotOwnerByFace = new Map(stored.map((face) => [face.assetFaceId, face.suspectedOwnerId]));
     const verdictMaps = await this.buildVerdictMaps({
-      personIds: [personId],
+      personGroupIds: [personGroupId],
       assetFaceIds: stored.map((face) => face.assetFaceId),
       suspectedOwnerIds: stored.map((face) => face.suspectedOwnerId),
     });
     const byPerson = new Map<string, FlaggedFace[]>([
       [
-        personId,
+        personGroupId,
         stored.map((face) => ({
           assetFaceId: face.assetFaceId,
-          currentPersonId: face.personId,
+          currentPersonId: face.personGroupId,
           suspectedOwnerId: face.suspectedOwnerId,
         })),
       ],
     ]);
     applyVerdictFilters(byPerson, verdictMaps);
-    const resolvable = new Set((byPerson.get(personId) ?? []).map((face) => face.assetFaceId));
+    const resolvable = new Set((byPerson.get(personGroupId) ?? []).map((face) => face.assetFaceId));
 
     // E15: only `stay` is snapshot-gated. It writes a negative verdict against the face's SUSPECTED owner,
     // read from the snapshot via snapshotOwnerByFace.get(id)! — with no snapshot row there is no owner to
@@ -935,7 +964,7 @@ export class FaceRepairService extends BaseService {
     // with that gate lifted the check must be explicit, or a lock could re-point any face in the database
     // (including another user's) onto this person's identity.
     if (lock.length > 0) {
-      const eligible = await this.faceRepairRepository.getEligibleFaceIdsForPerson(personId, lock);
+      const eligible = await this.faceRepairRepository.getEligibleFaceIdsForPerson(personGroupId, lock);
       const ineligible = lock.filter((id) => !eligible.has(id));
       if (ineligible.length > 0) {
         throw new BadRequestException({
@@ -967,11 +996,11 @@ export class FaceRepairService extends BaseService {
           preSkipped++;
         } else {
           // Either an actionable flagged face, or a non-flagged rest-of-cluster face (§5.3: moveToPerson
-          // accepts any eligible face currently on personId). executeRepair's still-on-source re-check at
-          // write time skips anything not actually on personId, so no separate eligibility check is needed here.
+          // accepts any eligible face currently on personGroupId). executeRepair's still-on-source re-check at
+          // write time skips anything not actually on personGroupId, so no separate eligibility check is needed here.
           toRepair.push({
             assetFaceId,
-            currentPersonId: personId,
+            currentPersonId: personGroupId,
             suspectedOwnerId: group.destinationPersonId,
             lock: group.lock,
           });
@@ -979,17 +1008,21 @@ export class FaceRepairService extends BaseService {
       }
     }
 
-    // entireCluster (Slice 6, M13/E12): enumerate every eligible face of `personId` server-side — no client
+    // entireCluster (Slice 6, M13/E12): enumerate every eligible face of `personGroupId` server-side — no client
     // paging — and route each to destinationPersonId. Not gated on the flagged snapshot/`resolvable` set above:
     // a whole-cluster move also drains rest-of-cluster faces the admin never had individually flagged. This is
     // exclusive with the per-face buckets (rejected above), so `toRepair` is still empty at this point.
     if (entireCluster) {
-      const clusterFaceIds = await this.collectClusterFaceIds(personId);
+      const clusterFaceIds = await this.collectClusterFaceIds(personGroupId);
       for (const assetFaceId of clusterFaceIds) {
         // `entireCluster` carries no lock field by design — PersonPicker hides the toggle for a whole-cluster
         // move "rather than showing a toggle its request cannot carry". Omitting `lock` falls through to the
         // durable default, preserving today's behaviour; only buckets whose caller expressed a preference change.
-        toRepair.push({ assetFaceId, currentPersonId: personId, suspectedOwnerId: entireCluster.destinationPersonId });
+        toRepair.push({
+          assetFaceId,
+          currentPersonId: personGroupId,
+          suspectedOwnerId: entireCluster.destinationPersonId,
+        });
       }
     }
 
@@ -1025,7 +1058,7 @@ export class FaceRepairService extends BaseService {
     if (stay.length > 0) {
       const liveOwnerIds = new Set<string>();
       for (const ownerId of new Set(stay.map((assetFaceId) => snapshotOwnerByFace.get(assetFaceId)!))) {
-        if (await this.personRepository.getById(ownerId)) {
+        if (await this.personRepository.getByGroupIdOnly(ownerId)) {
           liveOwnerIds.add(ownerId);
         }
       }
@@ -1041,12 +1074,12 @@ export class FaceRepairService extends BaseService {
       // markRejectedMany's own chunk loop) could record a partial "keep here". Same shape as `lock` and
       // `detach` below. `markRejectedMany` threads `trx` through every one of its internal chunks, so the
       // whole multi-chunk write is one atomic unit, not just its last statement.
-      await this.databaseRepository.transaction(async (trx) => {
+      await this.databaseRepository.runInTransaction(async (trx) => {
         // One chunked multi-row upsert, not one round-trip per face: `stay` is bounded by the resolve DTO's
         // 25 000-face cap, and a per-face loop at that size is a request that times out rather than applies.
         declined = await this.facePersonVerdictRepository.markRejectedMany(
           declineFaces.map((face) => ({
-            personId: face.suspectedOwnerId,
+            personGroupId: face.suspectedOwnerId,
             assetFaceId: face.assetFaceId,
             identityId:
               ownerTokens
@@ -1072,43 +1105,20 @@ export class FaceRepairService extends BaseService {
     // is a silent no-op, never a unique-violation. Summed with `moveLocked` (temporal-consistency hardening,
     // Slice 3): a single resolve can both stand-alone-lock some faces AND move-and-lock others.
     // Confirm/lock (state 4): re-affirm the face's CURRENT placement as a human one. The face already sits on
-    // `personId`; marking its identity link `source='manual'` records that a human confirmed it there, which
+    // `personGroupId`; marking its identity link `source='manual'` records that a human confirmed it there, which
     // is exactly what stops every future scan from suspecting it toward any owner — the age-gap case. Same
     // record a move writes, so there is one notion of "settled", not two.
-    // Slice 9 (D14): the identity relink and its pending-queue drain are wrapped in one transaction — this
-    // bucket was previously unwrapped (a torn-pair gap of the same class A1/executeRepair already closes): a
-    // crash between the two writes could leave a face locked without its stale suggestion drained, or (were
-    // the write ORDER ever reversed) a drained face without its lock link. Same shape as executeRepair's
-    // per-route transaction and `detach` below.
+    // In place (`from` = the reviewed person): a face that raced away since the eligibility read above is not
+    // locked, drained or cleared (H5).
     let locked = moveLocked;
     if (lock.length > 0) {
-      const lockedIds = await this.databaseRepository.transaction(async (trx) => {
-        const identity = await this.faceIdentityRepository.ensurePersonIdentity(personId, trx);
-        // H5: `requirePersonId` re-checks placement INSIDE this transaction. getEligibleFaceIdsForPerson
-        // ran outside it and calls itself advisory; without a write-time guard a concurrent reassign left
-        // the face on the other person while its identity was re-pointed here — the exact torn state the
-        // move and detach paths transact against.
-        const writtenIds = await this.faceIdentityRepository.replaceFaceIdentities(
-          {
-            assetFaceIds: lock,
-            identityId: identity.id,
-            source: 'manual',
-            requirePersonId: personId,
-          },
+      // In a transaction of our own, so no space is matched again: the faces stay on the person they were on.
+      const lockedIds = await this.databaseRepository.runInTransaction((trx) =>
+        this.faceAssignmentService.assignFaces(
+          { personGroupId, faceIds: lock, strength: 'manual', from: personGroupId },
           trx,
-        );
-        // Scoped to what was actually written: a face that raced away must not have its queue drained or
-        // its negatives cleared for a lock that never happened.
-        await this.facePersonVerdictRepository.drainPendingForFaces(writtenIds, trx);
-        // Slice 8 (F15): the lock just re-affirmed a fact ("these faces ARE this reviewed person") that
-        // contradicts any durable rejected/ignored row for this SAME person — see clearNegativeForTarget.
-        await this.facePersonVerdictRepository.clearNegativeForTarget(
-          { personId, identityId: identity.id },
-          writtenIds,
-          trx,
-        );
-        return writtenIds;
-      });
+        ),
+      );
       // Count rows actually written, not ids requested — a duplicate id or a raced face used to inflate this.
       locked += lockedIds.length;
     }
@@ -1122,8 +1132,8 @@ export class FaceRepairService extends BaseService {
     // must clear iff the detach itself commits.
     const detachedIds =
       detach.length > 0
-        ? await this.databaseRepository.transaction(async (trx) => {
-            const ids = await this.faceRepairRepository.detachFaces(personId, detach, trx);
+        ? await this.databaseRepository.runInTransaction(async (trx) => {
+            const ids = await this.faceRepairRepository.detachFaces(personGroupId, detach, trx);
             if (ids.length > 0) {
               await this.facePersonVerdictRepository.drainPendingForFaces(ids, trx);
             }
@@ -1131,13 +1141,16 @@ export class FaceRepairService extends BaseService {
           })
         : [];
     if (detachedIds.length > 0) {
-      const repointedIds = await this.faceRepairRepository.reconcileRepresentativeFaces([personId]);
+      const repointedIds = await this.faceRepairRepository.reconcileRepresentativeFaces([personGroupId]);
       // E19/M21: regenerate the person's thumbnail if the detached crop was its representative face — mirrors
       // executeRepair's own representative-thumbnail regen for the move path, so a detached "not a face" crop
       // never lingers as the person's avatar.
       if (repointedIds.length > 0) {
         await this.jobRepository.queueAll(
-          repointedIds.map((id) => ({ name: JobName.PersonGenerateThumbnail, data: { id } })),
+          repointedIds.map(({ ownerId, personGroupId }) => ({
+            name: JobName.PersonGenerateThumbnail,
+            data: { ownerId, personGroupId },
+          })),
         );
       }
     }
@@ -1148,7 +1161,7 @@ export class FaceRepairService extends BaseService {
     //
     // Why a new person rather than simply unassigning the face back to the "unknown pool" the admin has in mind?
     // Because that pool is not a parking lot — it is the input queue of the very clustering that mis-assigned the
-    // face. PersonService.queueRecognizeFaces streams every `personId IS NULL` face back through
+    // face. PersonService.queueRecognizeFaces streams every `personGroupId IS NULL` face back through
     // FacialRecognition, which re-matches it by embedding and assigns it to its nearest neighbour that HAS a
     // person; for a face being pulled out of a mixed cluster, that neighbour is very often the cluster it just
     // left. A bare unassign would therefore boomerang. Giving the face a person of its own is what makes the
@@ -1162,20 +1175,20 @@ export class FaceRepairService extends BaseService {
     let unknownParked = 0;
     let unknownSkipped = 0;
     if (unknown.length > 0) {
-      const reviewedPerson = await this.personRepository.getById(personId);
+      const reviewedPerson = await this.personRepository.getByGroupIdOnly(personGroupId);
       if (!reviewedPerson) {
         throw new BadRequestException({
           message: 'Reviewed person not found',
           code: FaceRepairResolveErrorCode.PersonNotFound,
         });
       }
-      const cluster = await this.personRepository.create({ ownerId: reviewedPerson.ownerId });
+      const cluster = await this.personRepository.createWithGroup({ ownerId: reviewedPerson.ownerId });
       try {
         const parked = await this.executeRepair({
           toRepair: unknown.map((assetFaceId) => ({
             assetFaceId,
-            currentPersonId: personId,
-            suspectedOwnerId: cluster.id,
+            currentPersonId: personGroupId,
+            suspectedOwnerId: cluster.personGroupId,
           })),
           reviewOnlyFaces: [],
           reviewOnlyPersonIds: [],
@@ -1190,34 +1203,37 @@ export class FaceRepairService extends BaseService {
           // Every requested face turned out stale (moved off this person between the snapshot read and the
           // write), so executeRepair moved nothing and the cluster we just created would linger as an empty,
           // nameless person on the People page.
-          await this.personRepository.delete([cluster.id]);
+          await this.personRepository.delete([cluster.personGroupId]);
         }
       } catch (error) {
         // The cluster is created BEFORE the faces are moved into it, so any failure in between (a dropped
         // connection mid-reattribution, a lock insert that blows up) would otherwise strand a nameless, faceless
         // person on the owner's People page — permanently, since nothing else ever cleans it up.
         //
-        // Only remove it if it is genuinely EMPTY. `asset_face.personId` is ON DELETE SET NULL, so deleting a
+        // Only remove it if it is genuinely EMPTY. `asset_face.personGroupId` is ON DELETE SET NULL, so deleting a
         // cluster that did receive faces would unassign them — dumping them straight back into the recognition
         // pool this action exists to keep them out of. A partially-succeeded park leaves the faces safely on the
         // cluster and the error surfaces to the admin, who can retry.
-        const parkedFaces = await this.faceRepairRepository.countAllFaces(cluster.id);
+        const parkedFaces = await this.faceRepairRepository.countAllFaces(cluster.personGroupId);
         if (parkedFaces === 0) {
-          await this.personRepository.delete([cluster.id]);
+          await this.personRepository.delete([cluster.personGroupId]);
         }
         throw error;
       }
     }
 
     // Empty-unnamed cleanup, reused from the now-retired applyRepair's manual-move cleanup (A2): only delete a
-    // source with ZERO remaining faces of any kind, and only when it was never named.
-    const remaining = await this.faceRepairRepository.countEligibleFaces({ personId });
+    // source with ZERO remaining faces of any kind, and only when it has no resolved name the resolving admin
+    // can see (local person.name or a visible shared-space name — the same rule the console displays). A
+    // cluster named through a profile this admin can see is deliberate state too and must not be silently
+    // deleted; a name from a foreign/invisible space does not block deletion.
+    const remaining = await this.faceRepairRepository.countEligibleFaces({ personGroupId });
     if (remaining === 0) {
-      const source = await this.personRepository.getById(personId);
-      if (source && (!source.name || source.name.trim().length === 0)) {
-        const remainingAll = await this.faceRepairRepository.countAllFaces(personId);
+      const metadata = await this.faceRepairRepository.getPersonMetadata(personGroupId, resolvedBy);
+      if (metadata && trimPersonDisplayName(metadata.name).length === 0) {
+        const remainingAll = await this.faceRepairRepository.countAllFaces(personGroupId);
         if (remainingAll === 0) {
-          await this.personRepository.delete([personId]);
+          await this.personRepository.delete([personGroupId]);
         }
       }
     }
@@ -1244,9 +1260,9 @@ export class FaceRepairService extends BaseService {
     // `flaggedIds`: a face declined or locked in a PRIOR resolve is already settled and is filtered out of the
     // review UI, so the admin can never re-submit it here — measuring the drain against the raw snapshot would
     // strand a partially-resolved person in the console with a nonzero flagged count that can never clear.
-    const settlesFlaggedSnapshot = [...resolvable].every((assetFaceId) => settledFaceIds.has(assetFaceId));
+    const settlesFlaggedSnapshot = resolvable.isSubsetOf(settledFaceIds);
     if (entireCluster || settlesFlaggedSnapshot) {
-      await this.faceRepairScanRepository.removePersonsFromLatestScan([personId]);
+      await this.faceRepairScanRepository.removePersonsFromLatestScan([personGroupId]);
     }
 
     return {
@@ -1265,20 +1281,25 @@ export class FaceRepairService extends BaseService {
   async searchOwnerPeople(
     ownerId: string,
     options: { query?: string; page: number },
+    viewerId: string,
   ): Promise<{ people: OwnerPersonRow[]; total: number; hasMore: boolean }> {
-    return this.faceRepairRepository.searchOwnerPeople(ownerId, {
-      query: options.query,
-      page: options.page,
-      size: OWNER_PEOPLE_PAGE_SIZE,
-    });
+    return this.faceRepairRepository.searchOwnerPeople(
+      ownerId,
+      {
+        query: options.query,
+        page: options.page,
+        size: OWNER_PEOPLE_PAGE_SIZE,
+      },
+      viewerId,
+    );
   }
 
   // Create a new person under `ownerId` for the move-to-chosen-person picker's "Create new person" row
   // (Slice 4, M18). The returned id is immediately usable as a `moveToPerson[].destinationPersonId` for a
   // face owned by the same user — it passes the cross-owner guard above by construction.
   async createOwnerPerson(ownerId: string, name: string): Promise<{ id: string }> {
-    const person = await this.personRepository.create({ ownerId, name });
-    return { id: person.id };
+    const person = await this.personRepository.createWithGroup({ ownerId, name });
+    return { id: person.personGroupId };
   }
 
   // Slice 7 (D7): admin cleanup + resolutions surfaces render face crops for clusters the admin does not own.
@@ -1288,22 +1309,47 @@ export class FaceRepairService extends BaseService {
   async getAdminFaceThumbnail(assetFaceId: string): Promise<ImmichMediaResponse> {
     let face: AssetFace;
     try {
-      face = await this.personRepository.getFaceByIdIncludingTombstoned(assetFaceId);
+      face = await this.galleryPersonRepository.getFaceByIdIncludingTombstoned(assetFaceId);
     } catch {
       throw new NotFoundException();
     }
 
-    const sourcePath = await this.getFaceThumbnailSource(face.assetId);
+    const sourcePath = await this.backendMedia.getFaceThumbnailSource(face);
     if (!sourcePath) {
       throw new NotFoundException();
     }
 
-    return this.generateFaceThumbnailResponse(face, sourcePath);
+    return this.backendMedia.generateFaceThumbnailResponse(face, sourcePath);
   }
 
-  private async collectClusterFaceIds(personId: string): Promise<string[]> {
+  // Sibling of getAdminFaceThumbnail: same admin-only, face-keyed, ownership-free resolution, but serves
+  // the SOURCE photo instead of the crop, so an admin can judge a face in context (issue #1061 — similar
+  // -looking children are indistinguishable at 250px). getFaceThumbnailSource has already located the
+  // generated preview file, so this is a straight serve: no decode, no crop, no temp dir. It is genuinely
+  // cheaper than the thumbnail route beside it.
+  async getAdminFacePreview(assetFaceId: string): Promise<ImmichMediaResponse> {
+    let face: AssetFace;
+    try {
+      // NOT getFaceByIdIncludingTombstoned: that one serves faces on trashed assets, which is tolerable for
+      // a face crop and not for a whole photo.
+      face = await this.galleryPersonRepository.getFaceByIdOnLiveAsset(assetFaceId);
+    } catch {
+      throw new NotFoundException();
+    }
+
+    const sourcePath = await this.backendMedia.getFaceThumbnailSource(face);
+    if (!sourcePath) {
+      throw new NotFoundException();
+    }
+
+    // serveFromBackend, not a bare ImmichFileResponse: the preview may live in S3, and the content type is
+    // read from the file because image.preview.format is configurable (jpeg or webp).
+    return this.backendMedia.serveFromBackend(sourcePath, mimeTypes.lookup(sourcePath), CacheControl.PrivateWithCache);
+  }
+
+  private async collectClusterFaceIds(personGroupId: string): Promise<string[]> {
     const ids: string[] = [];
-    for await (const row of this.faceRepairRepository.streamEligibleFaces({ personId })) {
+    for await (const row of this.faceRepairRepository.streamEligibleFaces({ personGroupId })) {
       ids.push(row.assetFaceId);
     }
     return ids;

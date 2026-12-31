@@ -12,15 +12,16 @@ class MockForegroundUploadService extends Mock implements ForegroundUploadServic
 void main() {
   late RemoteAlbumService sut;
   late MockRemoteAlbumRepository repository;
-  late MockDriftAlbumApiRepository albumApiRepository;
+  late MockAlbumApiRepository albumApiRepository;
   late MockForegroundUploadService uploadService;
 
   setUpAll(() {
     registerFallbackValue(UserDto(id: 'fallback', email: 'f@e.com', name: 'f', profileChangedAt: DateTime(2024)));
-    // Required because the updateAlbum test below stubs `repository.update(any())`,
+    // Required because the updateAlbum test below stubs `repository.updateAlbum(any())`,
     // and mocktail needs a fallback instance for any type used with `any()`.
     registerFallbackValue(
       RemoteAlbum(
+        isPinned: false,
         id: 'fallback',
         name: 'fallback',
         ownerId: 'fallback',
@@ -38,7 +39,7 @@ void main() {
 
   setUp(() {
     repository = MockRemoteAlbumRepository();
-    albumApiRepository = MockDriftAlbumApiRepository();
+    albumApiRepository = MockAlbumApiRepository();
     uploadService = MockForegroundUploadService();
     sut = RemoteAlbumService(repository, albumApiRepository, uploadService);
   });
@@ -74,6 +75,7 @@ void main() {
   group('updateAlbum', () {
     final owner = UserDto(id: 'u1', email: 'u1@example.com', name: 'u1', profileChangedAt: DateTime(2024));
     final updated = RemoteAlbum(
+      isPinned: false,
       id: 'a1',
       name: 'Album',
       ownerId: 'u1',
@@ -89,7 +91,7 @@ void main() {
 
     test('forwards createdAt to the api repository and stores the result locally', () async {
       when(() => repository.getOwner(any())).thenAnswer((_) async => owner);
-      when(() => repository.update(any())).thenAnswer((_) async {});
+      when(() => repository.updateAlbum(any())).thenAnswer((_) async {});
       when(
         () => albumApiRepository.updateAlbum(
           any(),
@@ -118,7 +120,7 @@ void main() {
           createdAt: createdAt,
         ),
       ).called(1);
-      verify(() => repository.update(updated)).called(1);
+      verify(() => repository.updateAlbum(updated)).called(1);
     });
   });
 }

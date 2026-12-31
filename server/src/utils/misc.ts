@@ -1,4 +1,5 @@
-import { INestApplication } from '@nestjs/common';
+import { patchOpenApiParameters, toOpenApiComponents, toOpenApiSchema } from '@immich/nestjs-standard-schema';
+import { BadRequestException, INestApplication } from '@nestjs/common';
 import {
   ApiBodyOptions,
   DocumentBuilder,
@@ -7,23 +8,22 @@ import {
   SwaggerDocumentOptions,
   SwaggerModule,
 } from '@nestjs/swagger';
-import _ from 'lodash';
-import { cleanupOpenApiDoc } from 'nestjs-zod';
+import { get, isArray, isDate, isEmpty, isObject, orderBy, unset } from 'lodash-es';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
-import picomatch from 'picomatch';
-import parse from 'picomatch/lib/parse';
-import { SystemConfig } from 'src/config';
-import { CLIP_MODEL_INFO, endpointTags, serverVersion } from 'src/constants';
-import { extraModels } from 'src/decorators';
-import { ApiCustomExtension, ImmichCookie, ImmichHeader, MetadataKey } from 'src/enum';
-import { LoggingRepository } from 'src/repositories/logging.repository';
+import { CLIP_MODEL_INFO, JOBS_ASSET_PAGINATION_SIZE, endpointTags, serverVersion } from 'src/constants.js';
+import { extraModels } from 'src/decorators.js';
+import { SystemConfig } from 'src/dtos/config.dto.js';
+import { ValidationErrorResponseDto } from 'src/dtos/validation-error.dto.js';
+import { ApiCustomExtension, ImmichCookie, ImmichHeader, MetadataKey } from 'src/enum.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
 
 type OperationObject = NonNullable<OpenAPIObject['paths'][string]['get']>;
 type ReferenceOrSchemaObject = Extract<ApiBodyOptions, { schema: unknown }>['schema'];
 type ReferenceObject = Extract<ReferenceOrSchemaObject, { $ref: unknown }>;
 type SchemaObject = Exclude<ReferenceOrSchemaObject, ReferenceObject>;
 
+export * from 'src/gallery/utils/misc.js';
 export class ImmichStartupError extends Error {}
 export const isStartUpError = (error: unknown): error is ImmichStartupError => error instanceof ImmichStartupError;
 
@@ -53,9 +53,7 @@ export const getMethodNames = (instance: any) => {
 export const getExternalDomain = (server: SystemConfig['server'], defaultDomain = 'https://my.immich.app') =>
   server.externalDomain || defaultDomain;
 
-/**
- * @returns a list of strings representing the keys of the object in dot notation
- */
+/** @returns a list of strings representing the keys of the object in dot notation */
 export const getKeysDeep = (target: unknown, path: string[] = [], options: { emptyObjectsAsLeaves?: boolean } = {}) => {
   if (!target || typeof target !== 'object') {
     return [];
@@ -70,7 +68,7 @@ export const getKeysDeep = (target: unknown, path: string[] = [], options: { emp
       continue;
     }
 
-    if (_.isObject(value) && !_.isArray(value) && !_.isDate(value)) {
+    if (isObject(value) && !isArray(value) && !isDate(value)) {
       // An empty object has no leaf paths, so recursing yields nothing and the key vanishes from the
       // flattened list. When enumerating known defaults (e.g. the sparse `memories.types` override map,
       // default `{}`), that makes the key look "unknown" on load and drops overrides on save. Treat an
@@ -92,43 +90,60 @@ export const getKeysDeep = (target: unknown, path: string[] = [], options: { emp
 export const unsetDeep = (object: unknown, key: string) => {
   const parts = key.split('.');
   while (parts.length > 0) {
-    _.unset(object, parts);
+    unset(object, parts);
     parts.pop();
-    if (!_.isEmpty(_.get(object, parts))) {
+    if (!isEmpty(get(object, parts))) {
       break;
     }
   }
 
-  return _.isEmpty(object) ? undefined : object;
+  return isEmpty(object) ? undefined : object;
 };
 
-const isMachineLearningEnabled = (machineLearning: SystemConfig['machineLearning']) => machineLearning.enabled;
+export const isMachineLearningEnabled = (machineLearning: SystemConfig['machineLearning']) => machineLearning.enabled;
 export const isSmartSearchEnabled = (machineLearning: SystemConfig['machineLearning']) =>
   isMachineLearningEnabled(machineLearning) && machineLearning.clip.enabled;
 export const isOcrEnabled = (machineLearning: SystemConfig['machineLearning']) =>
   isMachineLearningEnabled(machineLearning) && machineLearning.ocr.enabled;
-export const isPetDetectionEnabled = (machineLearning: SystemConfig['machineLearning']) =>
-  isMachineLearningEnabled(machineLearning) && machineLearning.petDetection.enabled;
 export const isFacialRecognitionEnabled = (machineLearning: SystemConfig['machineLearning']) =>
   isMachineLearningEnabled(machineLearning) && machineLearning.facialRecognition.enabled;
-// Deliberately gated on `facialRecognition.enabled` rather than `isFacialRecognitionEnabled`: face
-// suggestions are a pure vector query over embeddings that already exist and never call the machine
-// learning service, so the ML master switch must not disable them. Turning that switch off to reclaim
-// resources after a library is scanned is a supported configuration (the e2e stack runs that way),
-// and it previously left suggestions working.
-export const isFaceSuggestionEnabled = (machineLearning: SystemConfig['machineLearning']) =>
-  machineLearning.facialRecognition.enabled &&
-  machineLearning.facialRecognition.suggestions.enabled &&
-  machineLearning.facialRecognition.suggestions.maxDistance > machineLearning.facialRecognition.maxDistance;
 export const isDuplicateDetectionEnabled = (machineLearning: SystemConfig['machineLearning']) =>
   isSmartSearchEnabled(machineLearning) && machineLearning.duplicateDetection.enabled;
 export const isFaceImportEnabled = (metadata: SystemConfig['metadata']) => metadata.faces.import;
 
-export const isConnectionAborted = (error: Error | any) => error.code === 'ECONNABORTED';
-
 export const handlePromiseError = <T>(promise: Promise<T>, logger: LoggingRepository): void => {
   promise.catch((error: Error | any) => logger.error(`Promise error: ${error}`, error?.stack));
 };
+
+export const hasSomeDefined = (values: unknown[]) => values.some((value) => value !== undefined);
+
+export const findOrFail = async <T>(find: () => Promise<T>, entity: string): Promise<NonNullable<T>> => {
+  const value = await find();
+  if (!value) {
+    throw new BadRequestException(`${entity} not found`);
+  }
+
+  return value;
+};
+
+export async function* batched<T>(items: AsyncIterable<T>, size = JOBS_ASSET_PAGINATION_SIZE): AsyncGenerator<T[]> {
+  let batch: T[] = [];
+
+  for await (const item of items) {
+    batch.push(item);
+
+    if (batch.length < size) {
+      continue;
+    }
+
+    yield batch;
+    batch = [];
+  }
+
+  if (batch.length > 0) {
+    yield batch;
+  }
+}
 
 export interface OpenGraphTags {
   title: string;
@@ -154,18 +169,41 @@ export function getCLIPModelInfo(modelName: string) {
   return modelInfo;
 }
 
+const canonicalize = (document: OpenAPIObject): OpenAPIObject => {
+  for (const path of Object.values(document.paths)) {
+    for (const operation of Object.values(path)) {
+      if (hasParameters(operation)) {
+        operation.parameters = orderBy(operation.parameters, 'name');
+      }
+    }
+  }
+
+  return Object.fromEntries(Object.entries(document).map(([key, value]) => [key, sortKeys(value)])) as OpenAPIObject;
+};
+
+const hasParameters = (value: unknown): value is { parameters: Array<{ name?: string }> } =>
+  typeof value === 'object' && value !== null && 'parameters' in value && Array.isArray(value.parameters);
+
 function sortKeys<T>(target: T): T {
-  if (!target || typeof target !== 'object' || Array.isArray(target)) {
+  if (!target || typeof target !== 'object') {
     return target;
+  }
+
+  if (Array.isArray(target)) {
+    return target.map((item) => sortKeys(item)) as T;
   }
 
   const result: Partial<T> = {};
   const keys = Object.keys(target).toSorted() as Array<keyof T>;
   for (const key of keys) {
-    result[key] = sortKeys(target[key]);
+    const value = target[key];
+    result[key] = key === 'required' && isStringArray(value) ? (value.toSorted() as T[keyof T]) : sortKeys(value);
   }
   return result as T;
 }
+
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === 'string');
 
 export const routeToErrorMessage = (methodName: string) =>
   'Failed to ' + methodName.replaceAll(/[A-Z]+/g, (letter) => ` ${letter.toLowerCase()}`);
@@ -174,40 +212,43 @@ const isSchema = (schema: string | ReferenceObject | SchemaObject): schema is Sc
   return !(typeof schema === 'string' || '$ref' in schema);
 };
 
+const getNumberSchemas = (schema: string | ReferenceObject | SchemaObject): SchemaObject[] => {
+  if (!isSchema(schema)) {
+    return [];
+  }
+
+  if (schema.type === 'array' && schema.items) {
+    return getNumberSchemas(schema.items);
+  }
+
+  if (schema.anyOf) {
+    return schema.anyOf.flatMap((branch) => getNumberSchemas(branch));
+  }
+
+  return [schema.type].flat().includes('number') ? [schema] : [];
+};
+
 const patchOpenAPI = (document: OpenAPIObject) => {
-  const removeOpenApi30IncompatibleKeys = (target: unknown) => {
-    if (!target || typeof target !== 'object') {
-      return;
-    }
-
-    if (Array.isArray(target)) {
-      for (const item of target) {
-        removeOpenApi30IncompatibleKeys(item);
-      }
-      return;
-    }
-
-    const object = target as Record<string, unknown>;
-    delete object.propertyNames;
-    delete object.contentEncoding;
-
-    for (const value of Object.values(object)) {
-      removeOpenApi30IncompatibleKeys(value);
-    }
-  };
-
-  document.paths = sortKeys(document.paths);
-  // Allowed in OpenAPI v3.1 (JSON Schema 2020-12), but not in OpenAPI v3.0 (current spec).
-  removeOpenApi30IncompatibleKeys(document);
+  patchOpenApiParameters(document);
 
   if (document.components?.schemas) {
     const schemas = document.components.schemas as Record<string, SchemaObject>;
 
     for (const schema of Object.values(schemas)) {
       delete (schema as Record<string, unknown>).id;
+
+      // documents a property as required even though it is optional during body validation
+      for (const [key, value] of Object.entries(schema.properties ?? {})) {
+        if (!(ApiCustomExtension.Required in value)) {
+          continue;
+        }
+
+        delete (value as Record<string, unknown>)[ApiCustomExtension.Required];
+        (schema.required ??= []).push(key);
+      }
     }
 
-    document.components.schemas = sortKeys(schemas);
+    const errors: string[] = [];
 
     for (const [schemaName, schema] of Object.entries(schemas)) {
       if (!schema.properties) {
@@ -216,16 +257,23 @@ const patchOpenAPI = (document: OpenAPIObject) => {
 
       schema.properties = sortKeys(schema.properties);
 
-      for (const [key, value] of Object.entries(schema.properties)) {
-        if (typeof value === 'string') {
-          continue;
-        }
+      for (const [key, property] of Object.entries(schema.properties)) {
+        for (const value of getNumberSchemas(property)) {
+          if (value.format === 'float') {
+            errors.push(`Invalid number format: ${schemaName}.${key}=float (use double instead). `);
+          }
 
-        if (isSchema(value) && value.type === 'number' && value.format === 'float') {
-          throw new Error(`Invalid number format: ${schemaName}.${key}=float (use double instead). `);
+          // verify it was meant to be a number (and not an integer)
+          if (!value.format) {
+            errors.push(
+              `${schemaName}.${key} is a number (not an integer) and requires a format (e.g .meta({ format: 'double' })). `,
+            );
+          }
         }
       }
-      schema.required?.sort();
+      if (errors.length > 0) {
+        throw new Error(`Schema validation failed:\n  ${errors.join('\n  ')}`);
+      }
     }
   }
 
@@ -268,10 +316,6 @@ const patchOpenAPI = (document: OpenAPIObject) => {
       if (operation.operationId) {
         // console.log(`${routeToErrorMessage(operation.operationId).padEnd(40)} (${operation.operationId})`);
       }
-
-      if (operation.parameters) {
-        operation.parameters = _.orderBy(operation.parameters, 'name');
-      }
     }
   }
 
@@ -283,10 +327,10 @@ export const useSwagger = (app: INestApplication, { write }: { write: boolean })
     .setTitle('Immich')
     .setDescription('Immich API')
     .setVersion(serverVersion.toString())
+    .setOpenAPIVersion('3.1.0')
     .addBearerAuth({
       type: 'http',
       scheme: 'Bearer',
-      in: 'header',
     })
     .addCookieAuth(ImmichCookie.AccessToken)
     .addApiKey(
@@ -306,12 +350,24 @@ export const useSwagger = (app: INestApplication, { write }: { write: boolean })
 
   const options: SwaggerDocumentOptions = {
     operationIdFactory: (controllerKey: string, methodKey: string) => methodKey,
-    extraModels,
     ignoreGlobalPrefix: true,
+    standardSchemaConverter: toOpenApiSchema,
   };
 
   const specification = SwaggerModule.createDocument(app, config, options);
-  const openApiDoc = cleanupOpenApiDoc(specification);
+  specification.components = {
+    ...specification.components,
+    schemas: { ...specification.components?.schemas, ...toOpenApiComponents(extraModels) },
+    responses: {
+      ...specification.components?.responses,
+      ValidationError: {
+        description: 'Validation failed',
+        content: {
+          'application/json': { schema: { $ref: `#/components/schemas/${ValidationErrorResponseDto.name}` } },
+        },
+      },
+    },
+  };
 
   const customOptions: SwaggerCustomOptions = {
     swaggerOptions: {
@@ -322,45 +378,15 @@ export const useSwagger = (app: INestApplication, { write }: { write: boolean })
     customSiteTitle: 'Immich API Documentation',
   };
 
-  SwaggerModule.setup('doc', app, openApiDoc, customOptions);
+  SwaggerModule.setup('doc', app, specification, customOptions);
 
-  if (write) {
-    // Generate API Documentation only in development mode
-    const outputPath = path.resolve(process.cwd(), '../open-api/immich-openapi-specs.json');
-    writeFileSync(outputPath, JSON.stringify(patchOpenAPI(openApiDoc), null, 2), { encoding: 'utf8' });
+  // Generate API Documentation only in development mode
+  if (!write) {
+    return;
   }
-};
 
-const convertTokenToSqlPattern = (token: parse.Token): string => {
-  switch (token.type) {
-    case 'slash': {
-      return '/';
-    }
-    case 'text': {
-      return token.value;
-    }
-    case 'globstar':
-    case 'star': {
-      return '%';
-    }
-    case 'underscore': {
-      return String.raw`\_`;
-    }
-    case 'qmark': {
-      return '_';
-    }
-    case 'dot': {
-      return '.';
-    }
-    default: {
-      return '';
-    }
-  }
-};
-
-export const globToSqlPattern = (glob: string) => {
-  const tokens = picomatch.parse(glob).tokens;
-  return tokens.map((token) => convertTokenToSqlPattern(token)).join('');
+  const outputPath = path.resolve(process.cwd(), '../open-api/immich-openapi-specs.json');
+  writeFileSync(outputPath, JSON.stringify(canonicalize(patchOpenAPI(specification)), null, 2), { encoding: 'utf8' });
 };
 
 export function clamp(value: number, min: number, max: number) {

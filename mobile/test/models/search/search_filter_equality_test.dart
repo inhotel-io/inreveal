@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:immich_mobile/domain/models/person.model.dart';
+import 'package:immich_mobile/domain/models/tag.model.dart';
+import 'package:immich_mobile/models/photos_filter/filter_person.model.dart';
 import 'package:immich_mobile/models/search/search_filter.model.dart';
 
 void main() {
@@ -9,29 +10,44 @@ void main() {
       expect(SearchFilter.empty().hashCode, SearchFilter.empty().hashCode);
     });
     test('filters with same single person (different Set instances) are equal', () {
-      const alice = PersonDto(id: 'alice', name: 'Alice', isHidden: false, thumbnailPath: '');
+      const alice = FilterPerson(id: 'alice', name: 'Alice');
       final a = SearchFilter.empty().copyWith(people: {alice});
       final b = SearchFilter.empty().copyWith(people: {alice});
       expect(a, b);
       expect(a.hashCode, b.hashCode);
     });
     test('filters with different people are NOT equal', () {
-      const alice = PersonDto(id: 'alice', name: 'Alice', isHidden: false, thumbnailPath: '');
-      const bob = PersonDto(id: 'bob', name: 'Bob', isHidden: false, thumbnailPath: '');
+      const alice = FilterPerson(id: 'alice', name: 'Alice');
+      const bob = FilterPerson(id: 'bob', name: 'Bob');
       final a = SearchFilter.empty().copyWith(people: {alice});
       final b = SearchFilter.empty().copyWith(people: {bob});
       expect(a, isNot(b));
     });
-    test('filters with same single tagId (different List instances) are equal', () {
-      final a = SearchFilter.empty().copyWith()..tagIds = ['t1'];
-      final b = SearchFilter.empty().copyWith()..tagIds = ['t1'];
+    test('filters with the same single tag (different Set instances) are equal', () {
+      final a = SearchFilter.empty().copyWith(
+        tags: {const Tag(id: 't1', value: 't1')},
+      );
+      final b = SearchFilter.empty().copyWith(
+        tags: {const Tag(id: 't1', value: 't1')},
+      );
       expect(a, b);
       expect(a.hashCode, b.hashCode);
     });
-    test('filters with different tagId order are NOT equal (List preserves order)', () {
-      final a = SearchFilter.empty().copyWith()..tagIds = ['t1', 't2'];
-      final b = SearchFilter.empty().copyWith()..tagIds = ['t2', 't1'];
-      expect(a, isNot(b));
+    test('filters with the same tags in a different order are equal (tags is a Set)', () {
+      final a = SearchFilter.empty().copyWith(
+        tags: {
+          const Tag(id: 't1', value: 't1'),
+          const Tag(id: 't2', value: 't2'),
+        },
+      );
+      final b = SearchFilter.empty().copyWith(
+        tags: {
+          const Tag(id: 't2', value: 't2'),
+          const Tag(id: 't1', value: 't1'),
+        },
+      );
+      expect(a, b);
+      expect(a.hashCode, b.hashCode);
     });
   });
 }
