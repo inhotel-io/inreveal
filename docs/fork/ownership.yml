@@ -727,9 +727,10 @@ features:
 
   # inReveal's own additions. Gallery does not carry them, so every update from Gallery has to keep them.
   inreveal:
-    title: inReveal Derived Image Presets
+    title: inReveal Derived Image Presets And Licensing Metadata
     aliases:
       - derived-image-presets
+      - asset-licensing-metadata
     risk: high
     domains: [server, web, database, docs, e2e, config]
     owned_paths:
@@ -750,10 +751,13 @@ features:
       - web/src/lib/gallery/components/admin/image-preset-settings.svelte
       - web/src/routes/admin/system-settings/ImageSettings.gallery.spec.ts
       - e2e/src/specs/server/api/derived-image.e2e-spec.ts
+      # typed `licensing` metadata (specs/asset-licensing-metadata.md)
+      - server/src/gallery/dtos/asset-licensing-metadata.dto*.ts
     upstream_extension_paths:
       - native/crates/native_core/src/lib.rs
       - native/crates/native_core_node/src/lib.rs
       - server/src/dtos/asset-media.dto.ts
+      - server/src/dtos/asset.dto.ts
       - server/src/dtos/config.dto.ts
       - server/src/enum.ts
       - server/src/repositories/integrity.repository.ts
@@ -768,6 +772,8 @@ features:
     expected_symbols:
       server/src/dtos/asset-media.dto.ts:
         - ImagePresetQuery
+      server/src/dtos/asset.dto.ts:
+        - validateAssetLicensingMetadata
       server/src/dtos/config.dto.ts:
         - GalleryImagePresetsSchema
         - galleryImagePresetsDefaults

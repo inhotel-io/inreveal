@@ -3,6 +3,7 @@ import z from 'zod';
 import { HistoryBuilder } from 'src/decorators.js';
 import { BulkIdsSchema } from 'src/dtos/asset-ids.response.dto.js';
 import { AssetType, AssetVisibilitySchema } from 'src/enum.js';
+import { validateAssetLicensingMetadata } from 'src/gallery/dtos/asset-licensing-metadata.dto.js';
 import { GalleryAssetDownloadOriginalExtension, GalleryUpdateAssetBaseExtension } from 'src/gallery/dtos/asset.dto.js';
 import { clearsWholeLocation } from 'src/gallery/utils/cleared-location.js';
 import { AssetStats } from 'src/repositories/asset.repository.js';
@@ -95,6 +96,7 @@ export const AssetMetadataUpsertItemSchema = z
     key: z.string().describe('Metadata key'),
     value: z.record(z.string(), z.unknown()).describe('Metadata value (object)'),
   })
+  .superRefine(validateAssetLicensingMetadata) // inReveal: typed `licensing` metadata
   .meta({ id: 'AssetMetadataUpsertItemDto' });
 
 const AssetMetadataBulkUpsertItemSchema = z
@@ -103,6 +105,7 @@ const AssetMetadataBulkUpsertItemSchema = z
     key: z.string().describe('Metadata key'),
     value: z.record(z.string(), z.unknown()).describe('Metadata value (object)'),
   })
+  .superRefine(validateAssetLicensingMetadata) // inReveal: typed `licensing` metadata
   .meta({ id: 'AssetMetadataBulkUpsertItemDto' });
 
 const AssetMetadataBulkDeleteItemSchema = z
