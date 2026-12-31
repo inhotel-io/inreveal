@@ -2,6 +2,7 @@ import { createZodDto } from 'nestjs-zod';
 import { HistoryBuilder } from 'src/decorators';
 import { BulkIdsSchema } from 'src/dtos/asset-ids.response.dto';
 import { AssetType, AssetVisibilitySchema } from 'src/enum';
+import { validateAssetLicensingMetadata } from 'src/gallery/asset-licensing-metadata';
 import { AssetStats } from 'src/repositories/asset.repository';
 import { IsNotSiblingOf, isoDatetimeToDate, latitudeSchema, longitudeSchema, stringToBool } from 'src/validation';
 import z from 'zod';
@@ -104,6 +105,7 @@ export const AssetMetadataUpsertItemSchema = z
     key: z.string().describe('Metadata key'),
     value: z.record(z.string(), z.unknown()).describe('Metadata value (object)'),
   })
+  .superRefine(validateAssetLicensingMetadata)
   .meta({ id: 'AssetMetadataUpsertItemDto' });
 
 const AssetMetadataUpsertSchema = z
@@ -118,6 +120,7 @@ const AssetMetadataBulkUpsertItemSchema = z
     key: z.string().describe('Metadata key'),
     value: z.record(z.string(), z.unknown()).describe('Metadata value (object)'),
   })
+  .superRefine(validateAssetLicensingMetadata)
   .meta({ id: 'AssetMetadataBulkUpsertItemDto' });
 
 const AssetMetadataBulkUpsertSchema = z
