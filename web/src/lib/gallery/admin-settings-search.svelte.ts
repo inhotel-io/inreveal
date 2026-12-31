@@ -13,7 +13,10 @@ searchable by the translated text of every `$t('…')` key its component renders
 const SECTION_SOURCES: Record<string, string | string[]> = {
   authentication: '/src/routes/admin/system-settings/AuthSettings.svelte',
   backup: '/src/routes/admin/system-settings/BackupSettings.svelte',
-  image: '/src/routes/admin/system-settings/ImageSettings.svelte',
+  image: [
+    '/src/routes/admin/system-settings/ImageSettings.svelte',
+    '/src/lib/gallery/components/admin/image-preset-settings.svelte',
+  ],
   'integrity-checks': '/src/routes/admin/system-settings/IntegrityChecksSettings.svelte',
   job: '/src/routes/admin/system-settings/JobSettings.svelte',
   'external-library': '/src/routes/admin/system-settings/LibrarySettings.svelte',

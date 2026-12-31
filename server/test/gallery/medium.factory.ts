@@ -1,6 +1,7 @@
 import { Kysely } from 'kysely';
 import { CleanupRepository } from 'src/gallery/repositories/cleanup.repository.js';
 import { DataSaverVideoRepository } from 'src/gallery/repositories/data-saver-video.repository.js';
+import { DerivedImageRepository } from 'src/gallery/repositories/derived-image.repository.js';
 import { FaceSearchRepository } from 'src/gallery/repositories/face-search.repository.js';
 import { FilterSuggestionRepository } from 'src/gallery/repositories/filter-suggestion.repository.js';
 import { GalleryAssetRepository } from 'src/gallery/repositories/gallery-asset.repository.js';
@@ -46,6 +47,8 @@ const FOLLOWERS: [Dep, Dep][] = [
   [PersonRepository, GalleryPersonRepository],
   // MetadataService.handleSidecarCheck saves through GalleryAssetRepository.saveSidecarCheck
   [AssetRepository, GalleryAssetRepository],
+  // AssetService.handleAssetDeletion reads the asset's derived images before the row goes
+  [AssetRepository, DerivedImageRepository],
   // every face placement asks SharedSpaceRepository which spaces to match again (FaceAssignmentService, #1227)
   [FaceRepairRepository, SharedSpaceRepository],
 ];
@@ -92,7 +95,8 @@ export const newGalleryRealRepository = <T extends ClassConstructor<any>>(key: T
     case SpatialSceneRepository:
     case DataSaverVideoRepository:
     case VideoFaceRepository:
-    case PersonCoverRepository: {
+    case PersonCoverRepository:
+    case DerivedImageRepository: {
       return new key(db) as InstanceType<T>;
     }
 
@@ -129,7 +133,8 @@ export const newGalleryMockRepository = <T>(key: ClassConstructor<T>) => {
     case SpatialSceneRepository:
     case DataSaverVideoRepository:
     case VideoFaceRepository:
-    case PersonCoverRepository: {
+    case PersonCoverRepository:
+    case DerivedImageRepository: {
       return automock(key);
     }
 

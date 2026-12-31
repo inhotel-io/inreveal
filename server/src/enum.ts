@@ -1081,6 +1081,9 @@ export enum JobName {
   AssetEncodeDataSaverVideoQueueAll = 'AssetEncodeDataSaverVideoQueueAll',
   AssetEncodeDataSaverVideo = 'AssetEncodeDataSaverVideo',
 
+  // inReveal: derived image presets
+  AssetDerivedFileCleanup = 'AssetDerivedFileCleanup',
+
   // Workflow
   WorkflowAssetTrigger = 'WorkflowAssetTrigger',
 

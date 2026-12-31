@@ -774,6 +774,9 @@ DROP TABLE IF EXISTS "asset_spatial_scene_offer" CASCADE;
 -- Data Saver video copies. Immich has no equivalent; the <assetId>_ds.mp4
 -- files stay in the encoded-video folder, where Immich never reads them.
 DROP TABLE IF EXISTS "asset_data_saver_video" CASCADE;
+-- inReveal: derived images. The <assetId>_<preset>_<width>_* files stay in the
+-- thumbnails folder, where Immich never reads them.
+DROP TABLE IF EXISTS "asset_derived_file" CASCADE;
 -- Best frames of video faces. The faces stay in asset_face; the <assetId>_faces/
 -- folders stay in the thumbnails folder, where Immich never reads them.
 DROP TABLE IF EXISTS "asset_face_video_frame" CASCADE;
@@ -882,6 +885,7 @@ UPDATE "system_metadata"
      #- '{storageUsage}'
      #- '{backup,database,s3}'
      #- '{ffmpeg,dataSaver}'
+     #- '{image,presets}'
      #- '{job,peopleBackfill}'
      #- '{job,petDetection}'
      #- '{job,classification}'
@@ -1285,6 +1289,7 @@ DELETE FROM "kysely_migrations"
   '1793100000000-AddSharedSpaceAlbumFolderTable',
   '1793200000000-SharedSpaceAlbumFolderAuditTable',
   '1793300000000-ClearPreOptionMFaceRepairScans',
+  '1793400000000-AddAssetDerivedFile',
   '1793400000000-AddCleanupTables',
   -- #763 per-user favorites. Renumbered off 1784000000000/1784100000000 during the v3.2.0 rebase:
   -- 1784000000000 was already taken by FixFaceRepairScanInFlightIndexOverride above.
@@ -1435,6 +1440,7 @@ BEGIN
        'asset_image_adjust',
        'asset_spatial_scene', 'asset_spatial_scene_offer',
        'asset_data_saver_video',
+       'asset_derived_file',
        'asset_face_video_frame',
        'person_cover', 'shared_space_person_cover',
        'person_identity',

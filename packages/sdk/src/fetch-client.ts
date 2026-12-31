@@ -155,6 +155,16 @@ export type AdminConfigGeneratedFullsizeImageDto = {
     /** Quality */
     quality: number;
 };
+export type AdminConfigImagePresetDto = {
+    /** Aspect ratio as W:H, e.g. "16:9" or "1:1". The output height is derived from it. */
+    aspectRatio: string;
+    format?: ImageFormat;
+    position?: ImagePresetPosition;
+    /** Quality */
+    quality?: number;
+    /** Output widths (px) a client may request for this preset */
+    widths: number[];
+};
 export type AdminConfigGeneratedImageDto = {
     effort: ImageEffort;
     format: ImageFormat;
@@ -170,6 +180,10 @@ export type AdminConfigImageDto = {
     /** Extract embedded */
     extractEmbedded: boolean;
     fullsize: AdminConfigGeneratedFullsizeImageDto;
+    /** Derived image presets, keyed by name. Empty unless an admin adds one. */
+    presets?: {
+        [key: string]: AdminConfigImagePresetDto;
+    };
     preview: AdminConfigGeneratedImageDto;
     thumbnail: AdminConfigGeneratedImageDto;
 };
@@ -7905,12 +7919,14 @@ export function updateAssetSpatialScene({ id, spatialSceneOfferDto }: {
 /**
  * View asset thumbnail
  */
-export function viewAsset({ edited, id, key, size, slug }: {
+export function viewAsset({ edited, id, key, preset, size, slug, width }: {
     edited?: boolean;
     id: string;
     key?: string;
+    preset?: string;
     size?: AssetMediaSize;
     slug?: string;
+    width?: number;
 }, opts?: Oazapfts.RequestOpts) {
     return oazapfts.ok(oazapfts.fetchBlob<{
         status: 200;
@@ -7918,8 +7934,10 @@ export function viewAsset({ edited, id, key, size, slug }: {
     }>(`/assets/${encodeURIComponent(id)}/thumbnail${QS.query(QS.explode({
         edited,
         key,
+        preset,
         size,
-        slug
+        slug,
+        width
     }))}`, {
         ...opts
     }));
@@ -13385,6 +13403,11 @@ export enum ImageFormat {
     Jxl = "jxl",
     Webp = "webp"
 }
+export enum ImagePresetPosition {
+    Center = "center",
+    Attention = "attention",
+    Entropy = "entropy"
+}
 export enum LogLevel {
     Verbose = "verbose",
     Debug = "debug",
@@ -13991,6 +14014,7 @@ export enum JobName {
     SpacePersonCover = "SpacePersonCover",
     AssetEncodeDataSaverVideoQueueAll = "AssetEncodeDataSaverVideoQueueAll",
     AssetEncodeDataSaverVideo = "AssetEncodeDataSaverVideo",
+    AssetDerivedFileCleanup = "AssetDerivedFileCleanup",
     WorkflowAssetTrigger = "WorkflowAssetTrigger",
     IntegrityUntrackedFilesQueueAll = "IntegrityUntrackedFilesQueueAll",
     IntegrityUntrackedFiles = "IntegrityUntrackedFiles",

@@ -91,6 +91,7 @@ The default configuration looks like this:
       "format": "jpeg",
       "quality": 80
     },
+    "presets": {},
     "preview": {
       "effort": "medium",
       "format": "jpeg",

@@ -324,6 +324,7 @@ const updatedConfig = Object.freeze<SystemConfig>({
     fullsize: { enabled: false, format: ImageFormat.Jpeg, quality: 80, progressive: false, effort: ImageEffort.Medium },
     colorspace: Colorspace.P3,
     extractEmbedded: false,
+    presets: {}, // inReveal: derived image presets
   },
   newVersionCheck: {
     enabled: true,

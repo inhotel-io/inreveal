@@ -53,6 +53,7 @@ import {
   galleryTopLevelDefaults,
 } from 'src/gallery/dtos/config.dto.js';
 import { GalleryDataSaverVideoSchema, galleryDataSaverVideoDefaults } from 'src/gallery/dtos/data-saver-video.dto.js';
+import { GalleryImagePresetsSchema, galleryImagePresetsDefaults } from 'src/gallery/dtos/image-preset.dto.js';
 import type { DeepPartial } from 'src/types.js';
 
 const { Admin, User, Public } = ConfigVisibility;
@@ -443,6 +444,7 @@ const AdminConfigSchemaWithVisibility = z
           .meta({ id: 'AdminConfigGeneratedFullsizeImageDto' }),
         colorspace: ColorspaceSchema,
         extractEmbedded: configBool.describe('Extract embedded'),
+        presets: GalleryImagePresetsSchema, // inReveal: derived image presets
       })
       .meta({ id: 'AdminConfigImageDto' }),
     newVersionCheck: z
@@ -917,6 +919,7 @@ export const defaults = Object.freeze<SystemConfig>({
       progressive: false,
       effort: ImageEffort.Medium,
     },
+    presets: galleryImagePresetsDefaults, // inReveal: derived image presets
   },
   newVersionCheck: {
     enabled: true,

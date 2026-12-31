@@ -725,6 +725,71 @@ features:
         - revert-to-immich.sql
     required_checks: [ci-invariants-check, fork-patches-check]
 
+  # inReveal's own additions. Gallery does not carry them, so every update from Gallery has to keep them.
+  inreveal:
+    title: inReveal Derived Image Presets
+    aliases:
+      - derived-image-presets
+    risk: high
+    domains: [server, web, database, docs, e2e, config]
+    owned_paths:
+      # derived image presets (specs/2026-09-22-derived-image-presets-design.md)
+      - native/crates/native_core/src/cover.rs
+      - native/crates/native_core/tests/cover.rs
+      - native/crates/native_core_node/src/cover.rs
+      - server/src/gallery/dtos/image-preset.dto.ts
+      - server/src/gallery/repositories/derived-image.repository.ts
+      - server/src/gallery/services/derived-image.service*.ts
+      - server/src/gallery/utils/derived-image-server.ts
+      - server/src/gallery/utils/image-preset*.ts
+      - server/src/queries/derived.image.repository.sql
+      - server/src/schema/tables/asset-derived-file.table.ts
+      - server/src/services/asset.service.gallery.spec.ts
+      - server/src/services/system-config.service.gallery.spec.ts
+      - server/test/medium/specs/gallery/derived-image.repository.spec.ts
+      - web/src/lib/gallery/components/admin/image-preset-settings.svelte
+      - web/src/routes/admin/system-settings/ImageSettings.gallery.spec.ts
+      - e2e/src/specs/server/api/derived-image.e2e-spec.ts
+    upstream_extension_paths:
+      - native/crates/native_core/src/lib.rs
+      - native/crates/native_core_node/src/lib.rs
+      - server/src/dtos/asset-media.dto.ts
+      - server/src/dtos/config.dto.ts
+      - server/src/enum.ts
+      - server/src/repositories/integrity.repository.ts
+      - server/src/services/asset-media.service.ts
+      - server/src/services/asset.service.ts
+      - server/src/services/queue.service.ts
+      - server/src/services/queue.service.spec.ts
+      - server/src/services/system-config.service.spec.ts
+      - web/src/routes/admin/system-settings/ImageSettings.svelte
+      - docs/docs/administration/system-settings.md
+      - docs/docs/install/config-file.md
+    expected_symbols:
+      server/src/dtos/asset-media.dto.ts:
+        - ImagePresetQuery
+      server/src/dtos/config.dto.ts:
+        - GalleryImagePresetsSchema
+        - galleryImagePresetsDefaults
+      server/src/repositories/integrity.repository.ts:
+        - asset_derived_file
+      server/src/services/asset-media.service.ts:
+        - derivedImages.view
+      server/src/services/asset.service.ts:
+        - derivedImagePaths
+      server/src/services/queue.service.ts:
+        - AssetDerivedFileCleanup
+      web/src/routes/admin/system-settings/ImageSettings.svelte:
+        - ImagePresetSettings
+    database:
+      tables: [asset_derived_file]
+      migration_globs:
+        - server/src/schema/migrations-gallery/*AssetDerivedFile.ts
+      # recorded in inReveal's databases, so this name must keep existing
+      expected_migrations:
+        - server/src/schema/migrations-gallery/1793400000000-AddAssetDerivedFile.ts
+    required_checks: [ci-invariants-check, storage-migration-tests]
+
 checks:
   e2e-rebase-smoke:
     command: make e2e-rebase-smoke

@@ -468,6 +468,8 @@ export class AssetService extends BaseService {
     // DB cascade (asset_face → shared_space_person_face) are deleted.  The onAssetDelete
     // handler in SharedSpaceService receives this data and recounts/cleans up after the delete.
     const affectedSpacePersons = await this.sharedSpaceRepository.getSpacePersonsForAsset(id);
+    // inReveal: derived images, read here for the same reason: their rows go with the asset, their files do not
+    const derivedImagePaths = await this.derivedImageRepository.getPaths(id);
 
     // The delete cascades into asset_face, which makes Postgres lock shared_space_person rows to
     // null out representativeFaceId. Those locks are taken in face order, so they can cycle against
@@ -512,6 +514,7 @@ export class AssetService extends BaseService {
       assetFiles.editedPreviewFile?.path,
       assetFiles.editedThumbnailFile?.path,
       assetFiles.encodedVideoFile?.path,
+      ...derivedImagePaths,
     ];
 
     if (deleteOnDisk) {

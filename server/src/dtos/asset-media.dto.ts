@@ -3,6 +3,7 @@ import z from 'zod';
 import { HistoryBuilder } from 'src/decorators.js';
 import { AssetMetadataUpsertItemSchema } from 'src/dtos/asset.dto.js';
 import { ApiCustomExtension, AssetVisibilitySchema } from 'src/enum.js';
+import { ImagePresetQuery } from 'src/gallery/dtos/image-preset.dto.js';
 import { JsonParsed, isoDatetimeToDate, stringToBool } from 'src/validation.js';
 
 export enum AssetMediaSize {
@@ -66,6 +67,7 @@ export class AssetMediaOptionsDto extends createZodDto({
       .getExtensions(),
   ),
   edited: stringToBool.default(false).optional().describe('Return edited asset if available'),
+  ...ImagePresetQuery, // inReveal: derived image presets
 }) {}
 
 export class AssetMediaCreateDto extends createZodDto(AssetMediaCreateSchema) {}

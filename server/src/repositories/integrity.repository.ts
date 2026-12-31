@@ -133,6 +133,12 @@ export class IntegrityRepository {
           .select('asset_face_video_frame.path as path')
           .where('asset_face_video_frame.path', 'in', paths),
       )
+      .union((eb) =>
+        eb
+          .selectFrom('asset_derived_file') // inReveal: derived image presets
+          .select('asset_derived_file.path as path')
+          .where('asset_derived_file.path', 'in', paths),
+      )
       .execute();
   }
 

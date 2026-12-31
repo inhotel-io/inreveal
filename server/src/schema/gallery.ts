@@ -1,6 +1,7 @@
 import { AlbumSpaceAssetAuditTable } from 'src/schema/tables/album-space-asset-audit.table.js';
 import { AlbumSpaceAssetTable } from 'src/schema/tables/album-space-asset.table.js';
 import { AssetDataSaverVideoTable } from 'src/schema/tables/asset-data-saver-video.table.js';
+import { AssetDerivedFileTable } from 'src/schema/tables/asset-derived-file.table.js';
 import { AssetDuplicateChecksumTable } from 'src/schema/tables/asset-duplicate-checksum.table.js';
 import { AssetFaceCreatorTable } from 'src/schema/tables/asset-face-creator.table.js';
 import { AssetFaceVideoFrameTable } from 'src/schema/tables/asset-face-video-frame.table.js';
@@ -74,6 +75,7 @@ export const galleryTables = [
   AlbumSpaceAssetTable,
   AlbumSpaceAssetAuditTable,
   AssetDataSaverVideoTable,
+  AssetDerivedFileTable,
   AssetDuplicateChecksumTable,
   AssetFaceCreatorTable,
   AssetFavoriteTable,
@@ -144,6 +146,7 @@ export interface GalleryDB {
   album_space_asset: AlbumSpaceAssetTable;
   album_space_asset_audit: AlbumSpaceAssetAuditTable;
   asset_data_saver_video: AssetDataSaverVideoTable;
+  asset_derived_file: AssetDerivedFileTable;
   asset_duplicate_checksum: AssetDuplicateChecksumTable;
   asset_face_creator: AssetFaceCreatorTable;
   asset_favorite: AssetFavoriteTable;

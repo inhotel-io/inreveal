@@ -6,6 +6,7 @@ import type { IAssetEditJob } from 'src/gallery/types.js';
 import { assetEditJobData, sendAssetEditReady } from 'src/gallery/utils/asset-edit-ready.js';
 import type { AssetUpdateRepositories } from 'src/gallery/utils/asset-update-hooks.js';
 import { BackendMediaServer } from 'src/gallery/utils/backend-media-server.js';
+import { DerivedImageServer } from 'src/gallery/utils/derived-image-server.js';
 import { PersonViewerReads } from 'src/gallery/utils/person-viewer-reads.js';
 import { computePhysicalUsage } from 'src/gallery/utils/storage-usage.js';
 import { VideoFaceDetector } from 'src/gallery/utils/video-face-detector.js';
@@ -100,10 +101,12 @@ export abstract class GalleryBaseService {
   declare protected dataSaverVideoRepository: GalleryRepositories['dataSaverVideoRepository'];
   declare protected videoFaceRepository: GalleryRepositories['videoFaceRepository'];
   declare protected personCoverRepository: GalleryRepositories['personCoverRepository'];
+  declare protected derivedImageRepository: GalleryRepositories['derivedImageRepository'];
 
   declare protected identityMergePropagationService: IdentityMergePropagationService;
   declare protected faceAssignmentService: FaceAssignmentService;
   declare protected backendMedia: BackendMediaServer;
+  declare protected derivedImages: DerivedImageServer;
   declare protected videoFaces: VideoFaceDetector;
   declare protected personViewerReads: PersonViewerReads;
 
@@ -139,6 +142,15 @@ export abstract class GalleryBaseService {
       mediaRepository: this.mediaRepository,
       storageRepository: this.storageRepository,
       videoFaceRepository: this.videoFaceRepository,
+      getConfig: (options) => this.getConfig(options),
+    });
+    this.derivedImages = new DerivedImageServer({
+      backendMedia: this.backendMedia,
+      derivedImageRepository: this.derivedImageRepository,
+      jobRepository: this.jobRepository,
+      logger: this.logger,
+      mediaRepository: this.mediaRepository,
+      storageRepository: this.storageRepository,
       getConfig: (options) => this.getConfig(options),
     });
     this.videoFaces = new VideoFaceDetector({
@@ -178,16 +190,17 @@ export abstract class GalleryBaseService {
 
   /**
   Fork files the thumbnail folder holds beside upstream's asset files, for IntegrityService's untracked-files scan:
-  Spatial Scene depth maps and the best frames of video faces. In every scanned folder, also the files a job is still
-  writing beside its output (a video trim, a thumbnail), which no row names.
+  Spatial Scene depth maps, the best frames of video faces and derived images. In every scanned folder, also the files
+  a job is still writing beside its output (a video trim, a thumbnail), which no row names.
   */
   protected async getGalleryThumbnailFolderPaths(paths: string[]): Promise<{ path: string }[]> {
-    const [depthMaps, videoFaceFrames, workFiles] = await Promise.all([
+    const [depthMaps, videoFaceFrames, derivedImages, workFiles] = await Promise.all([
       this.spatialSceneRepository.getPathsByPaths(paths),
       this.videoFaceRepository.getPathsByPaths(paths),
+      this.derivedImageRepository.getPathsByPaths(paths),
       findWorkFilesInUse(paths, (path) => this.storageRepository.stat(path)),
     ]);
-    return [...depthMaps, ...videoFaceFrames, ...workFiles.map((path) => ({ path }))];
+    return [...depthMaps, ...videoFaceFrames, ...derivedImages, ...workFiles.map((path) => ({ path }))];
   }
 
   /** Fork: what this viewer may see on a surface — see src/utils/viewer-scope.ts. */

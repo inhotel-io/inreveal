@@ -7431,6 +7431,16 @@
             }
           },
           {
+            "description": "Derived image preset name (see system config image.presets). Requires width.",
+            "in": "query",
+            "name": "preset",
+            "required": false,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+              "type": "string"
+            }
+          },
+          {
             "in": "query",
             "name": "size",
             "required": false,
@@ -7456,6 +7466,17 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Output width in pixels; must be one of the widths configured for the preset",
+            "in": "query",
+            "name": "width",
+            "required": false,
+            "schema": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
             }
           }
         ],
@@ -32761,6 +32782,17 @@
           "fullsize": {
             "$ref": "#/components/schemas/AdminConfigGeneratedFullsizeImageDto"
           },
+          "presets": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/AdminConfigImagePresetDto"
+            },
+            "default": {},
+            "description": "Derived image presets, keyed by name. Empty unless an admin adds one.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
           "preview": {
             "$ref": "#/components/schemas/AdminConfigGeneratedImageDto"
           },
@@ -32774,6 +32806,46 @@
           "fullsize",
           "preview",
           "thumbnail"
+        ],
+        "type": "object"
+      },
+      "AdminConfigImagePresetDto": {
+        "properties": {
+          "aspectRatio": {
+            "description": "Aspect ratio as W:H, e.g. \"16:9\" or \"1:1\". The output height is derived from it.",
+            "pattern": "^\\d{1,4}:\\d{1,4}$",
+            "type": "string"
+          },
+          "format": {
+            "$ref": "#/components/schemas/ImageFormat",
+            "default": "webp"
+          },
+          "position": {
+            "$ref": "#/components/schemas/ImagePresetPosition",
+            "default": "center"
+          },
+          "quality": {
+            "default": 80,
+            "description": "Quality",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "widths": {
+            "description": "Output widths (px) a client may request for this preset",
+            "items": {
+              "maximum": 8192,
+              "minimum": 16,
+              "type": "integer"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "aspectRatio",
+          "widths"
         ],
         "type": "object"
       },
@@ -39612,6 +39684,15 @@
         ],
         "type": "string"
       },
+      "ImagePresetPosition": {
+        "description": "Where to crop from when the source aspect differs",
+        "enum": [
+          "center",
+          "attention",
+          "entropy"
+        ],
+        "type": "string"
+      },
       "IntegrityReport": {
         "description": "Integrity report type",
         "enum": [
@@ -39774,6 +39855,7 @@
           "SpacePersonCover",
           "AssetEncodeDataSaverVideoQueueAll",
           "AssetEncodeDataSaverVideo",
+          "AssetDerivedFileCleanup",
           "WorkflowAssetTrigger",
           "IntegrityUntrackedFilesQueueAll",
           "IntegrityUntrackedFiles",

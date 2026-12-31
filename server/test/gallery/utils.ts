@@ -2,6 +2,7 @@ import { Mocked } from 'vitest';
 import { AssetFileType } from 'src/enum.js';
 import { CleanupRepository } from 'src/gallery/repositories/cleanup.repository.js';
 import { DataSaverVideoRepository } from 'src/gallery/repositories/data-saver-video.repository.js';
+import { DerivedImageRepository } from 'src/gallery/repositories/derived-image.repository.js';
 import { FaceSearchRepository } from 'src/gallery/repositories/face-search.repository.js';
 import { FilterSuggestionRepository } from 'src/gallery/repositories/filter-suggestion.repository.js';
 import { GalleryAssetRepository } from 'src/gallery/repositories/gallery-asset.repository.js';
@@ -72,6 +73,7 @@ export type GalleryServiceOverrides = {
   dataSaverVideo: DataSaverVideoRepository;
   videoFace: VideoFaceRepository;
   personCover: PersonCoverRepository;
+  derivedImage: DerivedImageRepository;
 };
 
 export const getGalleryMocks = (loggerMock: { setContext: () => void }) => {
@@ -108,6 +110,7 @@ export const getGalleryMocks = (loggerMock: { setContext: () => void }) => {
     dataSaverVideo: automock(DataSaverVideoRepository, { strict: false }),
     videoFace: automock(VideoFaceRepository, { strict: false }),
     personCover: automock(PersonCoverRepository, { strict: false }),
+    derivedImage: automock(DerivedImageRepository, { strict: false }),
   };
 
   mocks.galleryAsset.getOwnedManifestAssets.mockResolvedValue([]);
@@ -118,6 +121,9 @@ export const getGalleryMocks = (loggerMock: { setContext: () => void }) => {
   mocks.spatialScene.getPathsByPaths.mockResolvedValue([]);
   mocks.dataSaverVideo.getPathsByPaths.mockResolvedValue([]);
   mocks.videoFace.getPathsByPaths.mockResolvedValue([]);
+  mocks.derivedImage.getPathsByPaths.mockResolvedValue([]);
+  // AssetService.handleAssetDeletion reads them before the asset goes.
+  mocks.derivedImage.getPaths.mockResolvedValue([]);
   // Every pet purge reads the frame files it is about to orphan (specs/2026-11-16-video-pet-detection-design.md).
   mocks.petFace.getPetFramePaths.mockResolvedValue([]);
   // FaceAssignmentService asks which spaces to match again after every placement (#1227).
@@ -174,5 +180,6 @@ export const newGalleryRepositories = (
     overrides.dataSaverVideo || (mocks.dataSaverVideo as As<DataSaverVideoRepository>),
     overrides.videoFace || (mocks.videoFace as As<VideoFaceRepository>),
     overrides.personCover || (mocks.personCover as As<PersonCoverRepository>),
+    overrides.derivedImage || (mocks.derivedImage as As<DerivedImageRepository>),
   );
 };

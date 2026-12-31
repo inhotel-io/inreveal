@@ -181,6 +181,9 @@ export type GalleryJobItem =
   | { name: JobName.AssetEncodeDataSaverVideoQueueAll; data: IBaseJob }
   | { name: JobName.AssetEncodeDataSaverVideo; data: IEntityJob }
 
+  // inReveal: derived image presets
+  | { name: JobName.AssetDerivedFileCleanup; data?: IBaseJob }
+
   // Storage Backend Migration
   | { name: JobName.StorageBackendMigrationQueueAll; data: IStorageMigrationQueueAllJob }
   | { name: JobName.StorageBackendMigrationSingle; data: IStorageMigrationJob }

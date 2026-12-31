@@ -4,6 +4,7 @@
   import SettingSwitch from '#lib/components/shared-components/settings/SettingSwitch.svelte';
   import SystemConfigButtonRow from '#lib/components/shared-components/settings/SystemConfigButtonRow.svelte';
   import { SettingInputFieldType } from '#lib/constants.ts';
+  import ImagePresetSettings from '#lib/gallery/components/admin/image-preset-settings.svelte';
   import { createPreloadedQuery } from '#lib/queries/client.ts';
   import { getAdminConfigQuery } from '#lib/queries/config-admin.query.ts';
   import { Colorspace, ImageEffort, ImageFormat } from '@immich/sdk';
@@ -240,6 +241,9 @@
             disabled={!configToEdit.image.fullsize.enabled || configToEdit.image.fullsize.format !== ImageFormat.Jpeg}
           />
         </SettingAccordion>
+
+        <!-- inReveal: derived image presets -->
+        <ImagePresetSettings bind:configToEdit {config} />
 
         <div class="mt-4">
           <SettingSwitch

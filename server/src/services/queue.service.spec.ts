@@ -366,6 +366,7 @@ describe(QueueService.name, () => {
         { name: JobName.AuthChallengeCleanup },
         { name: JobName.HlsSessionCleanup },
         { name: JobName.AuditTableCleanup },
+        { name: JobName.AssetDerivedFileCleanup }, // inReveal: derived image presets
         { name: JobName.SharedSpaceAlbumGrantReconcileSweep },
         { name: JobName.MemoryGenerate },
         { name: JobName.UserSyncUsage },

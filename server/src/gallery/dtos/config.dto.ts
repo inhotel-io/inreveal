@@ -421,4 +421,6 @@ export const galleryConfigPaths = [
   'nightlyTasks.clusterNewPets',
   // Data Saver video (src/gallery/dtos/data-saver-video.dto.ts), spread into the upstream FFmpeg section
   'ffmpeg.dataSaver',
+  // inReveal: derived image presets (src/gallery/dtos/image-preset.dto.ts), added to the upstream image section
+  'image.presets',
 ];

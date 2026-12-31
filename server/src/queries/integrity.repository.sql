@@ -115,6 +115,13 @@ from
   "asset_face_video_frame"
 where
   "asset_face_video_frame"."path" in $6
+union
+select
+  "asset_derived_file"."path" as "path"
+from
+  "asset_derived_file"
+where
+  "asset_derived_file"."path" in $7
 
 -- IntegrityRepository.getAssetCount
 select

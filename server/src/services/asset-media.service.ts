@@ -267,6 +267,10 @@ export class AssetMediaService extends BaseService {
     await this.requireAccess({ auth, permission: Permission.AssetView, ids: [id] });
 
     const edited = isEditedOnly(auth, dto.edited);
+    // inReveal: derived image presets
+    if (dto.preset !== undefined || dto.width !== undefined) {
+      return this.derivedImages.view(auth, id, dto, edited);
+    }
     const size = (dto.size ?? AssetMediaSize.THUMBNAIL) as unknown as AssetFileType;
     const { originalPath, originalFileName, path } = await this.assetRepository.getForThumbnail(id, size, edited);
 
