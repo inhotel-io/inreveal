@@ -1,47 +1,22 @@
-import { createZodDto } from 'nestjs-zod';
-import { HistoryBuilder } from 'src/decorators';
-import { AssetMetadataUpsertItemSchema } from 'src/dtos/asset.dto';
-import { AssetVisibilitySchema } from 'src/enum';
-import { IMAGE_PRESET_NAME_PATTERN } from 'src/utils/image-preset';
-import { isoDatetimeToDate, JsonParsed, stringToBool } from 'src/validation';
+import { createZodDto } from '@immich/nestjs-standard-schema/zod';
 import z from 'zod';
+import { HistoryBuilder } from 'src/decorators.js';
+import { AssetMetadataUpsertItemSchema } from 'src/dtos/asset.dto.js';
+import { ApiCustomExtension, AssetVisibilitySchema } from 'src/enum.js';
+import { ImagePresetQuery } from 'src/gallery/dtos/image-preset.dto.js';
+import { JsonParsed, isoDatetimeToDate, stringToBool } from 'src/validation.js';
 
 export enum AssetMediaSize {
-  Original = 'original',
   /**
-   * An full-sized image extracted/converted from non-web-friendly formats like RAW/HIF.
-   * or otherwise the original image itself.
-   */
+  An full-sized image extracted/converted from non-web-friendly formats like RAW/HIF.
+  or otherwise the original image itself.
+  */
   FULLSIZE = 'fullsize',
   PREVIEW = 'preview',
   THUMBNAIL = 'thumbnail',
 }
 
 const AssetMediaSizeSchema = z.enum(AssetMediaSize).describe('Asset media size').meta({ id: 'AssetMediaSize' });
-
-const AssetMediaOptionsSchema = z
-  .object({
-    size: AssetMediaSizeSchema.optional().meta(
-      new HistoryBuilder()
-        .updated('v3', "Specifying 'original' is deprecated. Use the original endpoint directly instead")
-        .getExtensions(),
-    ),
-    edited: stringToBool.default(false).optional().describe('Return edited asset if available'),
-    // Gallery-fork: derived image presets. When `preset` is given, `size` is ignored and the response is
-    // an exact-dimension variant rendered on demand from the admin-configured preset.
-    preset: z
-      .string()
-      .regex(IMAGE_PRESET_NAME_PATTERN)
-      .optional()
-      .describe('Derived image preset name (see system config image.presets). Requires width.'),
-    width: z.coerce
-      .number()
-      .int()
-      .positive()
-      .optional()
-      .describe('Output width in pixels; must be one of the widths configured for the preset'),
-  })
-  .meta({ id: 'AssetMediaOptionsDto' });
 
 export enum UploadFieldName {
   ASSET_DATA = 'assetData',
@@ -54,8 +29,15 @@ const AssetMediaBaseSchema = z.object({
   fileModifiedAt: isoDatetimeToDate.describe('File modification date'),
   duration: z.coerce.number().int().min(0).optional().describe('Duration in milliseconds (for videos)'),
   filename: z.string().optional().describe('Filename'),
-  /** The properties below are added to correctly generate the API docs and client SDKs. Validation should be handled in the controller. */
-  [UploadFieldName.ASSET_DATA]: z.any().describe('Asset file data').meta({ type: 'string', format: 'binary' }),
+  /**
+  The properties below are added to correctly generate the API docs and client SDKs. Validation should be handled
+  in the controller. File parts never reach the request body, so they must be optional here
+  */
+  [UploadFieldName.ASSET_DATA]: z
+    .any()
+    .optional()
+    .describe('Asset file data')
+    .meta({ type: 'string', format: 'binary', [ApiCustomExtension.Required]: true }),
 });
 
 const AssetMediaCreateSchema = AssetMediaBaseSchema.extend({
@@ -77,12 +59,19 @@ const AssetBulkUploadCheckItemSchema = z
   })
   .meta({ id: 'AssetBulkUploadCheckItem' });
 
-const AssetBulkUploadCheckSchema = z
-  .object({
-    assets: z.array(AssetBulkUploadCheckItemSchema).describe('Assets to check'),
-  })
-  .meta({ id: 'AssetBulkUploadCheckDto' });
+export class AssetMediaOptionsDto extends createZodDto({
+  size: AssetMediaSizeSchema.optional().meta(
+    new HistoryBuilder()
+      .updated('v3', "Specifying 'original' is deprecated. Use the original endpoint directly instead")
+      .updated('v4.0.0', "Specifying 'original' is no longer supported. Use the original endpoint instead")
+      .getExtensions(),
+  ),
+  edited: stringToBool.default(false).optional().describe('Return edited asset if available'),
+  ...ImagePresetQuery, // inReveal: derived image presets
+}) {}
 
-export class AssetMediaOptionsDto extends createZodDto(AssetMediaOptionsSchema) {}
 export class AssetMediaCreateDto extends createZodDto(AssetMediaCreateSchema) {}
-export class AssetBulkUploadCheckDto extends createZodDto(AssetBulkUploadCheckSchema) {}
+
+export class AssetBulkUploadCheckDto extends createZodDto({
+  assets: z.array(AssetBulkUploadCheckItemSchema).describe('Assets to check'),
+}) {}

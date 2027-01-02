@@ -1,10 +1,8 @@
-import { createZodDto } from 'nestjs-zod';
-import { Place } from 'src/database';
-import { HistoryBuilder } from 'src/decorators';
-import { AlbumResponseSchema } from 'src/dtos/album.dto';
-import { AssetResponseSchema } from 'src/dtos/asset-response.dto';
-import { ScopedPrimaryProfileSchema } from 'src/dtos/person.dto';
-import { TimeBucketsResponseSchema } from 'src/dtos/time-bucket.dto';
+import { createZodDto } from '@immich/nestjs-standard-schema/zod';
+import z from 'zod';
+import { Place } from 'src/database.js';
+import { HistoryBuilder } from 'src/decorators.js';
+import { AssetResponseSchema } from 'src/dtos/asset-response.dto.js';
 import {
   AssetOrder,
   AssetOrderSchema,
@@ -12,47 +10,54 @@ import {
   AssetVisibilitySchema,
   SearchOrderField,
   SearchOrderFieldSchema,
-} from 'src/enum';
-import { boundedTextFilter, IsNotSiblingOf, isoDatetimeToDate, nonEmptyPartial, stringToBool } from 'src/validation';
-import z from 'zod';
+} from 'src/enum.js';
+import {
+  GalleryMetadataSearchExtension,
+  GallerySearchAssetResponseExtension,
+  GallerySearchFilterExtension,
+  GallerySearchPeopleExtension,
+  GallerySearchResponseExtension,
+  GallerySearchSuggestionExtension,
+  GallerySmartSearchExtension,
+  GalleryStatisticsSearchExtension,
+  withGallerySuggestionScope,
+} from 'src/gallery/dtos/search.dto.js';
+import { isoDatetimeToDate, nonEmptyPartial, stringToBool } from 'src/validation.js';
 
-const UUID_PATTERN = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
-const ScopedPersonTokenSchema = z
-  .string()
-  .regex(new RegExp(`^(?:${UUID_PATTERN}|person:${UUID_PATTERN}|space-person:${UUID_PATTERN})$`))
-  .describe('Legacy person ID or scoped identity filter token');
+const ADDED_V3_2 = new HistoryBuilder().added('v3.2.0').getExtensions();
 
-const BaseSearchSchema = z.object({
-  libraryId: z.uuidv4().nullish().describe('Library ID to filter by'),
-  type: AssetTypeSchema.optional(),
-  isEncoded: z.boolean().optional().describe('Filter by encoded status'),
-  isFavorite: z.boolean().optional().describe('Filter by favorite status'),
-  isMotion: z.boolean().optional().describe('Filter by motion photo status'),
-  isOffline: z.boolean().optional().describe('Filter by offline status'),
-  visibility: AssetVisibilitySchema.optional(),
-  createdBefore: isoDatetimeToDate.optional().describe('Filter by creation date (before)'),
-  createdAfter: isoDatetimeToDate.optional().describe('Filter by creation date (after)'),
-  updatedBefore: isoDatetimeToDate.optional().describe('Filter by update date (before)'),
-  updatedAfter: isoDatetimeToDate.optional().describe('Filter by update date (after)'),
-  trashedBefore: isoDatetimeToDate.optional().describe('Filter by trash date (before)'),
-  trashedAfter: isoDatetimeToDate.optional().describe('Filter by trash date (after)'),
-  takenBefore: isoDatetimeToDate.optional().describe('Filter by taken date (before)'),
-  takenAfter: isoDatetimeToDate.optional().describe('Filter by taken date (after)'),
-  city: z.string().nullable().optional().describe('Filter by city name'),
-  state: z.string().nullable().optional().describe('Filter by state/province name'),
-  country: z.string().nullable().optional().describe('Filter by country name'),
-  make: z.string().nullable().optional().describe('Filter by camera make'),
-  model: z.string().nullable().optional().describe('Filter by camera model'),
-  lensModel: z.string().nullable().optional().describe('Filter by lens model'),
-  ownerId: z
-    .uuidv4()
-    .optional()
-    .describe('Filter by asset owner (contributor). Narrows within the current scope; never widens it.'),
-  isNotInAlbum: z.boolean().optional().describe('Filter assets not in any album'),
-  isInAlbum: z.boolean().optional().describe('Filter assets in at least one album'),
-  personIds: z.array(ScopedPersonTokenSchema).optional().describe('Filter by person IDs'),
-  tagIds: z.array(z.uuidv4()).nullish().describe('Filter by tag IDs'),
-  albumIds: z.array(z.uuidv4()).optional().describe('Filter by album IDs'),
+// fields deprecated in favor of the structured filter tree
+const DEPRECATED_FLAT_FIELD = {
+  ...new HistoryBuilder().added('v1').stable('v2').deprecated('v3.2.0').getExtensions(),
+  deprecated: true,
+};
+
+const UpstreamBaseSearchSchema = z.object({
+  libraryId: z.uuidv4().nullish().describe('Library ID to filter by').meta(DEPRECATED_FLAT_FIELD),
+  type: AssetTypeSchema.optional().meta(DEPRECATED_FLAT_FIELD),
+  isEncoded: z.boolean().optional().describe('Filter by encoded status').meta(DEPRECATED_FLAT_FIELD),
+  isFavorite: z.boolean().optional().describe('Filter by favorite status').meta(DEPRECATED_FLAT_FIELD),
+  isMotion: z.boolean().optional().describe('Filter by motion photo status').meta(DEPRECATED_FLAT_FIELD),
+  isOffline: z.boolean().optional().describe('Filter by offline status').meta(DEPRECATED_FLAT_FIELD),
+  visibility: AssetVisibilitySchema.optional().meta(DEPRECATED_FLAT_FIELD),
+  createdBefore: isoDatetimeToDate.optional().describe('Filter by creation date (before)').meta(DEPRECATED_FLAT_FIELD),
+  createdAfter: isoDatetimeToDate.optional().describe('Filter by creation date (after)').meta(DEPRECATED_FLAT_FIELD),
+  updatedBefore: isoDatetimeToDate.optional().describe('Filter by update date (before)').meta(DEPRECATED_FLAT_FIELD),
+  updatedAfter: isoDatetimeToDate.optional().describe('Filter by update date (after)').meta(DEPRECATED_FLAT_FIELD),
+  trashedBefore: isoDatetimeToDate.optional().describe('Filter by trash date (before)').meta(DEPRECATED_FLAT_FIELD),
+  trashedAfter: isoDatetimeToDate.optional().describe('Filter by trash date (after)').meta(DEPRECATED_FLAT_FIELD),
+  takenBefore: isoDatetimeToDate.optional().describe('Filter by taken date (before)').meta(DEPRECATED_FLAT_FIELD),
+  takenAfter: isoDatetimeToDate.optional().describe('Filter by taken date (after)').meta(DEPRECATED_FLAT_FIELD),
+  city: z.string().nullable().optional().describe('Filter by city name').meta(DEPRECATED_FLAT_FIELD),
+  state: z.string().nullable().optional().describe('Filter by state/province name').meta(DEPRECATED_FLAT_FIELD),
+  country: z.string().nullable().optional().describe('Filter by country name').meta(DEPRECATED_FLAT_FIELD),
+  make: z.string().nullable().optional().describe('Filter by camera make').meta(DEPRECATED_FLAT_FIELD),
+  model: z.string().nullable().optional().describe('Filter by camera model').meta(DEPRECATED_FLAT_FIELD),
+  lensModel: z.string().nullable().optional().describe('Filter by lens model').meta(DEPRECATED_FLAT_FIELD),
+  isNotInAlbum: z.boolean().optional().describe('Filter assets not in any album').meta(DEPRECATED_FLAT_FIELD),
+  personIds: z.array(z.uuidv4()).optional().describe('Filter by person IDs').meta(DEPRECATED_FLAT_FIELD),
+  tagIds: z.array(z.uuidv4()).nullish().describe('Filter by tag IDs').meta(DEPRECATED_FLAT_FIELD),
+  albumIds: z.array(z.uuidv4()).optional().describe('Filter by album IDs').meta(DEPRECATED_FLAT_FIELD),
   rating: z
     .int()
     .min(1)
@@ -65,109 +70,24 @@ const BaseSearchSchema = z.object({
         .stable('v2')
         .updated('v2.6.0', 'Using -1 as a rating is deprecated and will be removed in the next major version.')
         .updated('v3', 'Using -1 as a rating is no longer valid.')
+        .deprecated('v3.2.0')
         .getExtensions(),
+      deprecated: true,
     }),
-  ocr: boundedTextFilter().optional().describe('Filter by OCR text content'),
-  spaceId: z.uuidv4().optional().describe('Shared space ID to filter by'),
-  spacePersonIds: z.array(z.uuidv4()).optional().describe('Shared space person IDs to filter by'),
-  withSharedSpaces: z.boolean().optional().describe('Include shared spaces the user is a member of'),
+  ocr: z.string().optional().describe('Filter by OCR text content').meta(DEPRECATED_FLAT_FIELD),
 });
+const BaseSearchSchema = UpstreamBaseSearchSchema.extend(GallerySearchFilterExtension);
 
 const BaseSearchWithResultsSchema = BaseSearchSchema.extend({
-  withDeleted: z.boolean().optional().describe('Include deleted assets'),
+  withDeleted: z.boolean().optional().describe('Include deleted assets').meta(DEPRECATED_FLAT_FIELD),
   withExif: z.boolean().optional().describe('Include EXIF data in response'),
-  size: z.int().min(1).max(1000).optional().describe('Number of results to return'),
+  size: z.int().min(1).max(1000).default(250).describe('Number of results to return'),
 });
-
-const RandomSearchSchema = BaseSearchWithResultsSchema.extend({
-  withStacked: z.boolean().optional().describe('Include stacked assets'),
-  withPeople: z.boolean().optional().describe('Include people data in response'),
-}).meta({ id: 'RandomSearchDto' });
 
 const LargeAssetSearchSchema = BaseSearchWithResultsSchema.extend({
   minFileSize: z.coerce.number().int().min(0).optional().describe('Minimum file size in bytes'),
-  size: z.coerce.number().int().min(1).max(1000).optional().describe('Number of results to return'),
+  size: z.coerce.number().int().min(1).max(1000).default(250).describe('Number of results to return'),
 }).meta({ id: 'LargeAssetSearchDto' });
-
-const MetadataSearchSchema = RandomSearchSchema.extend({
-  id: z.uuidv4().optional().describe('Filter by asset ID'),
-  description: boundedTextFilter(z.string().trim()).optional().describe('Filter by description text'),
-  checksum: z.string().optional().describe('Filter by file checksum'),
-  originalFileName: boundedTextFilter(z.string().trim()).optional().describe('Filter by original file name'),
-  originalPath: z.string().optional().describe('Filter by original file path'),
-  previewPath: z.string().optional().describe('Filter by preview file path'),
-  thumbnailPath: z.string().optional().describe('Filter by thumbnail file path'),
-  encodedVideoPath: z.string().optional().describe('Filter by encoded video file path'),
-  order: AssetOrderSchema.default(AssetOrder.Desc).optional().describe('Sort order'),
-  page: z.int().min(1).optional().describe('Page number'),
-}).meta({ id: 'MetadataSearchDto' });
-
-const StatisticsSearchSchema = BaseSearchSchema.extend({
-  description: boundedTextFilter(z.string().trim()).optional().describe('Filter by description text'),
-}).meta({ id: 'StatisticsSearchDto' });
-
-const SmartSearchSchema = BaseSearchWithResultsSchema.extend({
-  query: z.string().trim().optional().describe('Natural language search query'),
-  queryAssetId: z.uuidv4().optional().describe('Asset ID to use as search reference'),
-  language: z.string().optional().describe('Search language code'),
-  order: AssetOrderSchema.optional().describe('Sort order (omit for relevance)'),
-  page: z.int().min(1).optional().describe('Page number'),
-  withSharedSpaces: z.boolean().optional().describe('Include shared spaces the user is a member of'),
-}).meta({ id: 'SmartSearchDto' });
-
-const SmartSearchFacetsSchema = BaseSearchSchema.pick({
-  type: true,
-  isFavorite: true,
-  isNotInAlbum: true,
-  isInAlbum: true,
-  takenBefore: true,
-  takenAfter: true,
-  city: true,
-  country: true,
-  make: true,
-  model: true,
-  personIds: true,
-  tagIds: true,
-  rating: true,
-  // An album detail page runs its page-aware search scoped to its own album, so the facets that
-  // drive that page's result count and time-bucket rail have to carry the same scope. Omitting it
-  // here does not merely lose a filter: zod strips the field, so the facets would silently describe
-  // the whole library beside a result grid showing one album.
-  albumIds: true,
-  spaceId: true,
-  spacePersonIds: true,
-})
-  .extend({
-    query: z.string().trim().optional().describe('Natural language search query'),
-    queryAssetId: z.uuidv4().optional().describe('Asset ID to use as search reference'),
-    language: z.string().optional().describe('Search language code'),
-    withSharedSpaces: z.boolean().optional().describe('Include shared spaces the user is a member of'),
-  })
-  .meta({ id: 'SmartSearchFacetsDto' });
-
-const SearchPlacesSchema = z
-  .object({
-    name: z.string().describe('Place name to search for'),
-  })
-  .meta({ id: 'SearchPlacesDto' });
-
-const SearchPeopleSchema = z
-  .object({
-    name: z.string().min(1).describe('Person name to search for'),
-    withHidden: stringToBool.optional().describe('Include hidden people'),
-    withSharedSpaces: stringToBool.optional().describe('Include shared spaces the user is a member of'),
-  })
-  .meta({ id: 'SearchPeopleDto' });
-
-const PlacesResponseSchema = z
-  .object({
-    name: z.string().describe('Place name'),
-    latitude: z.number().describe('Latitude coordinate'),
-    longitude: z.number().describe('Longitude coordinate'),
-    admin1name: z.string().optional().describe('Administrative level 1 name (state/province)'),
-    admin2name: z.string().optional().describe('Administrative level 2 name (county/district)'),
-  })
-  .meta({ id: 'PlacesResponseDto' });
 
 export enum SearchSuggestionType {
   COUNTRY = 'country',
@@ -185,252 +105,22 @@ const SearchSuggestionTypeSchema = z
 
 const SearchSuggestionRequestBaseSchema = z.object({
   type: SearchSuggestionTypeSchema,
-  albumId: z.uuidv4().optional().describe('Scope suggestions to a specific album'),
   country: z.string().optional().describe('Filter by country'),
-  city: z.string().optional().describe('Filter by city'),
   state: z.string().optional().describe('Filter by state/province'),
-  personIds: z
-    .preprocess((v) => (v === undefined ? undefined : Array.isArray(v) ? v : [v]), z.array(ScopedPersonTokenSchema))
-    .optional()
-    .describe('Filter by person IDs'),
-  tagIds: z
-    .preprocess((v) => (v === undefined ? undefined : Array.isArray(v) ? v : [v]), z.array(z.uuidv4()))
-    .optional()
-    .describe('Filter by tag IDs'),
-  rating: z.coerce.number().int().min(1).max(5).optional().describe('Filter by rating (1-5)'),
-  isFavorite: stringToBool.optional().describe('Filter by favorites'),
-  isNotInAlbum: stringToBool.optional().describe('Filter assets not in any album'),
-  isInAlbum: stringToBool.optional().describe('Filter assets in at least one album'),
   make: z.string().optional().describe('Filter by camera make'),
   model: z.string().optional().describe('Filter by camera model'),
   lensModel: z.string().optional().describe('Filter by lens model'),
-  // Contributor filter, not an ownership scope: it narrows within whatever scope the request
-  // already resolved (see FilterSuggestionFilterOptions.ownerId). Without a field here the
-  // ZodValidationPipe would silently strip it and the suggestion lists would not narrow.
-  ownerId: z.uuidv4().optional().describe('Filter by asset owner (contributor)'),
-  mediaType: AssetTypeSchema.optional().describe('Filter by asset type'),
-  takenAfter: isoDatetimeToDate.optional().describe('Filter suggestions by taken date (after)'),
-  takenBefore: isoDatetimeToDate.optional().describe('Filter suggestions by taken date (before)'),
-  spaceId: z.uuidv4().optional().describe('Scope suggestions to a specific shared space'),
-  withSharedSpaces: stringToBool.optional().describe('Include suggestions from shared spaces the user is a member of'),
   includeNull: stringToBool
     .optional()
     .describe('Include null values in suggestions')
     .meta(new HistoryBuilder().added('v1.111.0').stable('v2').getExtensions()),
+  ...GallerySearchSuggestionExtension,
 });
 
-const SearchSuggestionRequestSchema = SearchSuggestionRequestBaseSchema.pipe(
-  IsNotSiblingOf(SearchSuggestionRequestBaseSchema, 'albumId', ['spaceId']),
-)
-  .pipe(IsNotSiblingOf(SearchSuggestionRequestBaseSchema, 'albumId', ['withSharedSpaces']))
-  .meta({ id: 'SearchSuggestionRequestDto' });
-
-const TagSuggestionRequestSchema = z
-  .object({
-    spaceId: z.uuidv4().optional().describe('Scope suggestions to a specific shared space'),
-    withSharedSpaces: stringToBool
-      .optional()
-      .describe('Include suggestions from shared spaces the user is a member of'),
-    takenAfter: isoDatetimeToDate.optional().describe('Filter suggestions by taken date (after)'),
-    takenBefore: isoDatetimeToDate.optional().describe('Filter suggestions by taken date (before)'),
-  })
-  .meta({ id: 'TagSuggestionRequestDto' });
-
-const TagSuggestionResponseSchema = z
-  .object({
-    id: z.string().describe('Tag ID'),
-    value: z.string().describe('Tag value/name'),
-  })
-  .meta({ id: 'TagSuggestionResponseDto' });
-
-const FilterSuggestionsPersonSchema = z
-  .object({
-    id: z.string().describe('Person ID'),
-    name: z.string().describe('Person name'),
-    primaryProfile: ScopedPrimaryProfileSchema.optional().describe('Accessible profile used for thumbnails'),
-  })
-  .meta({ id: 'FilterSuggestionsPersonDto' });
-
-const FilterSuggestionsTagSchema = z
-  .object({
-    id: z.string().describe('Tag ID'),
-    value: z.string().describe('Tag value/name'),
-  })
-  .meta({ id: 'FilterSuggestionsTagDto' });
-
-const FilterSuggestionsResponseSchema = z
-  .object({
-    countries: z.array(z.string()).describe('Available countries'),
-    cameraMakes: z.array(z.string()).describe('Available camera makes'),
-    tags: z.array(FilterSuggestionsTagSchema).describe('Available tags'),
-    people: z.array(FilterSuggestionsPersonSchema).describe('Available people (named, non-hidden, with thumbnails)'),
-    ratings: z.array(z.number()).describe('Available ratings'),
-    mediaTypes: z.array(z.string()).describe('Available media types'),
-    hasUnnamedPeople: z.boolean().describe('Whether unnamed people exist in the filtered set'),
-    hasFavorites: z.boolean().describe('Whether any favourite exists in the filtered set, ignoring isFavorite'),
-    hasAssetsInAlbum: z.boolean().describe('Whether any filtered asset belongs to an album'),
-    hasAssetsNotInAlbum: z.boolean().describe('Whether any filtered asset belongs to no album'),
-  })
-  .meta({ id: 'FilterSuggestionsResponseDto' });
-
-const SmartSearchFacetsResponseSchema = z
-  .object({
-    total: z.int().nonnegative().describe('Exact count after applying all active smart-search filters'),
-    timeBuckets: z
-      .array(TimeBucketsResponseSchema)
-      .describe('Available monthly buckets for the smart-search result set'),
-    countries: z.array(z.string()).describe('Available countries'),
-    cities: z.array(z.string()).describe('Available cities for the current smart-search country scope'),
-    cameraMakes: z.array(z.string()).describe('Available camera makes'),
-    cameraModels: z.array(z.string()).describe('Available camera models for the current smart-search make scope'),
-    tags: z.array(FilterSuggestionsTagSchema).describe('Available tags'),
-    people: z.array(FilterSuggestionsPersonSchema).describe('Available people'),
-    ratings: z.array(z.number()).describe('Available ratings'),
-    mediaTypes: z.array(AssetTypeSchema).describe('Available media types'),
-    hasUnnamedPeople: z.boolean().describe('Whether unnamed people exist in the filtered smart-search set'),
-    hasFavorites: z.boolean().describe('Whether any favourite exists in the filtered set, ignoring isFavorite'),
-    hasAssetsInAlbum: z.boolean().describe('Whether any filtered asset belongs to an album'),
-    hasAssetsNotInAlbum: z.boolean().describe('Whether any filtered asset belongs to no album'),
-  })
-  .meta({ id: 'SmartSearchFacetsResponseDto' });
-
-const FilterSuggestionsRequestBaseSchema = z.object({
-  personIds: z
-    .preprocess((v) => (v === undefined ? undefined : Array.isArray(v) ? v : [v]), z.array(ScopedPersonTokenSchema))
-    .optional()
-    .describe('Filter by person IDs'),
-  country: z.string().optional().describe('Filter by country'),
-  state: z.string().optional().describe('Filter by state/province'),
-  city: z.string().optional().describe('Filter by city'),
-  make: z.string().optional().describe('Filter by camera make'),
-  model: z.string().optional().describe('Filter by camera model'),
-  lensModel: z.string().optional().describe('Filter by lens model'),
-  // See SearchSuggestionRequestBaseSchema.ownerId — a narrowing contributor filter, never a scope.
-  ownerId: z.uuidv4().optional().describe('Filter by asset owner (contributor)'),
-  tagIds: z
-    .preprocess((v) => (v === undefined ? undefined : Array.isArray(v) ? v : [v]), z.array(z.uuidv4()))
-    .optional()
-    .describe('Filter by tag IDs'),
-  rating: z.coerce.number().int().min(1).max(5).optional().describe('Filter by rating (1-5)'),
-  mediaType: AssetTypeSchema.optional().describe('Filter by asset type'),
-  isFavorite: stringToBool.optional().describe('Filter by favorites'),
-  isNotInAlbum: stringToBool.optional().describe('Filter assets not in any album'),
-  isInAlbum: stringToBool.optional().describe('Filter assets in at least one album'),
-  takenAfter: isoDatetimeToDate.optional().describe('Filter by taken date (after)'),
-  takenBefore: isoDatetimeToDate.optional().describe('Filter by taken date (before)'),
-  albumId: z.uuidv4().optional().describe('Scope to a specific album'),
-  spaceId: z.uuidv4().optional().describe('Scope to a specific shared space'),
-  withSharedSpaces: stringToBool.optional().describe('Include shared spaces the user is a member of'),
+const SearchSuggestionRequestSchema = withGallerySuggestionScope(SearchSuggestionRequestBaseSchema).meta({
+  id: 'SearchSuggestionRequestDto',
 });
 
-const FilterSuggestionsRequestSchema = FilterSuggestionsRequestBaseSchema.pipe(
-  IsNotSiblingOf(FilterSuggestionsRequestBaseSchema, 'albumId', ['spaceId']),
-)
-  .pipe(IsNotSiblingOf(FilterSuggestionsRequestBaseSchema, 'albumId', ['withSharedSpaces']))
-  .meta({ id: 'FilterSuggestionsRequestDto' });
-
-export class RandomSearchDto extends createZodDto(RandomSearchSchema) {}
-export class LargeAssetSearchDto extends createZodDto(LargeAssetSearchSchema) {}
-export class MetadataSearchDto extends createZodDto(MetadataSearchSchema) {}
-export class StatisticsSearchDto extends createZodDto(StatisticsSearchSchema) {}
-export class SmartSearchDto extends createZodDto(SmartSearchSchema) {}
-export class SmartSearchFacetsDto extends createZodDto(SmartSearchFacetsSchema) {}
-export class SmartSearchFacetsResponseDto extends createZodDto(SmartSearchFacetsResponseSchema) {}
-export class SearchPlacesDto extends createZodDto(SearchPlacesSchema) {}
-export class SearchPeopleDto extends createZodDto(SearchPeopleSchema) {}
-export class PlacesResponseDto extends createZodDto(PlacesResponseSchema) {}
-export class SearchSuggestionRequestDto extends createZodDto(SearchSuggestionRequestSchema) {}
-export class TagSuggestionRequestDto extends createZodDto(TagSuggestionRequestSchema) {}
-export class TagSuggestionResponseDto extends createZodDto(TagSuggestionResponseSchema) {}
-export class FilterSuggestionsPersonDto extends createZodDto(FilterSuggestionsPersonSchema) {}
-export class FilterSuggestionsTagDto extends createZodDto(FilterSuggestionsTagSchema) {}
-export class FilterSuggestionsResponseDto extends createZodDto(FilterSuggestionsResponseSchema) {}
-export class FilterSuggestionsRequestDto extends createZodDto(FilterSuggestionsRequestSchema) {}
-
-export function mapPlaces(place: Place): PlacesResponseDto {
-  return {
-    name: place.name,
-    latitude: place.latitude,
-    longitude: place.longitude,
-    admin1name: place.admin1Name ?? undefined,
-    admin2name: place.admin2Name ?? undefined,
-  };
-}
-
-const SearchFacetCountResponseSchema = z
-  .object({
-    count: z.int().min(0).describe('Number of assets with this facet value'),
-    value: z.string().describe('Facet value'),
-  })
-  .meta({ id: 'SearchFacetCountResponseDto' });
-
-const SearchFacetResponseSchema = z
-  .object({
-    fieldName: z.string().describe('Facet field name'),
-    counts: z.array(SearchFacetCountResponseSchema),
-  })
-  .meta({ id: 'SearchFacetResponseDto' });
-
-const SearchAlbumResponseSchema = z
-  .object({
-    total: z.int().min(0).describe('Total number of matching albums'),
-    count: z.int().min(0).describe('Number of albums in this page'),
-    items: z.array(AlbumResponseSchema),
-    facets: z.array(SearchFacetResponseSchema),
-  })
-  .meta({ id: 'SearchAlbumResponseDto' });
-
-const SearchAssetResponseSchema = z
-  .object({
-    total: z
-      .int()
-      .min(0)
-      .describe('Total number of matching assets')
-      .meta(new HistoryBuilder().deprecated('v3.0.0').getExtensions()),
-    count: z.int().min(0).describe('Number of assets in this page'),
-    items: z.array(AssetResponseSchema),
-    facets: z.array(SearchFacetResponseSchema),
-    nextPage: z.string().nullable().describe('Next page token'),
-  })
-  .meta({ id: 'SearchAssetResponseDto' });
-
-const SearchResponseSchema = z
-  .object({
-    albums: SearchAlbumResponseSchema,
-    assets: SearchAssetResponseSchema,
-  })
-  .meta({ id: 'SearchResponseDto' });
-
-export class SearchResponseDto extends createZodDto(SearchResponseSchema) {}
-
-const SearchStatisticsResponseSchema = z
-  .object({
-    total: z.int().describe('Total number of matching assets'),
-  })
-  .meta({ id: 'SearchStatisticsResponseDto' });
-
-export class SearchStatisticsResponseDto extends createZodDto(SearchStatisticsResponseSchema) {}
-
-const SearchExploreItemSchema = z
-  .object({
-    value: z.string().describe('Explore value'),
-    data: AssetResponseSchema,
-  })
-  .meta({ id: 'SearchExploreItem' });
-
-const SearchExploreResponseSchema = z
-  .object({
-    fieldName: z.string().describe('Explore field name'),
-    items: z.array(SearchExploreItemSchema),
-  })
-  .meta({ id: 'SearchExploreResponseDto' });
-
-export class SearchExploreResponseDto extends createZodDto(SearchExploreResponseSchema) {}
-
-// ─── UPSTREAM SEARCH V3 — DORMANT ───────────────────────────────
-// Not wired to any controller/service. The fork's live search runs on the legacy
-// path (searchAssetBuilderLegacy in search.repository.ts). Do not call from fork code.
-// Switch-over plan: specs/2026-07-23-search-v3-coexistence-design.md
 const IdFilterSchema = nonEmptyPartial({
   eq: z.uuidv4(),
   ne: z.uuidv4(),
@@ -475,23 +165,23 @@ const StringPatternFilterSchema = nonEmptyPartial({
 }).meta({ id: 'StringPatternFilter' });
 
 const numberRangeShape = {
-  lt: z.number(),
-  lte: z.number(),
-  gt: z.number(),
-  gte: z.number(),
-  in: z.array(z.number()).min(1),
-  notIn: z.array(z.number()).min(1),
+  lt: z.number().meta({ format: 'double' }),
+  lte: z.number().meta({ format: 'double' }),
+  gt: z.number().meta({ format: 'double' }),
+  gte: z.number().meta({ format: 'double' }),
+  in: z.array(z.number().meta({ format: 'double' })).min(1),
+  notIn: z.array(z.number().meta({ format: 'double' })).min(1),
 };
 
 const NumberFilterSchema = nonEmptyPartial({
-  eq: z.number(),
-  ne: z.number(),
+  eq: z.number().meta({ format: 'double' }),
+  ne: z.number().meta({ format: 'double' }),
   ...numberRangeShape,
 }).meta({ id: 'NumberFilter' });
 
 const NumberFilterNullableSchema = nonEmptyPartial({
-  eq: z.number().nullable(),
-  ne: z.number().nullable(),
+  eq: z.number().meta({ format: 'double' }).nullable(),
+  ne: z.number().meta({ format: 'double' }).nullable(),
   ...numberRangeShape,
 }).meta({ id: 'NumberFilterNullable' });
 
@@ -545,47 +235,56 @@ export const SearchOrderSchema = z
   })
   .meta({ id: 'SearchOrder' });
 
+const searchFilterBranchShape = {
+  id: IdFilterSchema,
+  libraryId: IdFilterNullableSchema,
+  type: EnumFilterAssetTypeSchema,
+  visibility: EnumFilterAssetVisibilitySchema,
+  isFavorite: BoolFilterSchema,
+  isMotion: BoolFilterSchema,
+  isOffline: BoolFilterSchema,
+  isEncoded: BoolFilterSchema,
+  hasAlbums: BoolFilterSchema,
+  hasPeople: BoolFilterSchema,
+  hasTags: BoolFilterSchema,
+  city: StringFilterNullableSchema,
+  state: StringFilterNullableSchema,
+  country: StringFilterNullableSchema,
+  make: StringFilterNullableSchema,
+  model: StringFilterNullableSchema,
+  lensModel: StringFilterNullableSchema,
+  description: StringPatternFilterSchema,
+  originalFileName: StringPatternFilterSchema,
+  originalPath: StringPatternFilterSchema,
+  ocr: StringSimilarityFilterSchema,
+  rating: NumberFilterNullableSchema,
+  fileSizeInBytes: NumberFilterSchema,
+  takenAt: DateFilterSchema,
+  createdAt: DateFilterSchema,
+  updatedAt: DateFilterSchema,
+  trashedAt: DateFilterNullableSchema,
+  personIds: IdsFilterSchema,
+  tagIds: IdsFilterSchema,
+  albumIds: IdsFilterSchema,
+  checksum: StringFilterSchema,
+  encodedVideoPath: StringFilterSchema,
+};
+
 const SearchFilterBranchSchema = z
-  .object({
-    id: IdFilterSchema,
-    libraryId: IdFilterNullableSchema,
-    type: EnumFilterAssetTypeSchema,
-    visibility: EnumFilterAssetVisibilitySchema,
-    isFavorite: BoolFilterSchema,
-    isMotion: BoolFilterSchema,
-    isOffline: BoolFilterSchema,
-    isEncoded: BoolFilterSchema,
-    hasAlbums: BoolFilterSchema,
-    hasPeople: BoolFilterSchema,
-    hasTags: BoolFilterSchema,
-    city: StringFilterNullableSchema,
-    state: StringFilterNullableSchema,
-    country: StringFilterNullableSchema,
-    make: StringFilterNullableSchema,
-    model: StringFilterNullableSchema,
-    lensModel: StringFilterNullableSchema,
-    description: StringPatternFilterSchema,
-    originalFileName: StringPatternFilterSchema,
-    originalPath: StringPatternFilterSchema,
-    ocr: StringSimilarityFilterSchema,
-    rating: NumberFilterNullableSchema,
-    fileSizeInBytes: NumberFilterSchema,
-    takenAt: DateFilterSchema,
-    createdAt: DateFilterSchema,
-    updatedAt: DateFilterSchema,
-    trashedAt: DateFilterNullableSchema,
-    personIds: IdsFilterSchema,
-    tagIds: IdsFilterSchema,
-    albumIds: IdsFilterSchema,
-    checksum: StringFilterSchema,
-    encodedVideoPath: StringFilterSchema,
-  })
+  .strictObject(searchFilterBranchShape)
   .partial()
+  .refine((branch) => Object.values(branch).some((value) => value !== undefined), {
+    message: 'At least one filter condition is required',
+  })
   .meta({ id: 'SearchFilterBranch' });
 
-export const SearchFilterSchema = SearchFilterBranchSchema.extend({
-  or: z.array(SearchFilterBranchSchema).min(1).optional(),
-}).meta({ id: 'SearchFilter' });
+export const SearchFilterSchema = z
+  .strictObject(searchFilterBranchShape)
+  .partial()
+  .extend({
+    or: z.array(SearchFilterBranchSchema).min(1).optional(),
+  })
+  .meta({ id: 'SearchFilter' });
 
 export type IdFilter = z.infer<typeof IdFilterSchema>;
 export type IdFilterNullable = z.infer<typeof IdFilterNullableSchema>;
@@ -600,3 +299,203 @@ export type DateFilterNullable = z.infer<typeof DateFilterNullableSchema>;
 export type SearchOrder = z.infer<typeof SearchOrderSchema>;
 export type SearchFilter = z.infer<typeof SearchFilterSchema>;
 export type SearchFilterBranch = z.infer<typeof SearchFilterBranchSchema>;
+
+const NEW_SHAPE_FIELDS = ['filter', 'orderBy', 'cursor'] as const;
+
+export const isNewShapeRequest = (dto: Partial<Record<(typeof NEW_SHAPE_FIELDS)[number], unknown>>): boolean =>
+  NEW_SHAPE_FIELDS.some((field) => dto[field] !== undefined);
+
+/** Whether every asset the branch can match is provably inside an (access-checked) album */
+export const isAlbumConfined = (branch: SearchFilterBranch): boolean =>
+  branch.albumIds?.any !== undefined || branch.albumIds?.all !== undefined;
+
+/** Whether every result of the whole filter is album-confined */
+export const isFullyAlbumConfined = (filter: SearchFilter): boolean =>
+  isAlbumConfined(filter) || (!!filter.or?.length && filter.or.every((branch) => isAlbumConfined(branch)));
+
+/**
+The structured shape and the deprecated flat search fields are mutually exclusive
+TODO(v4): remove together with the deprecated flat fields.
+*/
+const withShapeExclusivity = <T extends z.ZodObject<z.ZodRawShape>>(schema: T) => {
+  const deprecatedFields = Object.keys(schema.shape).filter(
+    (field) => (schema.shape[field] as z.ZodType).meta()?.deprecated,
+  );
+
+  return schema.superRefine((dto, ctx) => {
+    const values = dto as Record<string, unknown>;
+    const newShapeFields = NEW_SHAPE_FIELDS.filter((field) => values[field] !== undefined);
+    if (newShapeFields.length === 0) {
+      return;
+    }
+
+    for (const field of deprecatedFields) {
+      if (values[field] === undefined) {
+        continue;
+      }
+
+      ctx.addIssue({
+        code: 'custom',
+        path: [field],
+        message: `Deprecated field ${field} cannot be combined with ${newShapeFields.join('/')}`,
+      });
+    }
+  });
+};
+
+const filterField = SearchFilterSchema.optional().meta(ADDED_V3_2);
+const cursorField = z.string().min(1).optional().describe('Cursor for the next page of results');
+
+const RandomSearchBaseSchema = BaseSearchWithResultsSchema.extend({
+  withStacked: z.boolean().optional().describe('Include stacked assets'),
+  withPeople: z.boolean().optional().describe('Include people data in response'),
+  filter: filterField,
+});
+
+const RandomSearchSchema = withShapeExclusivity(RandomSearchBaseSchema).meta({ id: 'RandomSearchDto' });
+
+const MetadataSearchSchema = withShapeExclusivity(
+  RandomSearchBaseSchema.extend({
+    id: z.uuidv4().optional().describe('Filter by asset ID').meta(DEPRECATED_FLAT_FIELD),
+    description: z.string().trim().optional().describe('Filter by description text').meta(DEPRECATED_FLAT_FIELD),
+    checksum: z.string().optional().describe('Filter by file checksum').meta(DEPRECATED_FLAT_FIELD),
+    originalFileName: z.string().trim().optional().describe('Filter by original file name').meta(DEPRECATED_FLAT_FIELD),
+    originalPath: z.string().optional().describe('Filter by original file path').meta(DEPRECATED_FLAT_FIELD),
+    previewPath: z.string().optional().describe('Filter by preview file path').meta(DEPRECATED_FLAT_FIELD),
+    thumbnailPath: z.string().optional().describe('Filter by thumbnail file path').meta(DEPRECATED_FLAT_FIELD),
+    encodedVideoPath: z.string().optional().describe('Filter by encoded video file path').meta(DEPRECATED_FLAT_FIELD),
+    order: AssetOrderSchema.optional().describe('Sort order').meta(DEPRECATED_FLAT_FIELD),
+    page: z.int().min(1).optional().describe('Page number').meta(DEPRECATED_FLAT_FIELD),
+    orderBy: SearchOrderSchema.optional().meta(ADDED_V3_2),
+    cursor: cursorField.meta(ADDED_V3_2),
+  }).extend(GalleryMetadataSearchExtension),
+).meta({ id: 'MetadataSearchDto' });
+
+const StatisticsSearchSchema = withShapeExclusivity(
+  BaseSearchSchema.extend({
+    description: z.string().trim().optional().describe('Filter by description text').meta(DEPRECATED_FLAT_FIELD),
+    filter: filterField,
+  }).extend(GalleryStatisticsSearchExtension),
+).meta({ id: 'StatisticsSearchDto' });
+
+const SmartSearchSchema = withShapeExclusivity(
+  BaseSearchWithResultsSchema.extend({
+    size: z.int().min(1).max(1000).default(100).describe('Number of results to return'),
+    query: z.string().trim().optional().describe('Natural language search query'),
+    queryAssetId: z.uuidv4().optional().describe('Asset ID to use as search reference'),
+    language: z.string().optional().describe('Search language code'),
+    page: z.int().min(1).optional().describe('Page number').meta(DEPRECATED_FLAT_FIELD),
+    filter: filterField,
+    cursor: cursorField.meta(HistoryBuilder.v4().getExtensions()),
+    ...GallerySmartSearchExtension,
+  }),
+).meta({ id: 'SmartSearchDto' });
+
+// gallery-fork: fork-only schema kept inline because it picks from BaseSearchSchema, and
+// gallery/dtos/search.dto.ts is a leaf that cannot import back from this file.
+const SmartSearchFacetsSchema = BaseSearchSchema.pick({
+  type: true,
+  isFavorite: true,
+  isNotInAlbum: true,
+  isInAlbum: true,
+  takenBefore: true,
+  takenAfter: true,
+  city: true,
+  country: true,
+  make: true,
+  model: true,
+  personIds: true,
+  tagIds: true,
+  rating: true,
+  // An album detail page runs its page-aware search scoped to its own album, so the facets that
+  // drive that page's result count and time-bucket rail have to carry the same scope. Omitting it
+  // here does not merely lose a filter: zod strips the field, so the facets would silently describe
+  // the whole library beside a result grid showing one album.
+  albumIds: true,
+  spaceId: true,
+  spacePersonIds: true,
+})
+  .extend({
+    query: z.string().trim().optional().describe('Natural language search query'),
+    queryAssetId: z.uuidv4().optional().describe('Asset ID to use as search reference'),
+    language: z.string().optional().describe('Search language code'),
+    withSharedSpaces: z.boolean().optional().describe('Include shared spaces the user is a member of'),
+    aspectClasses: GallerySmartSearchExtension.aspectClasses,
+    hasUnidentifiedPeople: GallerySmartSearchExtension.hasUnidentifiedPeople,
+  })
+  .meta({ id: 'SmartSearchFacetsDto' });
+
+export class RandomSearchDto extends createZodDto(RandomSearchSchema) {}
+
+export class LargeAssetSearchDto extends createZodDto(LargeAssetSearchSchema) {}
+
+export class MetadataSearchDto extends createZodDto(MetadataSearchSchema) {}
+
+export class StatisticsSearchDto extends createZodDto(StatisticsSearchSchema) {}
+
+export class SmartSearchDto extends createZodDto(SmartSearchSchema) {}
+export class SmartSearchFacetsDto extends createZodDto(SmartSearchFacetsSchema) {}
+
+export class SearchPlacesDto extends createZodDto({
+  name: z.string().describe('Place name to search for'),
+}) {}
+
+export class SearchPeopleDto extends createZodDto(
+  z
+    .object({
+      name: z.string().describe('Person name to search for'),
+      withHidden: stringToBool.optional().describe('Include hidden people'),
+    })
+    .extend(GallerySearchPeopleExtension),
+) {}
+
+export class PlacesResponseDto extends createZodDto({
+  name: z.string().describe('Place name'),
+  latitude: z.number().meta({ format: 'double' }).describe('Latitude coordinate'),
+  longitude: z.number().meta({ format: 'double' }).describe('Longitude coordinate'),
+  admin1name: z.string().optional().describe('Administrative level 1 name (state/province)'),
+  admin2name: z.string().optional().describe('Administrative level 2 name (county/district)'),
+}) {}
+
+export class SearchSuggestionRequestDto extends createZodDto(SearchSuggestionRequestSchema) {}
+
+export function mapPlaces(place: Place): PlacesResponseDto {
+  return {
+    name: place.name,
+    latitude: place.latitude,
+    longitude: place.longitude,
+    admin1name: place.admin1Name ?? undefined,
+    admin2name: place.admin2Name ?? undefined,
+  };
+}
+
+const SearchAssetResponseSchema = z
+  .object({
+    ...GallerySearchAssetResponseExtension,
+    count: z.int().min(0).describe('Number of assets in this page'),
+    items: z.array(AssetResponseSchema),
+    nextPage: z.string().nullable().describe('Next page token').meta(DEPRECATED_FLAT_FIELD),
+    nextCursor: z.string().nullable().describe('Cursor for the next page of results').meta(ADDED_V3_2),
+  })
+  .meta({ id: 'SearchAssetResponseDto' });
+
+export class SearchResponseDto extends createZodDto({
+  ...GallerySearchResponseExtension,
+  assets: SearchAssetResponseSchema,
+}) {}
+
+export class SearchStatisticsResponseDto extends createZodDto({
+  total: z.int().describe('Total number of matching assets'),
+}) {}
+
+const SearchExploreItemSchema = z
+  .object({
+    value: z.string().describe('Explore value'),
+    data: AssetResponseSchema,
+  })
+  .meta({ id: 'SearchExploreItem' });
+
+export class SearchExploreResponseDto extends createZodDto({
+  fieldName: z.string().describe('Explore field name'),
+  items: z.array(SearchExploreItemSchema),
+}) {}

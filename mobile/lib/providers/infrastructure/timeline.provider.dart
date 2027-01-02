@@ -1,17 +1,13 @@
 import 'package:collection/collection.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/services/timeline.service.dart';
+import 'package:immich_mobile/gallery/search/search_timeline.dart';
 import 'package:immich_mobile/infrastructure/repositories/timeline.repository.dart';
 import 'package:immich_mobile/presentation/widgets/timeline/timeline.state.dart';
 import 'package:immich_mobile/providers/infrastructure/db.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
-import 'package:immich_mobile/providers/photos_filter/filter_debounce.provider.dart';
 import 'package:immich_mobile/providers/timeline/temporal_scope.provider.dart';
 import 'package:immich_mobile/providers/user.provider.dart';
-
-final timelineRepositoryProvider = Provider<DriftTimelineRepository>(
-  (ref) => DriftTimelineRepository(ref.watch(driftProvider)),
-);
 
 final timelineArgsProvider = Provider.autoDispose<TimelineArgs>(
   (ref) => throw UnimplementedError('Will be overridden through a ProviderScope.'),
@@ -27,12 +23,12 @@ final timelineServiceProvider = Provider<TimelineService>(
   },
   // Route-local timeline scopes may override this provider with an
   // implementation that watches the route's temporal scope.
-  dependencies: [photosTimelineFilterProvider, timelineTemporalScopeProvider],
+  dependencies: [searchTimelineFeedProvider, timelineTemporalScopeProvider],
 );
 
 final timelineFactoryProvider = Provider<TimelineFactory>(
   (ref) => TimelineFactory(
-    timelineRepository: ref.watch(timelineRepositoryProvider),
+    timelineRepository: SharedSpaceTimelineRepository(ref.watch(driftProvider).timelineRepository),
     settingsRepository: ref.watch(settingsProvider),
   ),
 );
@@ -46,7 +42,8 @@ final timelineUsersProvider = StreamProvider<List<String>>((ref) {
   // Drift re-emits a fresh but content-identical list on unrelated table updates,
   // which would dispose and rebuild the timeline service mid-load
   return ref
-      .watch(timelineRepositoryProvider)
+      .watch(driftProvider)
+      .timelineRepository
       .watchTimelineUserIds(currentUserId)
       .distinct(const ListEquality<String>().equals);
 });

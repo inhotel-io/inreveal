@@ -1,16 +1,16 @@
 import {
   Column,
   ForeignKeyColumn,
-  Generated,
   Index,
   Int8,
   Table,
   Timestamp,
   UpdateDateColumn,
+  type Generated,
 } from '@immich/sql-tools';
-import { LockableProperty } from 'src/database';
-import { UpdatedAtTrigger, UpdateIdColumn } from 'src/decorators';
-import { AssetTable } from 'src/schema/tables/asset.table';
+import { LockableProperty } from 'src/database.js';
+import { UpdateIdColumn, UpdatedAtTrigger } from 'src/decorators.js';
+import { AssetTable } from 'src/schema/tables/asset.table.js';
 
 @Table('asset_exif')
 @Index({
@@ -23,6 +23,8 @@ import { AssetTable } from 'src/schema/tables/asset.table';
   using: 'gin',
   expression: 'f_unaccent("description") gin_trgm_ops',
 })
+// gallery-fork: Library Cleanup space hogs (a plain btree also serves ORDER BY ... DESC)
+@Index({ name: 'asset_exif_fileSizeInByte_idx', columns: ['fileSizeInByte'] })
 @UpdatedAtTrigger('asset_exif_updatedAt')
 export class AssetExifTable {
   @ForeignKeyColumn(() => AssetTable, { onDelete: 'CASCADE', primary: true })

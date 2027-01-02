@@ -1,7 +1,7 @@
 import { AssetMediaResponseDto, LoginResponseDto, getConfig, updateAsset, updateConfig } from '@immich/sdk';
 import { expect, test } from '@playwright/test';
 import { readFileSync } from 'node:fs';
-import { asBearerAuth, testAssetDir, utils } from 'src/utils';
+import { asBearerAuth, testAssetDir, utils } from 'src/utils.js';
 
 // Regression test for the stale/unreactive asset viewer on reopen (reported against v5.1.0):
 // open a photo with tagged people, go back to the timeline, open a photo without people —
@@ -32,7 +32,7 @@ test.describe('asset viewer reopen', () => {
     // "new version available" dialog, which swallows clicks on the timeline. Turn it off.
     const config = await getConfig({ headers: asBearerAuth(admin.accessToken) });
     await updateConfig(
-      { systemConfigDto: { ...config, newVersionCheck: { ...config.newVersionCheck, enabled: false } } },
+      { adminConfigDto: { ...config, newVersionCheck: { ...config.newVersionCheck, enabled: false } } },
       { headers: asBearerAuth(admin.accessToken) },
     );
 
@@ -54,7 +54,7 @@ test.describe('asset viewer reopen', () => {
     await waitForThumbnail(assetWithLocation.id);
 
     const person = await utils.createPerson(admin.accessToken, { name: 'Stale Carryover Person' });
-    await utils.createFace({ assetId: assetWithPerson.id, personId: person.id });
+    await utils.createFace({ assetId: assetWithPerson.id, personGroupId: person.id });
 
     await updateAsset(
       { id: assetWithLocation.id, updateAssetDto: { latitude: 48.85341, longitude: 2.3488 } },
@@ -74,7 +74,7 @@ test.describe('asset viewer reopen', () => {
     await page.locator(`[data-thumbnail-focus-container][data-asset="${assetWithPerson.id}"]`).click();
     await page.waitForSelector('#immich-asset-viewer');
     await page.keyboard.press('i');
-    await expect(page.locator('#detail-panel')).toContainText('Stale Carryover Person');
+    await expect(page.locator('[data-testid="detail-panel"]')).toContainText('Stale Carryover Person');
 
     // go back to the timeline
     await page.goBack();
@@ -84,12 +84,12 @@ test.describe('asset viewer reopen', () => {
     // reopen the viewer on the asset without people
     await page.locator(`[data-thumbnail-focus-container][data-asset="${assetWithLocation.id}"]`).click();
     await page.waitForSelector('#immich-asset-viewer');
-    await expect(page.locator('#detail-panel')).toBeVisible();
+    await expect(page.locator('[data-testid="detail-panel"]')).toBeVisible();
 
     // people must clear, and the location map + tags of the new asset must render —
     // all three stayed stale/missing until a manual refresh before the fix
-    await expect(page.locator('#detail-panel')).not.toContainText('Stale Carryover Person');
-    await expect(page.locator('#detail-panel .maplibregl-map')).toBeVisible();
+    await expect(page.locator('[data-testid="detail-panel"]')).not.toContainText('Stale Carryover Person');
+    await expect(page.locator('[data-testid="detail-panel"] .maplibregl-map')).toBeVisible();
     await expect(page.locator('[data-testid="detail-panel-tags"]')).toContainText('reopen-tag');
   });
 
@@ -101,13 +101,13 @@ test.describe('asset viewer reopen', () => {
     await page.locator(`[data-thumbnail-focus-container][data-asset="${assetWithPerson.id}"]`).click();
     await page.waitForSelector('#immich-asset-viewer');
     await page.keyboard.press('i');
-    await expect(page.locator('#detail-panel')).toContainText('Stale Carryover Person');
+    await expect(page.locator('[data-testid="detail-panel"]')).toContainText('Stale Carryover Person');
 
     // navigate to the older asset inside the viewer
     await page.keyboard.press('ArrowRight');
     await expect(page).toHaveURL(new RegExp(assetWithLocation.id));
 
-    await expect(page.locator('#detail-panel')).not.toContainText('Stale Carryover Person');
-    await expect(page.locator('#detail-panel .maplibregl-map')).toBeVisible();
+    await expect(page.locator('[data-testid="detail-panel"]')).not.toContainText('Stale Carryover Person');
+    await expect(page.locator('[data-testid="detail-panel"] .maplibregl-map')).toBeVisible();
   });
 });

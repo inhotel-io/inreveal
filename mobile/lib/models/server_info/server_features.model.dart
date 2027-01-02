@@ -1,74 +1,43 @@
+import 'package:flutter/foundation.dart';
+import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:openapi/api.dart';
 
-class ServerFeatures {
-  final bool trash;
-  final bool map;
-  final bool oauthEnabled;
-  final bool passwordLogin;
-  final bool ocr;
-  final bool smartSearch;
+part 'server_features.model.freezed.dart';
 
-  const ServerFeatures({
-    required this.trash,
-    required this.map,
-    required this.oauthEnabled,
-    required this.passwordLogin,
-    this.ocr = false,
-    this.smartSearch = false,
-  });
+@freezed
+abstract class ServerFeatures with _$ServerFeatures {
+  const factory ServerFeatures({
+    required bool trash,
+    required bool map,
+    required bool oauthEnabled,
+    required bool passwordLogin,
+    @Default(false) bool ocr,
+    @Default(false) bool smartSearch,
+    // Fork capability signal: the sync request types the server declares it accepts
+    // (`GET /server/features` → `syncRequestTypes`). Null means "not declared" — a server that
+    // predates capability signalling (fork < 5.7.0), or features not loaded yet — and must stay
+    // distinct from an empty set, which would read as "declares nothing".
+    Set<String>? syncRequestTypes,
+    // Fork capability signal: the server reads takenAfter/takenBefore as a wall-clock range with an
+    // exclusive end (`GET /server/features` → `localTakenRange`). False on servers that predate it.
+    @Default(false) bool localTakenRange,
+    // Fork: Spatial Scene is on (`GET /server/features` → `spatialScene`). False on servers that predate it.
+    @Default(false) bool spatialScene,
+    // Fork: videos may have a Data Saver copy (`GET /server/features` → `dataSaverVideo`). False on servers that
+    // predate it.
+    @Default(false) bool dataSaverVideo,
+  }) = _ServerFeatures;
 
-  ServerFeatures copyWith({
-    bool? trash,
-    bool? map,
-    bool? oauthEnabled,
-    bool? passwordLogin,
-    bool? ocr,
-    bool? smartSearch,
-  }) {
-    return ServerFeatures(
-      trash: trash ?? this.trash,
-      map: map ?? this.map,
-      oauthEnabled: oauthEnabled ?? this.oauthEnabled,
-      passwordLogin: passwordLogin ?? this.passwordLogin,
-      ocr: ocr ?? this.ocr,
-      smartSearch: smartSearch ?? this.smartSearch,
-    );
-  }
-
-  @override
-  String toString() {
-    return 'ServerFeatures(trash: $trash, map: $map, oauthEnabled: $oauthEnabled, passwordLogin: $passwordLogin, ocr: $ocr, smartSearch: $smartSearch)';
-  }
-
-  ServerFeatures.fromDto(ServerFeaturesDto dto)
-    : trash = dto.trash,
-      map = dto.map,
-      oauthEnabled = dto.oauth,
-      passwordLogin = dto.passwordLogin,
-      ocr = dto.ocr,
-      smartSearch = dto.smartSearch;
-
-  @override
-  bool operator ==(covariant ServerFeatures other) {
-    if (identical(this, other)) {
-      return true;
-    }
-
-    return other.trash == trash &&
-        other.map == map &&
-        other.oauthEnabled == oauthEnabled &&
-        other.passwordLogin == passwordLogin &&
-        other.ocr == ocr &&
-        other.smartSearch == smartSearch;
-  }
-
-  @override
-  int get hashCode {
-    return trash.hashCode ^
-        map.hashCode ^
-        oauthEnabled.hashCode ^
-        passwordLogin.hashCode ^
-        ocr.hashCode ^
-        smartSearch.hashCode;
-  }
+  factory ServerFeatures.fromDto(ServerFeaturesDto dto) => ServerFeatures(
+    trash: dto.trash,
+    map: dto.map,
+    oauthEnabled: dto.oauth,
+    passwordLogin: dto.passwordLogin,
+    ocr: dto.ocr,
+    smartSearch: dto.smartSearch,
+    syncRequestTypes: dto.syncRequestTypes.orElse(null)?.toSet(),
+    localTakenRange: dto.localTakenRange.orElse(null) ?? false,
+    spatialScene: dto.spatialScene.orElse(null) ?? false,
+    dataSaverVideo: dto.dataSaverVideo.orElse(null) ?? false,
+  );
 }

@@ -3,80 +3,138 @@
 -- PersonRepository.reassignFaces
 update "asset_face"
 set
-  "personId" = $1
+  "personGroupId" = $1
+from
+  "asset"
 where
-  "asset_face"."personId" = $2
+  "asset_face"."assetId" = "asset"."id"
+  and "asset_face"."personGroupId" = $2
+
+-- PersonRepository.unassignFaces
+delete from "face_identity_face"
+where
+  "assetFaceId" in (
+    select
+      "id"
+    from
+      "asset_face"
+    where
+      "asset_face"."sourceType" = $1
+  )
+update "asset_face"
+set
+  "personGroupId" = $1
+from
+  "asset"
+  inner join "user" on "user"."id" = "asset"."ownerId"
+where
+  "asset_face"."assetId" = "asset"."id"
+  and "asset_face"."sourceType" = $2
+  and "user"."clusterGroupId" = $3
 
 -- PersonRepository.delete
 delete from "person"
 where
-  "person"."id" in ($1)
-
--- PersonRepository.getBirthdaysForDay
-select
-  "id",
-  "name",
-  "birthDate"
-from
-  "person"
-where
   "ownerId" = $1
-  and "isHidden" = $2
-  and "type" = $3
-  and "name" != $4
-  and "birthDate" is not null
-  and extract(
-    month
-    from
-      "birthDate"
-  ) = $5
-  and extract(
-    day
-    from
-      "birthDate"
-  ) = $6
+  and "person"."personGroupId" in ($2)
+returning
+  "personGroupId",
+  "ownerId",
+  "thumbnailPath"
 
--- PersonRepository.getDormantPeople
+-- PersonRepository.deleteGroups
+delete from "person_group"
+where
+  "person_group"."id" in ($1)
+
+-- PersonRepository.deleteEmptyGroups
+delete from "person_group"
+where
+  not exists (
+    select
+      "person"."personGroupId"
+    from
+      "person"
+    where
+      "person"."personGroupId" = "person_group"."id"
+  )
+
+-- PersonRepository.deleteOrphanedClusterGroups
+delete from "cluster_group"
+where
+  not exists (
+    select
+      "user"."id"
+    from
+      "user"
+    where
+      "user"."clusterGroupId" = "cluster_group"."id"
+  )
+
+-- PersonRepository.getAllFaces
 select
-  "person"."id",
-  "person"."name"
+  "asset_face".*
+from
+  "asset_face"
+  inner join "asset" on "asset"."id" = "asset_face"."assetId"
+  inner join "user" on "user"."id" = "asset"."ownerId"
+where
+  "asset_face"."personGroupId" is null
+  and "asset_face"."sourceType" = $1
+  and "user"."clusterGroupId" = $2
+  and "asset_face"."deletedAt" is null
+  and "asset_face"."isVisible" is true
+
+-- PersonRepository.forBirthdayMemories
+select
+  "person"."personGroupId",
+  "person"."name",
+  date_part('year', person."birthDate")::int as "birthYear",
+  date_part('month', person."birthDate")::int as "birthMonth",
+  date_part('day', person."birthDate")::int as "birthDay"
 from
   "person"
-  inner join "asset_face" on "asset_face"."personId" = "person"."id"
-  inner join "asset" on "asset"."id" = "asset_face"."assetId"
 where
   "person"."ownerId" = $1
-  and "person"."type" = $2
+  and "person"."isHidden" = $2
   and "person"."name" != $3
-  and "person"."isHidden" = $4
-  and "asset_face"."deletedAt" is null
-  and "asset_face"."isVisible" = $5
-  and "asset"."ownerId" = $6
-  and "asset"."visibility" = $7
-  and "asset"."deletedAt" is null
-  and exists (
-    select
-      "asset_file"."assetId"
-    from
-      "asset_file"
-    where
-      "asset_file"."assetId" = "asset"."id"
-      and "asset_file"."type" = $8
+  and "person"."birthDate" is not null
+  and (
+    date_part('month', person."birthDate")::int = $4
+    and date_part('day', person."birthDate")::int = $5
   )
-group by
-  "person"."id"
-having
-  max("asset"."localDateTime") < $9
-  and count(distinct ("asset"."id")) >= $10
-order by
-  count(distinct ("asset"."id")) desc,
-  "person"."id" asc
-limit
-  $11
+  and date_part('year', person."birthDate")::int < $6
+
+-- PersonRepository.forBirthdayMemories (leap day fallback)
+select
+  "person"."personGroupId",
+  "person"."name",
+  date_part('year', person."birthDate")::int as "birthYear",
+  date_part('month', person."birthDate")::int as "birthMonth",
+  date_part('day', person."birthDate")::int as "birthDay"
+from
+  "person"
+where
+  "person"."ownerId" = $1
+  and "person"."isHidden" = $2
+  and "person"."name" != $3
+  and "person"."birthDate" is not null
+  and (
+    (
+      date_part('month', person."birthDate")::int = $4
+      and date_part('day', person."birthDate")::int = $5
+    )
+    or (
+      date_part('month', person."birthDate")::int = $6
+      and date_part('day', person."birthDate")::int = $7
+    )
+  )
+  and date_part('year', person."birthDate")::int < $8
 
 -- PersonRepository.getFileSamples
 select
-  "id",
+  "ownerId",
+  "personGroupId",
   "thumbnailPath"
 from
   "person"
@@ -87,11 +145,40 @@ limit
 
 -- PersonRepository.getAllForUser
 select
-  "person".*
+  "person".*,
+  (
+    SELECT
+      "person_identity"."identityId"
+    FROM
+      "person_identity"
+    WHERE
+      "person_identity"."personGroupId" = "person"."personGroupId"
+  ) as "identityId",
+  (
+    CASE
+      WHEN EXISTS (
+        SELECT
+        FROM
+          "person_pet"
+        WHERE
+          "person_pet"."personGroupId" = "person"."personGroupId"
+      ) THEN 'pet'
+      ELSE 'person'
+    END
+  ) as "type",
+  (
+    SELECT
+      "person_pet"."species"
+    FROM
+      "person_pet"
+    WHERE
+      "person_pet"."personGroupId" = "person"."personGroupId"
+  ) as "species"
 from
   "person"
-  inner join "asset_face" on "asset_face"."personId" = "person"."id"
+  inner join "asset_face" on "asset_face"."personGroupId" = "person"."personGroupId"
   inner join "asset" on "asset_face"."assetId" = "asset"."id"
+  and "asset"."ownerId" = "person"."ownerId"
   and "asset"."visibility" = 'timeline'
   and "asset"."deletedAt" is null
 where
@@ -99,8 +186,41 @@ where
   and "asset_face"."deletedAt" is null
   and "asset_face"."isVisible" is true
   and "person"."isHidden" = $2
+  and (
+    NOT EXISTS (
+      SELECT
+      FROM
+        "person_pet"
+      WHERE
+        "person_pet"."personGroupId" = "person"."personGroupId"
+    )
+    OR EXISTS (
+      SELECT
+      FROM
+        "asset_face" "pet_face"
+      WHERE
+        "pet_face"."personGroupId" = "person"."personGroupId"
+        AND (
+          EXISTS (
+            SELECT
+            FROM
+              "pet_search"
+            WHERE
+              "pet_search"."faceId" = "pet_face"."id"
+          )
+          OR EXISTS (
+            SELECT
+            FROM
+              "face_search"
+            WHERE
+              "face_search"."faceId" = "pet_face"."id"
+          )
+        )
+    )
+  )
 group by
-  "person"."id"
+  "person"."ownerId",
+  "person"."personGroupId"
 having
   (
     "person"."name" != $3
@@ -125,7 +245,7 @@ order by
   CASE
     WHEN NULLIF(BTRIM(person.name), '') IS NULL THEN COUNT("asset_face"."assetId")
   END desc nulls last,
-  "person"."id"
+  "person"."personGroupId"
 limit
   $5
 offset
@@ -133,16 +253,48 @@ offset
 
 -- PersonRepository.getAllWithoutFaces
 select
-  "person".*
+  "person".*,
+  (
+    SELECT
+      "person_identity"."identityId"
+    FROM
+      "person_identity"
+    WHERE
+      "person_identity"."personGroupId" = "person"."personGroupId"
+  ) as "identityId",
+  (
+    CASE
+      WHEN EXISTS (
+        SELECT
+        FROM
+          "person_pet"
+        WHERE
+          "person_pet"."personGroupId" = "person"."personGroupId"
+      ) THEN 'pet'
+      ELSE 'person'
+    END
+  ) as "type",
+  (
+    SELECT
+      "person_pet"."species"
+    FROM
+      "person_pet"
+    WHERE
+      "person_pet"."personGroupId" = "person"."personGroupId"
+  ) as "species"
 from
   "person"
-  left join "asset_face" on "asset_face"."personId" = "person"."id"
+  left join "asset_face" on "asset_face"."personGroupId" = "person"."personGroupId"
   and "asset_face"."deletedAt" is null
-  and "asset_face"."isVisible" is true
+  and (
+    "asset_face"."isVisible" is null
+    or "asset_face"."isVisible" = $1
+  )
 group by
-  "person"."id"
+  "person"."ownerId",
+  "person"."personGroupId"
 having
-  count("asset_face"."assetId") = $1
+  count("asset_face"."assetId") = $2
 
 -- PersonRepository.getFaces
 select
@@ -153,19 +305,54 @@ select
     from
       (
         select
-          "person".*
+          "person".*,
+          (
+            SELECT
+              "person_identity"."identityId"
+            FROM
+              "person_identity"
+            WHERE
+              "person_identity"."personGroupId" = "person"."personGroupId"
+          ) as "identityId",
+          (
+            CASE
+              WHEN EXISTS (
+                SELECT
+                FROM
+                  "person_pet"
+                WHERE
+                  "person_pet"."personGroupId" = "person"."personGroupId"
+              ) THEN 'pet'
+              ELSE 'person'
+            END
+          ) as "type",
+          (
+            SELECT
+              "person_pet"."species"
+            FROM
+              "person_pet"
+            WHERE
+              "person_pet"."personGroupId" = "person"."personGroupId"
+          ) as "species"
         from
           "person"
         where
-          "person"."id" = "asset_face"."personId"
+          "person"."personGroupId" = "asset_face"."personGroupId"
+        order by
+          case
+            when "person"."ownerId" = $1 then 0
+            else 1
+          end
+        limit
+          $2
       ) as obj
   ) as "person"
 from
   "asset_face"
 where
-  "asset_face"."assetId" = $1
+  "asset_face"."assetId" = $3
   and "asset_face"."deletedAt" is null
-  and "asset_face"."isVisible" = $2
+  and "asset_face"."isVisible" = $4
 order by
   "asset_face"."boundingBoxX1" asc
 
@@ -178,126 +365,59 @@ select
     from
       (
         select
-          "person".*
+          "person".*,
+          (
+            SELECT
+              "person_identity"."identityId"
+            FROM
+              "person_identity"
+            WHERE
+              "person_identity"."personGroupId" = "person"."personGroupId"
+          ) as "identityId",
+          (
+            CASE
+              WHEN EXISTS (
+                SELECT
+                FROM
+                  "person_pet"
+                WHERE
+                  "person_pet"."personGroupId" = "person"."personGroupId"
+              ) THEN 'pet'
+              ELSE 'person'
+            END
+          ) as "type",
+          (
+            SELECT
+              "person_pet"."species"
+            FROM
+              "person_pet"
+            WHERE
+              "person_pet"."personGroupId" = "person"."personGroupId"
+          ) as "species"
         from
           "person"
         where
-          "person"."id" = "asset_face"."personId"
+          "person"."personGroupId" = "asset_face"."personGroupId"
+        order by
+          case
+            when "person"."ownerId" = $1 then 0
+            else 1
+          end
+        limit
+          $2
       ) as obj
   ) as "person"
 from
   "asset_face"
 where
-  "asset_face"."id" = $1
+  "asset_face"."id" = $3
   and "asset_face"."deletedAt" is null
-
--- PersonRepository.getFaceByIdIncludingTombstoned
-select
-  "asset_face".*,
-  (
-    select
-      to_json(obj)
-    from
-      (
-        select
-          "person".*
-        from
-          "person"
-        where
-          "person"."id" = "asset_face"."personId"
-      ) as obj
-  ) as "person"
-from
-  "asset_face"
-  inner join "asset" on "asset"."id" = "asset_face"."assetId"
-where
-  "asset_face"."id" = $1
-  and "asset"."visibility" in ($2, $3)
-
--- PersonRepository.getRepresentativeFaces
-select
-  "asset_face".*,
-  "asset"."fileCreatedAt",
-  "person"."faceAssetId" as "representativeFaceId"
-from
-  "person"
-  inner join "asset_face" on (
-    "asset_face"."personId" = "person"."id"
-    or exists (
-      select
-        "face_identity_face"."assetFaceId"
-      from
-        "face_identity_face"
-      where
-        "face_identity_face"."assetFaceId" = "asset_face"."id"
-        and "face_identity_face"."identityId" = "person"."identityId"
-    )
-  )
-  inner join "asset" on "asset"."id" = "asset_face"."assetId"
-where
-  "person"."id" = $1
-  and "asset_face"."deletedAt" is null
-  and "asset_face"."isVisible" = $2
-  and "asset"."deletedAt" is null
-  and "asset"."isOffline" = $3
-  and not exists (
-    select
-      "face_identity_face"."assetFaceId"
-    from
-      "face_identity_face"
-    where
-      "face_identity_face"."assetFaceId" = "asset_face"."id"
-      and face_identity_face."identityId" IS DISTINCT FROM person."identityId"
-  )
-  and "asset"."visibility" != $4
-order by
-  "asset"."fileCreatedAt" desc,
-  "asset_face"."id"
-limit
-  $5
-offset
-  $6
-
--- PersonRepository.getRepresentativeFaceForUpdate
-select
-  "asset_face".*
-from
-  "person"
-  inner join "asset_face" on (
-    "asset_face"."personId" = "person"."id"
-    or exists (
-      select
-        "face_identity_face"."assetFaceId"
-      from
-        "face_identity_face"
-      where
-        "face_identity_face"."assetFaceId" = "asset_face"."id"
-        and "face_identity_face"."identityId" = "person"."identityId"
-    )
-  )
-  inner join "asset" on "asset"."id" = "asset_face"."assetId"
-where
-  "person"."id" = $1
-  and "asset_face"."id" = $2
-  and "asset_face"."deletedAt" is null
-  and "asset_face"."isVisible" = $3
-  and "asset"."deletedAt" is null
-  and "asset"."isOffline" = $4
-  and not exists (
-    select
-      "face_identity_face"."assetFaceId"
-    from
-      "face_identity_face"
-    where
-      "face_identity_face"."assetFaceId" = "asset_face"."id"
-      and face_identity_face."identityId" IS DISTINCT FROM person."identityId"
-  )
 
 -- PersonRepository.getFaceForFacialRecognitionJob
 select
   "asset_face"."id",
   "asset_face"."assetId",
-  "asset_face"."personId",
+  "asset_face"."personGroupId",
   "asset_face"."sourceType",
   (
     select
@@ -307,9 +427,11 @@ select
         select
           "asset"."ownerId",
           "asset"."visibility",
-          "asset"."fileCreatedAt"
+          "asset"."fileCreatedAt",
+          "user"."clusterGroupId"
         from
           "asset"
+          inner join "user" on "user"."id" = "asset"."ownerId"
         where
           "asset"."id" = "asset_face"."assetId"
       ) as obj
@@ -336,6 +458,7 @@ where
 -- PersonRepository.getDataForThumbnailGenerationJob
 select
   "person"."ownerId",
+  "person"."thumbnailPath",
   "asset_face"."boundingBoxX1" as "x1",
   "asset_face"."boundingBoxY1" as "y1",
   "asset_face"."boundingBoxX2" as "x2",
@@ -354,22 +477,112 @@ select
       "asset_file"."assetId" = "asset"."id"
       and "asset_file"."type" = 'preview'
       and "asset_file"."isEdited" = false
-  ) as "previewPath"
+  ) as "previewPath",
+  (
+    select
+      coalesce(json_agg(agg), '[]')
+    from
+      (
+        select
+          "asset_edit"."action",
+          "asset_edit"."parameters"
+        from
+          "asset_edit"
+        where
+          "asset_edit"."assetId" = "asset"."id"
+        order by
+          "asset_edit"."sequence" asc
+      ) as agg
+  ) as "edits"
 from
   "person"
   inner join "asset_face" on "asset_face"."id" = "person"."faceAssetId"
   inner join "asset" on "asset_face"."assetId" = "asset"."id"
   left join "asset_exif" on "asset_exif"."assetId" = "asset"."id"
 where
-  "person"."id" = $1
+  "person"."ownerId" = $1
+  and "person"."personGroupId" = $2
   and "asset_face"."deletedAt" is null
 
 -- PersonRepository.reassignFace
 update "asset_face"
 set
-  "personId" = $1
+  "personGroupId" = $1
 where
   "asset_face"."id" = $2
+
+-- PersonRepository.getByGroupId
+select
+  "person".*,
+  (
+    SELECT
+      "person_identity"."identityId"
+    FROM
+      "person_identity"
+    WHERE
+      "person_identity"."personGroupId" = "person"."personGroupId"
+  ) as "identityId",
+  (
+    CASE
+      WHEN EXISTS (
+        SELECT
+        FROM
+          "person_pet"
+        WHERE
+          "person_pet"."personGroupId" = "person"."personGroupId"
+      ) THEN 'pet'
+      ELSE 'person'
+    END
+  ) as "type",
+  (
+    SELECT
+      "person_pet"."species"
+    FROM
+      "person_pet"
+    WHERE
+      "person_pet"."personGroupId" = "person"."personGroupId"
+  ) as "species"
+from
+  "person"
+where
+  "person"."personGroupId" = $1
+  and "person"."ownerId" = $2
+
+-- PersonRepository.getByGroupIdOnly
+select
+  "person".*,
+  (
+    SELECT
+      "person_identity"."identityId"
+    FROM
+      "person_identity"
+    WHERE
+      "person_identity"."personGroupId" = "person"."personGroupId"
+  ) as "identityId",
+  (
+    CASE
+      WHEN EXISTS (
+        SELECT
+        FROM
+          "person_pet"
+        WHERE
+          "person_pet"."personGroupId" = "person"."personGroupId"
+      ) THEN 'pet'
+      ELSE 'person'
+    END
+  ) as "type",
+  (
+    SELECT
+      "person_pet"."species"
+    FROM
+      "person_pet"
+    WHERE
+      "person_pet"."personGroupId" = "person"."personGroupId"
+  ) as "species"
+from
+  "person"
+where
+  "person"."personGroupId" = $1
 
 -- PersonRepository.getByName
 with
@@ -378,7 +591,35 @@ with
       set_config('pg_trgm.word_similarity_threshold', '0.5', true) as "thresh"
   )
 select
-  "person".*
+  "person".*,
+  (
+    SELECT
+      "person_identity"."identityId"
+    FROM
+      "person_identity"
+    WHERE
+      "person_identity"."personGroupId" = "person"."personGroupId"
+  ) as "identityId",
+  (
+    CASE
+      WHEN EXISTS (
+        SELECT
+        FROM
+          "person_pet"
+        WHERE
+          "person_pet"."personGroupId" = "person"."personGroupId"
+      ) THEN 'pet'
+      ELSE 'person'
+    END
+  ) as "type",
+  (
+    SELECT
+      "person_pet"."species"
+    FROM
+      "person_pet"
+    WHERE
+      "person_pet"."personGroupId" = "person"."personGroupId"
+  ) as "species"
 from
   "similarity_threshold",
   "person"
@@ -396,7 +637,7 @@ where
         "asset_face"
         inner join "asset" on "asset"."id" = "asset_face"."assetId"
       where
-        "asset_face"."personId" = "person"."id"
+        "asset_face"."personGroupId" = "person"."personGroupId"
         and "asset_face"."deletedAt" is null
         and "asset_face"."isVisible" is true
         and "asset"."visibility" = $4
@@ -408,7 +649,7 @@ where
         "asset_face"
         inner join "asset" on "asset"."id" = "asset_face"."assetId"
       where
-        "asset_face"."personId" = "person"."id"
+        "asset_face"."personGroupId" = "person"."personGroupId"
         and "asset_face"."deletedAt" is null
         and "asset_face"."isVisible" is true
         and "asset"."visibility" != $5
@@ -421,7 +662,7 @@ limit
 
 -- PersonRepository.getDistinctNames
 select distinct
-  on (lower("person"."name")) "person"."id",
+  on (lower("person"."name")) "person"."personGroupId",
   "person"."name"
 from
   "person"
@@ -442,9 +683,24 @@ where
   "asset"."visibility" = 'timeline'
   and "asset"."deletedAt" is null
   and "asset"."isOffline" = $1
+  and (
+    "asset"."ownerId" = $2::uuid
+    or exists (
+      select
+        1 as "exists"
+      from
+        "album_asset"
+        inner join "album" on "album"."id" = "album_asset"."albumId"
+        and "album"."deletedAt" is null
+        inner join "album_user" on "album_user"."albumId" = "album"."id"
+        and "album_user"."userId" = $3
+      where
+        "album_asset"."assetId" = "asset"."id"
+    )
+  )
   and "asset_face"."deletedAt" is null
   and "asset_face"."isVisible" is true
-  and "asset_face"."personId" = $2
+  and "asset_face"."personGroupId" = $4
 
 -- PersonRepository.getStatistics
 select
@@ -457,18 +713,28 @@ where
   "asset"."visibility" = 'timeline'
   and "asset"."deletedAt" is null
   and "asset"."isOffline" = $1
-  and "asset_face"."deletedAt" is null
-  and "asset_face"."isVisible" is true
-  and "asset_face"."personId" = $2
   and (
-    exists (
+    "asset"."ownerId" = $2::uuid
+    or exists (
+      select
+        1 as "exists"
+      from
+        "album_asset"
+        inner join "album" on "album"."id" = "album_asset"."albumId"
+        and "album"."deletedAt" is null
+        inner join "album_user" on "album_user"."albumId" = "album"."id"
+        and "album_user"."userId" = $3
+      where
+        "album_asset"."assetId" = "asset"."id"
+    )
+    or exists (
       select
         1 as "exists"
       from
         "shared_space_asset"
         inner join "shared_space_member" on "shared_space_member"."spaceId" = "shared_space_asset"."spaceId"
       where
-        "shared_space_member"."userId" = $3::uuid
+        "shared_space_member"."userId" = $4::uuid
         and "shared_space_asset"."assetId" = "asset"."id"
     )
     or exists (
@@ -478,7 +744,7 @@ where
         "shared_space_library"
         inner join "shared_space_member" on "shared_space_member"."spaceId" = "shared_space_library"."spaceId"
       where
-        "shared_space_member"."userId" = $4::uuid
+        "shared_space_member"."userId" = $5::uuid
         and "shared_space_library"."libraryId" = "asset"."libraryId"
     )
     or (
@@ -488,11 +754,11 @@ where
         from
           "shared_space_album"
           inner join "album_asset" on "album_asset"."albumId" = "shared_space_album"."albumId"
-          inner join "album" on "album"."id" = "shared_space_album"."albumId"
-          and "album"."deletedAt" is null
+          inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+          and "linked_album"."deletedAt" is null
           inner join "shared_space_member" on "shared_space_member"."spaceId" = "shared_space_album"."spaceId"
         where
-          "shared_space_member"."userId" = $5::uuid
+          "shared_space_member"."userId" = $6::uuid
           and "album_asset"."assetId" = "asset"."id"
       )
       or exists (
@@ -502,25 +768,28 @@ where
           "shared_space_album"
           inner join "album_space_asset" on "album_space_asset"."albumId" = "shared_space_album"."albumId"
           and "album_space_asset"."spaceId" = "shared_space_album"."spaceId"
-          inner join "album" on "album"."id" = "shared_space_album"."albumId"
-          and "album"."deletedAt" is null
+          inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+          and "linked_album"."deletedAt" is null
           inner join "shared_space_member" on "shared_space_member"."spaceId" = "shared_space_album"."spaceId"
         where
-          "shared_space_member"."userId" = $6::uuid
+          "shared_space_member"."userId" = $7::uuid
           and "album_space_asset"."assetId" = "asset"."id"
       )
     )
   )
+  and "asset_face"."deletedAt" is null
+  and "asset_face"."isVisible" is true
+  and "asset_face"."personGroupId" = $8
 
 -- PersonRepository.getNumberOfPeople
 WITH
   "eligible_people" AS (
     SELECT
-      "person"."id",
+      "person"."personGroupId",
       "person"."isHidden"
     FROM
       "person"
-      INNER JOIN "asset_face" ON "asset_face"."personId" = "person"."id"
+      INNER JOIN "asset_face" ON "asset_face"."personGroupId" = "person"."personGroupId"
       INNER JOIN "asset" ON "asset"."id" = "asset_face"."assetId"
     WHERE
       "person"."ownerId" = $1
@@ -528,11 +797,70 @@ WITH
       AND "asset"."deletedAt" IS NULL
       AND "asset_face"."deletedAt" IS NULL
       AND "asset_face"."isVisible" = true
+      AND (
+        $3 = ''
+        OR (
+          CASE
+            WHEN EXISTS (
+              SELECT
+              FROM
+                "person_pet"
+              WHERE
+                "person_pet"."personGroupId" = "person"."personGroupId"
+            ) THEN 'pet'
+            ELSE 'person'
+          END
+        ) = $4
+      )
+      AND (
+        NOT EXISTS (
+          SELECT
+          FROM
+            "person_pet"
+          WHERE
+            "person_pet"."personGroupId" = "person"."personGroupId"
+        )
+        OR EXISTS (
+          SELECT
+          FROM
+            "asset_face" "pet_face"
+          WHERE
+            "pet_face"."personGroupId" = "person"."personGroupId"
+            AND (
+              EXISTS (
+                SELECT
+                FROM
+                  "pet_search"
+                WHERE
+                  "pet_search"."faceId" = "pet_face"."id"
+              )
+              OR EXISTS (
+                SELECT
+                FROM
+                  "face_search"
+                WHERE
+                  "face_search"."faceId" = "pet_face"."id"
+              )
+            )
+        )
+      )
+      -- see getPeopleOverviewStatistics: group by the composite PRIMARY KEY, not the unique index
     GROUP BY
-      "person"."id"
+      "person"."ownerId",
+      "person"."personGroupId"
     HAVING
       NULLIF(BTRIM("person"."name"), '') IS NOT NULL
-      OR COUNT("asset_face"."assetId") >= $3
+      OR (
+        $5 = 'pet'
+        AND EXISTS (
+          SELECT
+          FROM
+            "person_pet"
+          WHERE
+            "person_pet"."personGroupId" = "person"."personGroupId"
+        )
+      )
+      OR COUNT("asset_face"."assetId") >= $6
   )
 SELECT
   COUNT(*)::int AS "total",
@@ -543,117 +871,89 @@ SELECT
 FROM
   "eligible_people"
 
--- PersonRepository.getPeopleOverviewStatistics
-WITH
-  "eligible_faces" AS (
-    SELECT
-      "asset_face"."id" AS "assetFaceId",
-      "asset_face"."personId"
-    FROM
-      "asset_face"
-      INNER JOIN "asset" ON "asset"."id" = "asset_face"."assetId"
-    WHERE
-      "asset"."ownerId" = $1
-      AND "asset"."deletedAt" IS NULL
-      AND "asset"."isOffline" = false
-      AND "asset"."visibility" IN ($2, $3)
-      AND "asset_face"."deletedAt" IS NULL
-      AND "asset_face"."isVisible" = true
-  ),
-  "eligible_people" AS (
-    SELECT
-      "person"."id",
-      "person"."isHidden"
-    FROM
-      "person"
-      INNER JOIN "eligible_faces" ON "eligible_faces"."personId" = "person"."id"
-    WHERE
-      "person"."ownerId" = $4
-    GROUP BY
-      "person"."id"
-    HAVING
-      NULLIF(BTRIM("person"."name"), '') IS NOT NULL
-      OR COUNT(DISTINCT "eligible_faces"."assetFaceId") >= $5
-  )
-SELECT
-  COUNT(DISTINCT "eligible_people"."id")::int AS "total",
-  COUNT(DISTINCT "eligible_people"."id") FILTER (
-    WHERE
-      "eligible_people"."isHidden" = true
-  )::int AS "hidden",
-  COUNT(DISTINCT "eligible_faces"."assetFaceId")::int AS "detectedFaceCount"
-FROM
-  "eligible_faces"
-  LEFT JOIN "eligible_people" ON "eligible_people"."id" = "eligible_faces"."personId"
+-- PersonRepository.createGroup
+insert into
+  "person_group" ("clusterGroupId")
+select
+  "user"."clusterGroupId"
+from
+  "user"
+where
+  "user"."id" = $1
+returning
+  *
 
--- PersonRepository.getPeopleFaceStatistics
-WITH
-  "eligible_faces" AS (
-    SELECT
-      "asset_face"."id" AS "assetFaceId",
-      "asset_face"."personId"
-    FROM
-      "asset_face"
-      INNER JOIN "asset" ON "asset"."id" = "asset_face"."assetId"
-    WHERE
-      "asset"."ownerId" = $1
-      AND "asset"."deletedAt" IS NULL
-      AND "asset"."isOffline" = false
-      AND "asset"."visibility" IN ($2, $3)
-      AND "asset_face"."deletedAt" IS NULL
-      AND "asset_face"."isVisible" = true
-  ),
-  "person_face_counts" AS (
-    SELECT
-      "personId",
-      COUNT(DISTINCT "assetFaceId")::int AS "assetCount"
-    FROM
-      "eligible_faces"
-    WHERE
-      "personId" IS NOT NULL
-    GROUP BY
-      "personId"
-  ),
-  "detected_faces" AS (
-    SELECT
-      "eligible_faces"."assetFaceId",
-      "person"."id" AS "personId",
-      NULLIF(BTRIM("person"."name"), '') IS NOT NULL AS "isNamed",
-      CASE
-        WHEN "person"."id" IS NOT NULL
-        AND (
-          NULLIF(BTRIM("person"."name"), '') IS NOT NULL
-          OR "person_face_counts"."assetCount" >= $4
-        ) THEN "person"."isHidden"
-        ELSE NULL
-      END AS "isHidden"
-    FROM
-      "eligible_faces"
-      LEFT JOIN "person" ON "person"."id" = "eligible_faces"."personId"
-      AND "person"."ownerId" = $5
-      LEFT JOIN "person_face_counts" ON "person_face_counts"."personId" = "person"."id"
+-- PersonRepository.reassignCluster
+begin
+update "person_group"
+set
+  "clusterGroupId" = $1
+where
+  "person_group"."id" in (
+    select
+      "person"."personGroupId"
+    from
+      "person"
+    where
+      "person"."ownerId" = $2
   )
-SELECT
-  COUNT(DISTINCT "assetFaceId")::int AS "detectedFaceCount",
-  COUNT(DISTINCT "assetFaceId") FILTER (
-    WHERE
-      "isHidden" = false
-  )::int AS "assignedVisibleFaceCount",
-  COUNT(DISTINCT "personId") FILTER (
-    WHERE
-      "isHidden" = false
-      AND "isNamed" = true
-  )::int AS "namedVisiblePersonCount",
-  COUNT(DISTINCT "assetFaceId") FILTER (
-    WHERE
-      "isHidden" = true
-  )::int AS "assignedHiddenFaceCount",
-  COUNT(DISTINCT "assetFaceId") FILTER (
-    WHERE
-      "isHidden" IS NULL
-  )::int AS "unassignedFaceCount"
-FROM
-  "detected_faces"
+  and not exists (
+    select
+      "person"."personGroupId"
+    from
+      "person"
+    where
+      "person"."personGroupId" = "person_group"."id"
+      and "person"."ownerId" != $3
+  )
+with
+  "shared" as (
+    select distinct
+      "person"."personGroupId" as "oldId"
+    from
+      "person"
+    where
+      "person"."ownerId" = $1
+      and exists (
+        select
+          "other"."personGroupId"
+        from
+          "person" as "other"
+        where
+          "other"."personGroupId" = "person"."personGroupId"
+          and "other"."ownerId" != $2
+      )
+  ),
+  "mapping" as materialized (
+    select
+      "shared"."oldId",
+      uuid_generate_v4 () as "newId"
+    from
+      "shared"
+  ),
+  "created" as (
+    insert into
+      "person_group" ("id", "clusterGroupId")
+    select
+      "mapping"."newId",
+      $3 as "clusterGroupId"
+    from
+      "mapping"
+  )
+select
+  "mapping"."oldId",
+  "mapping"."newId"
+from
+  "mapping"
+commit
+
+-- PersonRepository.createGroups
+insert into
+  "person_group" ("clusterGroupId")
+values
+  ($1)
+returning
+  *
 
 -- PersonRepository.refreshFaces
 with
@@ -662,6 +962,9 @@ with
       "face_search" ("faceId", "embedding")
     values
       ($1, $2)
+    on conflict ("faceId") do update
+    set
+      "embedding" = "excluded"."embedding"
   )
 select
 from
@@ -669,6 +972,23 @@ from
     select
       1
   ) as "dummy"
+
+-- PersonRepository.updateForWritableOwners
+update "person"
+set
+  "name" = $1
+where
+  "person"."personGroupId" = $2
+  and "person"."ownerId" in (
+    select
+      "person_user"."sharedById"
+    from
+      "person_user"
+    where
+      "person_user"."personGroupId" = $3
+      and "person_user"."sharedWithId" = $4
+      and "person_user"."role" in ($5, $6)
+  )
 
 -- PersonRepository.getFacesByIds
 select
@@ -679,34 +999,54 @@ select
     from
       (
         select
-          "person".*
+          "person".*,
+          (
+            SELECT
+              "person_identity"."identityId"
+            FROM
+              "person_identity"
+            WHERE
+              "person_identity"."personGroupId" = "person"."personGroupId"
+          ) as "identityId",
+          (
+            CASE
+              WHEN EXISTS (
+                SELECT
+                FROM
+                  "person_pet"
+                WHERE
+                  "person_pet"."personGroupId" = "person"."personGroupId"
+              ) THEN 'pet'
+              ELSE 'person'
+            END
+          ) as "type",
+          (
+            SELECT
+              "person_pet"."species"
+            FROM
+              "person_pet"
+            WHERE
+              "person_pet"."personGroupId" = "person"."personGroupId"
+          ) as "species"
         from
           "person"
         where
-          "person"."id" = "asset_face"."personId"
+          "person"."personGroupId" = "asset_face"."personGroupId"
+        order by
+          case
+            when "person"."ownerId" = $1 then 0
+            else 1
+          end
+        limit
+          $2
       ) as obj
   ) as "person"
 from
   "asset_face"
 where
-  "asset_face"."assetId" in ($1)
-  and "asset_face"."personId" in ($2)
+  "asset_face"."assetId" in ($3)
+  and "asset_face"."personGroupId" in ($4)
   and "asset_face"."deletedAt" is null
-
--- PersonRepository.getAssignedFaceEmbeddings
-select
-  "face_search"."embedding"
-from
-  "asset_face"
-  inner join "face_search" on "face_search"."faceId" = "asset_face"."id"
-where
-  "asset_face"."personId" = $1
-  and "asset_face"."deletedAt" is null
-  and "asset_face"."isVisible" is true
-order by
-  "asset_face"."id" asc
-limit
-  $2
 
 -- PersonRepository.getRandomFace
 select
@@ -714,7 +1054,7 @@ select
 from
   "asset_face"
 where
-  "asset_face"."personId" = $1
+  "asset_face"."personGroupId" = $1
   and "asset_face"."deletedAt" is null
   and "asset_face"."isVisible" is true
 
@@ -736,15 +1076,6 @@ set
 where
   "asset_face"."id" = $2
 
--- PersonRepository.getForPeopleDelete
-select
-  "id",
-  "thumbnailPath"
-from
-  "person"
-where
-  "id" in ($1)
-
 -- PersonRepository.getForFeatureFaceUpdate
 select
   "asset_face"."id"
@@ -754,4 +1085,43 @@ from
   and "asset"."isOffline" = $1
 where
   "asset_face"."assetId" = $2
-  and "asset_face"."personId" = $3
+  and "asset_face"."personGroupId" = $3
+  and "asset_face"."deletedAt" is null
+
+-- PersonRepository.getForMergePerson
+select
+  "person".*,
+  (
+    SELECT
+      "person_identity"."identityId"
+    FROM
+      "person_identity"
+    WHERE
+      "person_identity"."personGroupId" = "person"."personGroupId"
+  ) as "identityId",
+  (
+    CASE
+      WHEN EXISTS (
+        SELECT
+        FROM
+          "person_pet"
+        WHERE
+          "person_pet"."personGroupId" = "person"."personGroupId"
+      ) THEN 'pet'
+      ELSE 'person'
+    END
+  ) as "type",
+  (
+    SELECT
+      "person_pet"."species"
+    FROM
+      "person_pet"
+    WHERE
+      "person_pet"."personGroupId" = "person"."personGroupId"
+  ) as "species"
+from
+  "person"
+where
+  "person"."personGroupId" in ($1)
+order by
+  "person"."ownerId"

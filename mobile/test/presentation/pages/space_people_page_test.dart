@@ -3,32 +3,23 @@ import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/person.model.dart';
 import 'package:immich_mobile/domain/models/settings_key.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
 import 'package:immich_mobile/pages/library/spaces/space_people.page.dart';
 import 'package:immich_mobile/providers/infrastructure/people.provider.dart';
+import 'package:immich_mobile/providers/shared_space.provider.dart';
 
 import '../../test_utils.dart';
 import '../../widget_tester_extensions.dart';
 
-DriftPerson _p(String id, String name, {int numberOfAssets = 0}) => DriftPerson(
-  id: id,
-  createdAt: DateTime(2024, 1, 1),
-  updatedAt: DateTime(2024, 1, 1),
-  ownerId: '',
-  name: name,
-  isFavorite: false,
-  isHidden: false,
-  color: null,
-  spaceId: 'space-1',
-  numberOfAssets: numberOfAssets,
-);
+Person _p(String id, String name, {int numberOfAssets = 0}) =>
+    Person(id: id, updatedAt: DateTime(2024, 1, 1), name: name, spaceId: 'space-1', numberOfAssets: numberOfAssets);
 
 void main() {
   // The page renders avatars (Store.get(StoreKey.serverEndpoint)) and reads the persisted
@@ -40,7 +31,7 @@ void main() {
     TestWidgetsFlutterBinding.ensureInitialized();
     TestUtils.init();
     db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
-    await StoreService.init(storeRepository: DriftStoreRepository(db), listenUpdates: false);
+    await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
     await SettingsRepository.ensureInitialized(db);
   });
 
@@ -56,23 +47,20 @@ void main() {
   });
 
   // NOT const: canEdit is a runtime variable here.
-  Future<void> pumpPage(
-    WidgetTester tester, {
-    required Future<List<DriftPerson>> Function() people,
-    bool canEdit = true,
-  }) => tester.pumpConsumerWidget(
-    SpacePeoplePage(spaceId: 'space-1', canEdit: canEdit),
-    overrides: [driftSpacePeopleProvider.overrideWith((ref, key) => people())],
-  );
+  Future<void> pumpPage(WidgetTester tester, {required Future<List<Person>> Function() people, bool canEdit = true}) =>
+      tester.pumpConsumerWidget(
+        SpacePeoplePage(spaceId: 'space-1', canEdit: canEdit),
+        overrides: [
+          serverSupportsSpacesProvider.overrideWithValue(true),
+          driftSpacePeopleProvider.overrideWith((ref, key) => people()),
+        ],
+      );
 
   testWidgets('renders the space empty state when the space has no people', (tester) async {
     await pumpPage(tester, people: () async => []);
 
     expect(find.text('No people found'), findsOneWidget);
-    expect(
-      find.text('People will appear here once photos with faces are added to the space'),
-      findsOneWidget,
-    );
+    expect(find.text('People will appear here once photos with faces are added to the space'), findsOneWidget);
   });
 
   testWidgets('renders an error state with a retry action when the fetch fails', (tester) async {
@@ -87,6 +75,7 @@ void main() {
     await tester.pumpConsumerWidget(
       const SpacePeoplePage(spaceId: 'space-1', canEdit: true),
       overrides: [
+        serverSupportsSpacesProvider.overrideWithValue(true),
         driftSpacePeopleProvider.overrideWith((ref, key) async {
           calls++;
           if (calls == 1) {
@@ -140,6 +129,7 @@ void main() {
     await tester.pumpConsumerWidget(
       const SpacePeoplePage(spaceId: 'space-1', canEdit: true),
       overrides: [
+        serverSupportsSpacesProvider.overrideWithValue(true),
         driftSpacePeopleProvider.overrideWith(
           (ref, key) async => key.sortBy == PeopleSortBy.photoCount
               ? [_p('zoe', 'Zoe'), _p('alice', 'Alice')]
@@ -150,8 +140,7 @@ void main() {
 
     double topOf(String name) => tester.getTopLeft(find.text(name)).dy;
     double leftOf(String name) => tester.getTopLeft(find.text(name)).dx;
-    bool isBefore(String a, String b) =>
-        topOf(a) != topOf(b) ? topOf(a) < topOf(b) : leftOf(a) < leftOf(b);
+    bool isBefore(String a, String b) => topOf(a) != topOf(b) ? topOf(a) < topOf(b) : leftOf(a) < leftOf(b);
 
     // Default sort is photoCount → Zoe first.
     expect(isBefore('Zoe', 'Alice'), isTrue);
@@ -190,12 +179,87 @@ void main() {
     expect(find.text('Mia'), findsOneWidget);
   });
 
+  // M12: the page must watch the People/Pets filter setting alongside sort and pass it through
+  // the provider's record key, and PeopleFilterButton must be reachable from the app bar —
+  // mirrors the equivalent assertion on the global People page
+  // (drift_people_collection_test.dart).
+  testWidgets('requests the filter-keyed provider and re-queries when the filter setting changes', (tester) async {
+    await tester.pumpConsumerWidget(
+      const SpacePeoplePage(spaceId: 'space-1', canEdit: true),
+      overrides: [
+        serverSupportsSpacesProvider.overrideWithValue(true),
+        driftSpacePeopleProvider.overrideWith(
+          (ref, key) async => switch (key.filterBy) {
+            PeopleFilterBy.pets => [_p('rex', 'Rex')],
+            _ => [_p('sp1', 'Mia')],
+          },
+        ),
+      ],
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Mia'), findsOneWidget);
+    expect(find.text('Rex'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('people-filter-button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('people-filter-pets')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Rex'), findsOneWidget);
+    expect(find.text('Mia'), findsNothing);
+    expect(SettingsRepository.instance.appConfig.people.filterBy, PeopleFilterBy.pets);
+  });
+
+  // M13: the error-state retry must invalidate the SAME family key it watched. Switch to the
+  // pets filter first so the watched key is (spaceId, sortBy, filterBy: pets) — if retry
+  // invalidated a different member (e.g. hardcoded filterBy: all), this second fetch would
+  // never happen and the error state would persist forever.
+  testWidgets('M13: retry after switching filters invalidates the filter-scoped key, not a different one', (
+    tester,
+  ) async {
+    var petsCalls = 0;
+    await tester.pumpConsumerWidget(
+      const SpacePeoplePage(spaceId: 'space-1', canEdit: true),
+      overrides: [
+        serverSupportsSpacesProvider.overrideWithValue(true),
+        driftSpacePeopleProvider.overrideWith((ref, key) async {
+          if (key.filterBy == PeopleFilterBy.pets) {
+            petsCalls++;
+            if (petsCalls == 1) {
+              throw Exception('offline');
+            }
+            return [_p('rex', 'Rex')];
+          }
+          return [_p('sp1', 'Mia')];
+        }),
+      ],
+    );
+
+    expect(find.text('Mia'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('people-filter-button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('people-filter-pets')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('space-people-retry')), findsOneWidget);
+    expect(petsCalls, 1);
+
+    await tester.tap(find.byKey(const Key('space-people-retry')));
+    await tester.pumpAndSettle();
+
+    expect(petsCalls, 2);
+    expect(find.text('Rex'), findsOneWidget);
+  });
+
   group('invalidation', () {
     testWidgets('re-fetches after the space list provider is invalidated', (tester) async {
       var calls = 0;
       await tester.pumpConsumerWidget(
         const SpacePeoplePage(spaceId: 'space-1', canEdit: true),
         overrides: [
+          serverSupportsSpacesProvider.overrideWithValue(true),
           driftSpacePeopleProvider.overrideWith((ref, key) async {
             calls++;
             return [_p('sp1', calls == 1 ? 'Mia' : 'Renamed')];

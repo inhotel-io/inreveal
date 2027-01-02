@@ -1,7 +1,7 @@
 import { type LoginResponseDto } from '@immich/sdk';
-import { type Actor, authHeaders } from 'src/actors';
-import { createUserDto } from 'src/fixtures';
-import { app, asBearerAuth, utils } from 'src/utils';
+import { type Actor, authHeaders } from 'src/actors.js';
+import { createUserDto } from 'src/fixtures.js';
+import { app, asBearerAuth, utils } from 'src/utils.js';
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 
@@ -55,7 +55,7 @@ describe('person search + reassign', () => {
 
     // Seed a face row for userA's asset assigned to Alice. createFace inserts
     // directly into asset_face.
-    aliceFaceId = await utils.createFace({ assetId: userAAssetId, personId: alicePersonId });
+    aliceFaceId = await utils.createFace({ assetId: userAAssetId, personGroupId: alicePersonId });
     expect(aliceFaceId).toBeDefined();
   });
 

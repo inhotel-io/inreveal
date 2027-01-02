@@ -1,4 +1,4 @@
-# System Settings
+# System settings
 
 The admin user can manage settings for the Gallery instance here.
 
@@ -6,15 +6,15 @@ The admin user can manage settings for the Gallery instance here.
 You can always return to the default settings by clicking the `Reset to default` button.
 :::
 
-## Authentication Settings
+## Authentication settings
 
 Manage password, OAuth, and other authentication settings
 
-### OAuth Authentication
+### OAuth authentication
 
 Gallery supports OAuth Authentication. Read more about this feature and its configuration [here](/administration/oauth).
 
-### Password Authentication
+### Password authentication
 
 The administrator can choose to disable login with username and password for the entire instance. This means that **no one**, including the system administrator, will be able to log using this method. If [OAuth Authentication](/administration/oauth) is also disabled, no users will be able to login using **any** method. Changing this setting does not affect existing sessions, just new login attempts.
 
@@ -22,7 +22,7 @@ The administrator can choose to disable login with username and password for the
 You can always use the [Server CLI](/administration/server-commands) to re-enable password login.
 :::
 
-## Image Settings (thumbnails and previews)
+## Image settings (thumbnails and previews)
 
 - Thumbnails - Used in the main timeline.
 - Previews - Used in the asset viewer.
@@ -31,17 +31,17 @@ By default Gallery creates 3 thumbnails for each asset,
 Blurred (thumbhash) , Small - thumbnails (webp) , and Large - previews (jpeg/webp), using these settings you can change the quality for the thumbnails and previews files that are created.
 
 **Thumbnail format**  
-Allows you to choose the type of format you want for the Thumbnail images, Webp produces smaller files than jpeg, but is slower to encode.
+Allows you to choose the type of format you want for the Thumbnail images, WebP produces smaller files than JPEG, but is slower to encode.
 
 :::tip
-You can read in detail about the advantages and disadvantages of using webp over jpeg on [Adobe's website](https://www.adobe.com/creativecloud/file-types/image/raster/webp-file.html)
+You can read in detail about the advantages and disadvantages of using WebP over JPEG on [Adobe's website](https://www.adobe.com/creativecloud/file-types/image/raster/webp-file.html)
 :::
 
 **Thumbnail resolution**  
 Used when viewing groups of photos (main timeline, album view, etc.). Higher resolutions can preserve more detail but take longer to encode, have larger file sizes, and can reduce app responsiveness.
 
 **Preview format**  
-Allows you to choose the type of format you want for the Preview images, Webp produces smaller files than jpeg, but is slower to encode.
+Allows you to choose the type of format you want for the Preview images, WebP produces smaller files than JPEG, but is slower to encode.
 
 **Preview resolution**  
 Used when viewing a single photo and for machine learning. Higher resolutions can preserve more detail but take longer to encode, have larger file sizes, and can reduce app responsiveness.
@@ -59,9 +59,9 @@ Use embedded previews in RAW photos as the input to image processing when availa
 The default resolution for Large thumbnails can be lowered from 1440p (default) to 1080p or 720p to save storage space.
 :::
 
-### Derived Image Presets
+### Derived image presets
 
-Thumbnails and previews keep each photo's own aspect ratio. When you need exact dimensions instead — a 1600×900 blog hero, a 1024×1024 card, a responsive `srcset` of both — define a **preset**: an aspect ratio plus the widths a client may ask for. Gallery derives the height, crops the photo to fit, and renders the variant the first time it is requested. The result is cached on disk (or in your S3 bucket) and served from the cache afterwards.
+Thumbnails and previews keep each photo's own aspect ratio. When you need exact dimensions instead (a 1600×900 blog hero, a 1024×1024 card, a responsive `srcset` of both), define a **preset**: an aspect ratio plus the widths a client may ask for. Gallery derives the height, crops the photo to fit, and renders the variant the first time it is requested. The result is cached on disk (or in your S3 bucket) and served from the cache afterwards.
 
 Nothing is generated up front. A library with 50,000 photos and two presets does not gain 450,000 files; it gains one file per variant that a page actually uses.
 
@@ -75,20 +75,26 @@ GET /api/assets/{id}/thumbnail?preset={name}&width={px}
 
 **Per preset**
 
-- **Aspect ratio** — `width:height`, e.g. `16:9` or `1:1`. Height is `width × H / W`, rounded to an even number.
-- **Widths** — the sizes you will request, e.g. `1600, 1280, 960, 640, 320`.
-- **Crop position** — what to keep when the photo's aspect differs: the centre, or the region libvips judges most detailed (_attention_) or most varied (_entropy_).
-- **Format** and **Quality** — WebP at 80 by default.
+- **Aspect ratio**: `width:height`, for example `16:9` or `1:1`. The height is `width × H / W`, rounded to an even number.
+- **Widths**: the sizes you will request, for example `1600, 1280, 960, 640, 320`.
+- **Crop position**: what to keep when the photo has another aspect ratio. This is the center, the part that draws the eye (_attention_) or the part with the most detail (_entropy_).
+- **Format** and **Quality**: WebP at 80 by default.
+
+In a [config file](/install/config-file.md) the presets are one setting, `image.presets`, so a file that sets it replaces every preset saved from the web UI. The matching environment variable takes the same value as JSON:
+
+```
+IMMICH_CONFIG_IMAGE_PRESETS={"landscape":{"aspectRatio":"16:9","widths":[1600,1280,960,640,320]}}
+```
 
 **Housekeeping**
 
-Cached variants are removed when the asset is deleted, when its thumbnails are regenerated (a new edit, a changed preview resolution), and — for presets or widths you have since removed — by the nightly database cleanup. Removing a preset therefore also reclaims its disk space overnight.
+Cached variants are removed when the asset is deleted, when its thumbnails are made again (a new edit, a changed preview resolution), and, for presets or widths you have since removed, by the nightly database cleanup. Removing a preset therefore also reclaims its disk space overnight.
 
 :::note
 The variant is cut from the preview when the preview is large enough to cover it without upscaling, otherwise from the full-size or original file. A 1600-wide 16:9 hero from a 3:2 photo comes from the 1440p preview; a 1600-wide hero from a portrait photo needs the original.
 :::
 
-## Job Settings
+## Job settings
 
 Using these settings, you can determine the amount of work that will run concurrently for each task in microservices. Some tasks can be set to higher values on computers with powerful hardware and storage with good I/O capabilities.
 
@@ -107,13 +113,13 @@ The Facial Recognition Concurrency value cannot be changed because
 [DBSCAN](https://www.youtube.com/watch?v=RDZUdRSDOok) is traditionally sequential, but there are parallel implementations of it out there. Our implementation isn't parallel.
 :::
 
-## External Library
+## External library
 
-### Library watching (EXPERIMENTAL)
+### Library watching [EXPERIMENTAL]
 
 External libraries can automatically import changed files without a full rescan. It will import the file whenever the operating system reports a file change. If your photos are mounted over the network, this does not work.
 
-### Periodic Scanning
+### Periodic scanning
 
 You can define a custom interval for the trigger external library rescan under Administration -> Settings -> Library.  
 You can set the scanning interval using the preset or cron format. For more information please refer to e.g. [Crontab Guru](https://crontab.guru/).
@@ -122,7 +128,7 @@ You can set the scanning interval using the preset or cron format. For more info
 
 The default Gallery log level is `Log` (commonly known as `Info`). The Gallery administrator can choose a higher or lower log level according to personal preference or as requested by the Gallery support team.
 
-## Machine Learning Settings
+## Machine learning settings
 
 Through this setting, you can manage all the settings related to machine learning in Gallery, from the setting of remote machine learning to the model and its parameters
 You can choose to disable a certain type of machine learning, for example smart search or facial recognition.
@@ -135,9 +141,9 @@ Hosting the `immich-machine-learning` container on a machine with a more powerfu
 
 If more than one URL is provided, each server will be attempted one-at-a-time until one responds successfully, in order from first to last. Servers that don't respond will be temporarily ignored until they come back online.
 
-### Smart Search
+### Smart search
 
-The [smart search](/features/searching) settings allow you to change the [CLIP model](https://openai.com/research/clip). Larger models will typically provide [more accurate search results](https://github.com/immich-app/immich/discussions/11862) but consume more processing power and RAM. When [changing the CLIP model](/FAQ#can-i-use-a-custom-clip-model) it is mandatory to re-run the Smart Search job on all images to fully apply the change.
+The [smart search](/features/searching) settings allow you to change the [CLIP model](https://openai.com/research/clip). Larger models will typically provide more accurate search results but consume more processing power and RAM. When [changing the CLIP model](/FAQ#can-i-use-a-custom-clip-model) it is mandatory to re-run the Smart Search job on all images to fully apply the change.
 
 :::info Internet connection
 Changing models requires a connection to the Internet to download the model.
@@ -145,13 +151,13 @@ After downloading, there is no need for Gallery to connect to the network
 Unless version checking has been enabled in the settings.
 :::
 
-### Duplicate Detection
+### Duplicate detection
 
 Use CLIP embeddings to find likely duplicates. The maximum detection distance can be configured in order to improve / reduce the level of accuracy.
 
 - **Maximum detection distance -** Maximum distance between two images to consider them duplicates, ranging from 0.001-0.1. Higher values will detect more duplicates, but may result in false positives.
 
-### Facial Recognition
+### Facial recognition
 
 Under these settings, you can change the facial recognition settings
 Editable settings:
@@ -161,7 +167,7 @@ Editable settings:
 - **Max Recognition Distance**
 - **Min Recognized Faces**
 
-You can learn more about these options on the [Facial Recognition page](/features/facial-recognition#how-face-detection-works)
+You can learn more about these options on the [facial recognition page](/features/facial-recognition#how-face-detection-works)
 
 :::info
 When changing the values in Min Detection Score, Max Recognition Distance, and Min Recognized Faces.
@@ -174,49 +180,51 @@ If you replace the Facial Recognition Model, you will have to run the job FACE D
 If you have twins, you might want to lower the Max Recognition Distance value, decreasing this a **bit** can make it distinguish between them.
 :::
 
-## Map & GPS Settings
+## Map & GPS settings
 
-### Map Settings
+### Map settings
 
 In these settings, you can change the appearance of the map in night and day modes according to your personal preference and according to the supported options.
 The map can be adjusted via [OpenMapTiles](https://openmaptiles.org/styles/) for example.
 
-### Reverse Geocoding Settings
+### Reverse geocoding settings
 
 Gallery supports [Reverse Geocoding](/features/reverse-geocoding) using data from the [GeoNames](https://www.geonames.org/) geographical database.
 
-## Notification Settings
+## Notification settings
 
 SMTP server setup, for user creation notifications, new albums, etc. More information can be found [here](/administration/email-notification)
 
-## Notification Templates
+Notifications can also be sent through an optional [Apprise API](https://github.com/caronc/apprise-api) server. More information can be found [here](/administration/email-notification#apprise-notifications)
+
+## Notification templates
 
 Override the default notifications text with notification templates. More information can be found [here](/administration/email-notification)
 
-## Server Settings
+## Server settings
 
-### External Domain
+### External domain
 
 Overrides the domain name in shared links and email notifications. The URL should not include a trailing slash.
 
-### Welcome Message
+### Welcome message
 
 The administrator can set a custom message on the login screen (the message will be displayed to all users).
 
 ### Cross-Owner People Merges
 
-**What it does:** lets users merge people and faces that span different owners and external libraries — for example a [Shared Space](/features/shared-spaces) person assembled from several members' photos, or a person tied to a connected external library. Such a merge re-links the affected faces onto the merged person and rewrites how those people are grouped, so it modifies people and faces owned by other users and may not be cleanly reversible.
+This setting lets users merge people and faces across different owners and external libraries: a [Shared Space](/features/shared-spaces) person assembled from several members' photos, for example, or a person tied to a connected external library. Such a merge re-links the affected faces onto the merged person and rewrites how those people are grouped, so it changes people and faces owned by other users, and it may not be cleanly reversible.
 
-**How to enable it:** this is the instance-wide switch for the feature, and it is **off by default**. An administrator turns on **Allow cross-owner people merges** here in Server Settings (`server.mergePeopleAcrossOwners`). Only administrators can change this setting.
+The instance-wide switch is **Allow cross-owner people merges** (`server.mergePeopleAcrossOwners`), here in Server Settings. It is **off by default**, and only administrators can change it.
 
-- **When off**, Gallery still allows a merge that only **re-points** another owner's or a space's single person onto the surviving identity — nothing of theirs is deleted, and the recognition job already does this automatically. What it blocks is a merge that would **combine two** of another user's people into one, or **combine two people in a shared space you cannot edit** (you are only a viewer, or not a member) — because that deletes one of the rows. Such a merge stops with a message noting that an administrator can enable cross-owner merges here in Server Settings.
-- **When on**, those combining merges become available to any user with merge access. Because such a merge deletes one of another user's (or the space's) people, the user is asked to explicitly confirm it before it commits.
+- **When off**, Gallery still allows a merge that only **re-points** another owner's or a space's single person onto the surviving identity. Nothing of theirs is deleted, and the recognition job already does this by itself. What it blocks is a merge that would **combine two** of another user's people into one, or **combine two people in a shared space you cannot edit** (you are only a viewer, or not a member), because that deletes one of the rows. Such a merge stops with a message noting that an administrator can enable cross-owner merges here in Server Settings.
+- **When on**, those combining merges become available to any user with merge access. Because such a merge deletes one of another user's (or the space's) people, the user has to confirm it explicitly before it commits.
 
 ## Storage Template
 
 Gallery supports a custom [Storage Template](/administration/storage-template). Learn more about this feature and its configuration [here](/administration/storage-template).
 
-## Theme Settings
+## Theme settings
 
 You can write custom CSS that will get loaded in the web application for all users. This enables administrators to change fonts, colors, and other styles.
 
@@ -228,7 +236,7 @@ p {
 }
 ```
 
-## Trash Settings
+## Trash settings
 
 In the system administrator's option to set a trash for deleted files, these files will remain in the trash until the deletion date 30 days (default) or as defined by the system administrator.
 
@@ -238,17 +246,17 @@ The trash can be disabled, however this is not recommended as future files that 
 You can select assets and press Ctrl + Del from the timeline for quick permanent deletion without the trash option.
 :::
 
-## User Settings
+## User settings
 
 ### Delete delay
 
 The system administrator can choose to delete users through the administration panel, the system administrator can delete users immediately or alternatively delay the deletion for users (7 days by default) this action permanently delete a user's account and assets. The user deletion job runs at midnight to check for users that are ready for deletion. Changes to this setting will be evaluated at the next execution.
 
-## Version Check
+## Version check
 
 When this option is enabled the `immich-server` will periodically make requests to GitHub to check for new releases.
 
-## Video Transcoding Settings
+## Video transcoding settings
 
 The system administrator can configure which video files will be converted to different formats. The settings can be changed in depth, to learn more about the terminology used here, refer to FFmpeg documentation for [H.264](https://trac.ffmpeg.org/wiki/Encode/H.264) codec, [HEVC](https://trac.ffmpeg.org/wiki/Encode/H.265) codec and [VP9](https://trac.ffmpeg.org/wiki/Encode/VP9) codec.
 
@@ -272,7 +280,7 @@ Which audio codec to use when the audio stream is being transcoded. Can be one o
 
 The default value is `aac`.
 
-### Video Codec (`ffmpeg.targetVideoCodec`) {#ffmpeg.targetVideoCodec}
+### Video codec (`ffmpeg.targetVideoCodec`) {#ffmpeg.targetVideoCodec}
 
 Which video codec to use when the video stream is being transcoded. Can be one of `h264`, `hevc`, `vp9` or `av1`.
 
@@ -315,3 +323,7 @@ In addition to the conditions in `required`, video streams are also transcoded i
 #### Videos higher than target resolution or not in an accepted format (`optimal`) {#ffmpeg.transcode-optimal}
 
 In addition to the conditions in `required`, video streams are also transcoded if the horizontal **and** vertical dimensions are higher than [`targetResolution`](#ffmpeg.targetResolution).
+
+### Data Saver video (`ffmpeg.dataSaver`) {#ffmpeg.dataSaver}
+
+An optional second, small copy of each video, which the mobile app streams on mobile data. Off by default. See [Data Saver Video](/features/data-saver-video) for how it works, its settings and what it does to existing videos.

@@ -1,29 +1,20 @@
 ---
-sidebar_position: 60
+sidebar_position: 70
 ---
 
-# Unraid
+# Unraid [Community]
 
-Gallery can easily be installed and updated on Unraid via:
+:::note
+This is a community contribution and not officially supported by the Gallery team, but included here for convenience.
 
-1. [Docker Compose Manager](https://forums.unraid.net/topic/114415-plugin-docker-compose-manager/) plugin from the Unraid Community Apps
-2. Community made template on the Unraid Community Apps
-
-## Community Applications Template
-
-:::info
-
-- The Unraid template uses a community made image and is not officially supported by Gallery
-
+Community support can be found on the [Discord server](https://discord.gg/cxBfbuxyG4).
 :::
 
-In order to install Gallery from the Unraid CA, you will need an existing Redis and PostgreSQL 14 container, If you do not already have Redis or PostgreSQL you can install them from the Unraid CA, just make sure you choose PostgreSQL **14**.
+Gallery can be installed and updated on Unraid with the
+[Docker Compose Manager](https://forums.unraid.net/topic/114415-plugin-docker-compose-manager/) plugin from the Unraid
+Community Apps. The **Immich** templates in Community Apps install Immich, not Gallery.
 
-Once you have Redis and PostgreSQL running, search for Gallery on the Unraid CA, choose either of the templates listed and fill out the example variables.
-
-For more information about setting up the community image see [here](https://github.com/imagegenius/docker-immich#application-setup)
-
-## Docker-Compose Method (Official)
+## Installation with Docker Compose
 
 :::info
 
@@ -34,7 +25,7 @@ For more information about setting up the community image see [here](https://git
 
 :::
 
-## Installation Steps
+## Installation steps
 
 1. Go to "**Plugins**" and click on "**Compose.Manager**"
 2. Click "**Add New Stack**" and when prompted for a label enter "**Gallery**"
@@ -128,7 +119,7 @@ alt="Go to Docker Tab and visit the address listed next to gallery-web"
 For more information on how to use the application once installed, please refer to the [Post Install](/install/post-install.mdx) guide.
 :::
 
-## Updating Steps
+## Updating steps
 
 :::danger
 Make sure to read the general [upgrade instructions](/install/upgrading.md).

@@ -1,12 +1,12 @@
 import {
-  FilterSuggestionsRequestDto,
   MetadataSearchDto,
   SearchSuggestionRequestDto,
   SearchSuggestionType,
   SmartSearchDto,
   SmartSearchFacetsDto,
-} from 'src/dtos/search.dto';
-import { AssetType } from 'src/enum';
+} from 'src/dtos/search.dto.js';
+import { AssetType } from 'src/enum.js';
+import { FilterSuggestionsRequestDto } from 'src/gallery/dtos/search.dto.js';
 
 describe('search DTO albumless filters', () => {
   it('should accept isNotInAlbum on smart search requests', () => {

@@ -1,13 +1,13 @@
 <script lang="ts">
-  import { page } from '$app/state';
-  import { shouldIgnoreEvent } from '$lib/actions/shortcut';
-  import { authManager } from '$lib/managers/auth-manager.svelte';
-  import { dragAndDropFilesStore } from '$lib/stores/drag-and-drop-files.store';
-  import { fileUploadHandler } from '$lib/utils/file-uploader';
-  import { isAlbumsRoute, isLockedFolderRoute } from '$lib/utils/navigation';
-  import Logo from '$lib/components/shared-components/Logo.svelte';
+  import Logo from '#lib/components/shared-components/Logo.svelte';
+  import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+  import { dragAndDropFilesStore } from '#lib/stores/drag-and-drop-files.store.ts';
+  import { fileUploadHandler } from '#lib/utils/file-uploader.ts';
+  import { isAlbumsRoute, isLockedFolderRoute } from '#lib/utils/navigation.ts';
+  import { shouldIgnoreEvent } from '@immich/ui';
   import { t } from 'svelte-i18n';
   import { fade } from 'svelte/transition';
+  import { page } from '$app/state';
 
   let albumId = $derived(isAlbumsRoute(page.route?.id) ? page.params.albumId : undefined);
   let isInLockedFolder = $derived(isLockedFolderRoute(page.route.id));
@@ -52,7 +52,6 @@
     const entries: FileSystemEntry[] = [];
     const files: File[] = [];
     for (const item of dataTransfer.items) {
-      // eslint-disable-next-line tscompat/tscompat
       const entry = item.webkitGetAsEntry();
       if (entry) {
         entries.push(entry);
@@ -69,7 +68,6 @@
     return handleFiles([...files, ...directoryFiles]);
   };
 
-  // eslint-disable-next-line tscompat/tscompat
   const browserSupportsDirectoryUpload = () => typeof DataTransferItem.prototype.webkitGetAsEntry === 'function';
 
   const getAllFilesFromTransferEntries = async (transferEntries: FileSystemEntry[]): Promise<File[]> => {
@@ -160,6 +158,16 @@
 
   const ondrop = async (e: DragEvent) => {
     if (isInternalDrag) {
+      // The matching `dragend` (which normally clears this) fires on the drag SOURCE element,
+      // not the drop target — if the drop handler synchronously detaches the source from the DOM
+      // (e.g. an optimistic move that re-renders it out of the current view, as the space album
+      // folders drag-and-drop does), that element has no parent left to bubble `dragend` through
+      // and it never reaches this listener, leaving `isInternalDrag` stuck `true` and silently
+      // disabling file-drop uploads for the rest of the session. `drop` always bubbles here first
+      // (it fires on the target, which — unlike the source — is not what gets removed), so
+      // clearing the flag here as well is a reliable backstop regardless of what the internal
+      // drop handler does to the DOM afterward.
+      isInternalDrag = false;
       return;
     }
 

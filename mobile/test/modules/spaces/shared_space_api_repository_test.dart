@@ -16,16 +16,6 @@ void main() {
   late MockApiService mockApiService;
   late SharedSpaceApiRepository repository;
 
-  api.SharedSpaceMemberResponseDto member(String userId, api.SharedSpaceRole role) => api.SharedSpaceMemberResponseDto(
-    userId: userId,
-    name: userId,
-    email: '$userId@example.com',
-    role: role,
-    joinedAt: '2024-01-01T00:00:00Z',
-    sharePersonMetadata: true,
-    showInTimeline: true,
-  );
-
   api.SharedSpacePersonResponseDto spacePerson(
     String id, {
     String name = '',
@@ -56,6 +46,7 @@ void main() {
         limit: any(named: 'limit'),
         offset: any(named: 'offset'),
         withHidden: any(named: 'withHidden'),
+        type: any(named: 'type'),
       ),
     ).thenAnswer((invocation) => answer(invocation.namedArguments[#offset] as int? ?? 0));
   }
@@ -72,6 +63,9 @@ void main() {
     registerFallbackValue(api.SharedSpaceAssetRemoveDto(assetIds: []));
     registerFallbackValue(api.SharedSpaceMemberTimelineDto(showInTimeline: false));
     registerFallbackValue(api.SharedSpaceAlbumLinkUpdateDto(showInTimeline: false));
+    registerFallbackValue(api.SharedSpaceAlbumFolderCreateDto(name: ''));
+    registerFallbackValue(api.SharedSpaceAlbumFolderUpdateDto());
+    registerFallbackValue(api.SharedSpaceAlbumFolderMoveAlbumDto(folderId: null));
   });
 
   setUp(() {
@@ -230,43 +224,6 @@ void main() {
       expect(result.length, equals(2));
       expect(result[0].name, equals('Alice'));
       expect(result[1].role, equals(api.SharedSpaceRole.editor));
-    });
-  });
-
-  // Mirrors the web resolveSpaceEditable (person.service.ts): owner/editor may edit Space
-  // people; viewers may not; a membership-lookup failure fails open (the server enforces the
-  // role on every write, so hiding a working action would be worse than showing a rejected one).
-  group('isSpaceEditor', () {
-    test('returns true for an owner', () async {
-      when(() => mockApi.getMembers('space-1')).thenAnswer((_) async => [member('user-1', api.SharedSpaceRole.owner)]);
-
-      expect(await repository.isSpaceEditor('space-1', 'user-1'), isTrue);
-    });
-
-    test('returns true for an editor', () async {
-      when(() => mockApi.getMembers('space-1')).thenAnswer((_) async => [member('user-1', api.SharedSpaceRole.editor)]);
-
-      expect(await repository.isSpaceEditor('space-1', 'user-1'), isTrue);
-    });
-
-    test('returns false for a viewer', () async {
-      when(() => mockApi.getMembers('space-1')).thenAnswer((_) async => [member('user-1', api.SharedSpaceRole.viewer)]);
-
-      expect(await repository.isSpaceEditor('space-1', 'user-1'), isFalse);
-    });
-
-    test('returns false when the user is not a member', () async {
-      when(
-        () => mockApi.getMembers('space-1'),
-      ).thenAnswer((_) async => [member('someone-else', api.SharedSpaceRole.owner)]);
-
-      expect(await repository.isSpaceEditor('space-1', 'user-1'), isFalse);
-    });
-
-    test('fails open (true) when the membership lookup throws', () async {
-      when(() => mockApi.getMembers('space-1')).thenThrow(Exception('network down'));
-
-      expect(await repository.isSpaceEditor('space-1', 'user-1'), isTrue);
     });
   });
 
@@ -462,6 +419,12 @@ void main() {
   });
 
   group('removeAssets', () {
+    test('returns the IDs the server removed', () async {
+      when(() => mockApi.removeAssets('space-1', any())).thenAnswer((_) async => <String>['asset-1']);
+
+      expect(await repository.removeAssets('space-1', ['asset-1', 'asset-2']), ['asset-1']);
+    });
+
     test('calls removeAssets on API with correct DTO', () async {
       when(() => mockApi.removeAssets('space-1', any())).thenAnswer((_) async => <String>['asset-1']);
 
@@ -476,11 +439,75 @@ void main() {
     });
   });
 
+  group('space changes', () {
+    late int changes;
+
+    setUp(() {
+      changes = 0;
+      repository = SharedSpaceApiRepository(mockApiService, onSpaceChanged: () => changes++);
+    });
+
+    test('tells the app once the server has added, removed or edited', () async {
+      when(() => mockApi.addAssets('space-1', any())).thenAnswer((_) async => true);
+      when(() => mockApi.removeAssets('space-1', any())).thenAnswer((_) async => <String>['asset-1']);
+      when(() => mockApi.updateSpace('space-1', any())).thenAnswer(
+        (_) async => api.SharedSpaceResponseDto(
+          id: 'space-1',
+          name: 'Trips',
+          createdAt: '2024-01-01T00:00:00Z',
+          updatedAt: '2024-01-01T00:00:00Z',
+          createdById: 'user-1',
+        ),
+      );
+
+      await repository.addAssets('space-1', ['asset-1']);
+      expect(changes, 1);
+      await repository.removeAssets('space-1', ['asset-1']);
+      expect(changes, 2);
+      await repository.update('space-1', color: api.UserAvatarColor.pink);
+      expect(changes, 3);
+    });
+
+    test('says nothing when the server refuses', () async {
+      when(() => mockApi.addAssets('space-1', any())).thenThrow(api.ApiException(403, 'no'));
+      when(() => mockApi.updateSpace('space-1', any())).thenAnswer((_) async => null);
+
+      await expectLater(repository.addAssets('space-1', ['asset-1']), throwsA(isA<api.ApiException>()));
+      await expectLater(repository.update('space-1', name: 'Trips'), throwsA(anything));
+      expect(changes, 0);
+    });
+
+    test('leaves album links to their own nudge', () async {
+      when(() => mockApi.linkAlbum('album-1', 'space-1')).thenAnswer((_) async {});
+
+      await repository.linkAlbum('space-1', 'album-1');
+      expect(changes, 0);
+    });
+  });
+
+  group('linkedAlbumNames', () {
+    test('names the linked albums that hold the assets, once each and in order', () async {
+      when(() => mockApi.getSharedSpaceAssetLinkedAlbums('space-1', any())).thenAnswer(
+        (_) async => [
+          api.SharedSpaceAssetLinkedAlbumDto(albumId: 'album-1', albumName: 'Trip'),
+          api.SharedSpaceAssetLinkedAlbumDto(albumId: 'album-1', albumName: 'Trip'),
+          api.SharedSpaceAssetLinkedAlbumDto(albumId: 'album-2', albumName: 'Beach'),
+        ],
+      );
+
+      expect(await repository.linkedAlbumNames('space-1', ['asset-1', 'asset-2']), ['Trip', 'Beach']);
+      verify(
+        () => mockApi.getSharedSpaceAssetLinkedAlbums(
+          'space-1',
+          any(that: isA<api.SharedSpaceAssetRemoveDto>().having((d) => d.assetIds, 'assetIds', ['asset-1', 'asset-2'])),
+        ),
+      ).called(1);
+    });
+  });
+
   group('linkAlbum', () {
     test('calls SDK linkAlbum(albumId, spaceId) — note arg order', () async {
-      when(
-        () => mockApi.linkAlbum('album-1', 'space-1'),
-      ).thenAnswer((_) async {});
+      when(() => mockApi.linkAlbum('album-1', 'space-1')).thenAnswer((_) async {});
 
       await repository.linkAlbum('space-1', 'album-1');
 
@@ -490,9 +517,7 @@ void main() {
 
   group('unlinkAlbum', () {
     test('calls SDK unlinkAlbum(albumId, spaceId) — note arg order', () async {
-      when(
-        () => mockApi.unlinkAlbum('album-1', 'space-1'),
-      ).thenAnswer((_) async {});
+      when(() => mockApi.unlinkAlbum('album-1', 'space-1')).thenAnswer((_) async {});
 
       await repository.unlinkAlbum('space-1', 'album-1');
 
@@ -502,9 +527,7 @@ void main() {
 
   group('updateAlbumLink', () {
     test('calls updateSharedSpaceAlbum with showInTimeline:false', () async {
-      when(
-        () => mockApi.updateSharedSpaceAlbum('album-1', 'space-1', any()),
-      ).thenAnswer((_) async {});
+      when(() => mockApi.updateSharedSpaceAlbum('album-1', 'space-1', any())).thenAnswer((_) async {});
 
       await repository.updateAlbumLink('space-1', 'album-1', showInTimeline: false);
 
@@ -512,21 +535,13 @@ void main() {
         () => mockApi.updateSharedSpaceAlbum(
           'album-1',
           'space-1',
-          any(
-            that: isA<api.SharedSpaceAlbumLinkUpdateDto>().having(
-              (d) => d.showInTimeline,
-              'showInTimeline',
-              false,
-            ),
-          ),
+          any(that: isA<api.SharedSpaceAlbumLinkUpdateDto>().having((d) => d.showInTimeline, 'showInTimeline', false)),
         ),
       ).called(1);
     });
 
     test('calls updateSharedSpaceAlbum with showInTimeline:true', () async {
-      when(
-        () => mockApi.updateSharedSpaceAlbum('album-1', 'space-1', any()),
-      ).thenAnswer((_) async {});
+      when(() => mockApi.updateSharedSpaceAlbum('album-1', 'space-1', any())).thenAnswer((_) async {});
 
       await repository.updateAlbumLink('space-1', 'album-1', showInTimeline: true);
 
@@ -534,13 +549,164 @@ void main() {
         () => mockApi.updateSharedSpaceAlbum(
           'album-1',
           'space-1',
+          any(that: isA<api.SharedSpaceAlbumLinkUpdateDto>().having((d) => d.showInTimeline, 'showInTimeline', true)),
+        ),
+      ).called(1);
+    });
+  });
+
+  // The folder DTO the API returns after a mutating call; only the shape matters to these tests,
+  // not the values, since createAlbumFolder/renameAlbumFolder/moveAlbumFolder all discard it save
+  // for the null-check.
+  api.SharedSpaceAlbumFolderDto folderDto({String? parentId}) => api.SharedSpaceAlbumFolderDto(
+    id: 'folder-1',
+    spaceId: 'space-1',
+    name: 'Trips',
+    parentId: parentId,
+    createdAt: DateTime.utc(2024, 1, 1),
+    updatedAt: DateTime.utc(2024, 1, 1),
+    createdById: 'user-1',
+  );
+
+  group('createAlbumFolder', () {
+    test('sends parentId absent at the space root', () async {
+      when(() => mockApi.createSharedSpaceAlbumFolder('space-1', any())).thenAnswer((_) async => folderDto());
+
+      await repository.createAlbumFolder('space-1', 'Trips');
+
+      verify(
+        () => mockApi.createSharedSpaceAlbumFolder(
+          'space-1',
           any(
-            that: isA<api.SharedSpaceAlbumLinkUpdateDto>().having(
-              (d) => d.showInTimeline,
-              'showInTimeline',
-              true,
-            ),
+            that: isA<api.SharedSpaceAlbumFolderCreateDto>()
+                .having((d) => d.name, 'name', 'Trips')
+                .having((d) => d.parentId.isEmpty, 'parentId absent', true),
           ),
+        ),
+      ).called(1);
+    });
+
+    test('sends parentId present when nesting under a parent', () async {
+      when(
+        () => mockApi.createSharedSpaceAlbumFolder('space-1', any()),
+      ).thenAnswer((_) async => folderDto(parentId: 'folder-parent'));
+
+      await repository.createAlbumFolder('space-1', 'Italy', parentId: 'folder-parent');
+
+      verify(
+        () => mockApi.createSharedSpaceAlbumFolder(
+          'space-1',
+          any(
+            that: isA<api.SharedSpaceAlbumFolderCreateDto>()
+                .having((d) => d.parentId.isPresent, 'parentId present', true)
+                .having((d) => d.parentId.value, 'parentId value', 'folder-parent'),
+          ),
+        ),
+      ).called(1);
+    });
+
+    test('throws when the API returns null', () async {
+      when(() => mockApi.createSharedSpaceAlbumFolder(any(), any())).thenAnswer((_) async => null);
+
+      expect(() => repository.createAlbumFolder('space-1', 'Trips'), throwsA(isA<Exception>()));
+    });
+  });
+
+  group('renameAlbumFolder', () {
+    test('sends the new name and leaves parentId absent', () async {
+      when(() => mockApi.updateSharedSpaceAlbumFolder('folder-1', 'space-1', any())).thenAnswer((_) async {});
+
+      await repository.renameAlbumFolder('space-1', 'folder-1', 'Travel');
+
+      verify(
+        () => mockApi.updateSharedSpaceAlbumFolder(
+          'folder-1',
+          'space-1',
+          any(
+            that: isA<api.SharedSpaceAlbumFolderUpdateDto>()
+                .having((d) => d.name.isPresent, 'name present', true)
+                .having((d) => d.name.value, 'name value', 'Travel')
+                .having((d) => d.parentId.isEmpty, 'parentId absent', true),
+          ),
+        ),
+      ).called(1);
+    });
+  });
+
+  group('moveAlbumFolder', () {
+    test('sends parentId as present-null when moving to the space root (A-07)', () async {
+      when(() => mockApi.updateSharedSpaceAlbumFolder('folder-1', 'space-1', any())).thenAnswer((_) async {});
+
+      await repository.moveAlbumFolder('space-1', 'folder-1', null);
+
+      verify(
+        () => mockApi.updateSharedSpaceAlbumFolder(
+          'folder-1',
+          'space-1',
+          any(
+            that: isA<api.SharedSpaceAlbumFolderUpdateDto>()
+                .having((d) => d.parentId.isPresent, 'parentId present', true)
+                .having((d) => d.parentId.value, 'parentId value', isNull)
+                .having((d) => d.name.isEmpty, 'name absent', true),
+          ),
+        ),
+      ).called(1);
+    });
+
+    test('sends parentId as present-value when moving under another folder', () async {
+      when(() => mockApi.updateSharedSpaceAlbumFolder('folder-1', 'space-1', any())).thenAnswer((_) async {});
+
+      await repository.moveAlbumFolder('space-1', 'folder-1', 'folder-2');
+
+      verify(
+        () => mockApi.updateSharedSpaceAlbumFolder(
+          'folder-1',
+          'space-1',
+          any(
+            that: isA<api.SharedSpaceAlbumFolderUpdateDto>()
+                .having((d) => d.parentId.isPresent, 'parentId present', true)
+                .having((d) => d.parentId.value, 'parentId value', 'folder-2'),
+          ),
+        ),
+      ).called(1);
+    });
+  });
+
+  group('deleteAlbumFolder', () {
+    test('calls SDK deleteSharedSpaceAlbumFolder(folderId, spaceId) — note arg order', () async {
+      when(() => mockApi.deleteSharedSpaceAlbumFolder('folder-1', 'space-1')).thenAnswer((_) async {});
+
+      await repository.deleteAlbumFolder('space-1', 'folder-1');
+
+      verify(() => mockApi.deleteSharedSpaceAlbumFolder('folder-1', 'space-1')).called(1);
+    });
+  });
+
+  group('setAlbumFolder', () {
+    test('sends the destination folderId', () async {
+      when(() => mockApi.setSharedSpaceAlbumFolder('album-1', 'space-1', any())).thenAnswer((_) async {});
+
+      await repository.setAlbumFolder('space-1', 'album-1', 'folder-1');
+
+      verify(
+        () => mockApi.setSharedSpaceAlbumFolder(
+          'album-1',
+          'space-1',
+          any(that: isA<api.SharedSpaceAlbumFolderMoveAlbumDto>().having((d) => d.folderId, 'folderId', 'folder-1')),
+        ),
+      ).called(1);
+    });
+
+    test('sends a null folderId to move the album to the space root (A-08)', () async {
+      when(() => mockApi.setSharedSpaceAlbumFolder('album-1', 'space-1', any())).thenAnswer((_) async {});
+
+      await repository.setAlbumFolder('space-1', 'album-1', null);
+
+      verify(
+        () => mockApi.setSharedSpaceAlbumFolder(
+          'album-1',
+          'space-1',
+          any(that: isA<api.SharedSpaceAlbumFolderMoveAlbumDto>().having((d) => d.folderId, 'folderId', isNull)),
         ),
       ).called(1);
     });
@@ -569,11 +735,7 @@ void main() {
           'space-1',
           any(
             that: dtoThat(
-              (d) =>
-                  d.name.isPresent &&
-                  d.name.value == 'Renamed' &&
-                  d.description.isEmpty &&
-                  d.color.isEmpty,
+              (d) => d.name.isPresent && d.name.value == 'Renamed' && d.description.isEmpty && d.color.isEmpty,
               'name present, description and color absent',
             ),
           ),
@@ -590,10 +752,7 @@ void main() {
         () => mockApi.updateSpace(
           'space-1',
           any(
-            that: dtoThat(
-              (d) => d.description.isPresent && d.description.value == '',
-              'description present and empty',
-            ),
+            that: dtoThat((d) => d.description.isPresent && d.description.value == '', 'description present and empty'),
           ),
         ),
       ).called(1);
@@ -645,12 +804,7 @@ void main() {
       verify(
         () => mockApi.updateSpace(
           'space-1',
-          any(
-            that: dtoThat(
-              (d) => d.color.isPresent && d.color.value == api.UserAvatarColor.amber,
-              'color present',
-            ),
-          ),
+          any(that: dtoThat((d) => d.color.isPresent && d.color.value == api.UserAvatarColor.amber, 'color present')),
         ),
       ).called(1);
     });
@@ -719,7 +873,7 @@ void main() {
   });
 
   group('getSpacePeople mapping', () {
-    test('maps a space person onto DriftPerson with the space scope carried', () async {
+    test('maps a space person onto Person with the space scope carried', () async {
       stubGetSpacePeople((_) async => [spacePerson('sp1', name: 'Mia', assetCount: 7)]);
 
       final result = await repository.getSpacePeople('space-1', sortBy: PeopleSortBy.photoCount);
@@ -729,12 +883,9 @@ void main() {
       expect(person.name, 'Mia');
       expect(person.spaceId, 'space-1');
       expect(person.numberOfAssets, 7);
-      expect(person.isHidden, false);
-      // A space-person profile has no owner, favourite or colour concept.
-      expect(person.ownerId, '');
+      // A space-person profile has no favourite concept, so the mapper leaves the unified
+      // model's default and the "favorites first" half of comparePeople is inert for this list.
       expect(person.isFavorite, false);
-      expect(person.color, isNull);
-      expect(person.createdAt, DateTime.parse('2024-01-01T00:00:00.000Z'));
       expect(person.updatedAt, DateTime.parse('2024-02-02T00:00:00.000Z'));
     });
 
@@ -747,9 +898,7 @@ void main() {
     });
 
     test('carries a present birthDate through', () async {
-      stubGetSpacePeople(
-        (_) async => [spacePerson('sp1', birthDate: api.Optional.present(DateTime.utc(1990, 5, 4)))],
-      );
+      stubGetSpacePeople((_) async => [spacePerson('sp1', birthDate: api.Optional.present(DateTime.utc(1990, 5, 4)))]);
 
       final result = await repository.getSpacePeople('space-1', sortBy: PeopleSortBy.name);
 
@@ -771,10 +920,7 @@ void main() {
     test('throws when the API returns null', () async {
       stubGetSpacePeople((_) async => null);
 
-      expect(
-        () => repository.getSpacePeople('space-1', sortBy: PeopleSortBy.name),
-        throwsA(isA<Exception>()),
-      );
+      expect(() => repository.getSpacePeople('space-1', sortBy: PeopleSortBy.name), throwsA(isA<Exception>()));
     });
   });
 
@@ -835,12 +981,7 @@ void main() {
         return List.generate(2, (i) => spacePerson('p$calls-$i'));
       });
 
-      final result = await repository.getSpacePeople(
-        'space-1',
-        sortBy: PeopleSortBy.name,
-        pageSize: 2,
-        maxPages: 3,
-      );
+      final result = await repository.getSpacePeople('space-1', sortBy: PeopleSortBy.name, pageSize: 2, maxPages: 3);
 
       expect(calls, 3);
       expect(result, hasLength(6));
@@ -851,9 +992,7 @@ void main() {
 
       await repository.getSpacePeople('space-1', sortBy: PeopleSortBy.name);
 
-      verify(
-        () => mockApi.getSpacePeople('space-1', limit: 100, offset: 0, withHidden: false),
-      ).called(1);
+      verify(() => mockApi.getSpacePeople('space-1', limit: 100, offset: 0, withHidden: false, type: null)).called(1);
     });
 
     // Regression guard: the default page size is a SERVER contract, not a free choice.
@@ -869,6 +1008,7 @@ void main() {
           limit: any(named: 'limit'),
           offset: any(named: 'offset'),
           withHidden: any(named: 'withHidden'),
+          type: any(named: 'type'),
         ),
       ).thenAnswer((invocation) async {
         limits.add(invocation.namedArguments[#limit] as int);
@@ -876,6 +1016,30 @@ void main() {
       });
 
       await repository.getSpacePeople('space-1', sortBy: PeopleSortBy.name);
+
+      expect(limits, isNotEmpty);
+      expect(limits.every((limit) => limit <= 100), isTrue, reason: 'server caps limit at 100');
+    });
+
+    // M14: pageSize stays capped at 100 even for a filtered (people/pets) request —
+    // SpacePeopleQuerySchema.limit is .max(100) regardless of `type`, so the cap must hold
+    // no matter which filter is active, not just the default (all) filter above.
+    test('M14: never requests a page larger than the server limit cap for a filtered request', () async {
+      final limits = <int>[];
+      when(
+        () => mockApi.getSpacePeople(
+          any(),
+          limit: any(named: 'limit'),
+          offset: any(named: 'offset'),
+          withHidden: any(named: 'withHidden'),
+          type: any(named: 'type'),
+        ),
+      ).thenAnswer((invocation) async {
+        limits.add(invocation.namedArguments[#limit] as int);
+        return [spacePerson('sp1')];
+      });
+
+      await repository.getSpacePeople('space-1', sortBy: PeopleSortBy.name, filterBy: PeopleFilterBy.pets);
 
       expect(limits, isNotEmpty);
       expect(limits.every((limit) => limit <= 100), isTrue, reason: 'server caps limit at 100');
@@ -889,6 +1053,7 @@ void main() {
           limit: any(named: 'limit'),
           offset: any(named: 'offset'),
           withHidden: any(named: 'withHidden'),
+          type: any(named: 'type'),
         ),
       ).thenAnswer((_) async => [spacePerson('after-endpoint-change', name: 'Mia')]);
       when(() => mockApiService.sharedSpacesApi).thenReturn(rebuiltApi);
@@ -896,6 +1061,89 @@ void main() {
       final result = await repository.getSpacePeople('space-1', sortBy: PeopleSortBy.name);
 
       expect(result.single.id, 'after-endpoint-change');
+    });
+  });
+
+  group('getSpacePeople filterBy', () {
+    test('passes type=null for the default (all) filter', () async {
+      stubGetSpacePeople((_) async => [spacePerson('sp1')]);
+
+      await repository.getSpacePeople('space-1', sortBy: PeopleSortBy.name);
+
+      verify(
+        () => mockApi.getSpacePeople(
+          'space-1',
+          limit: any(named: 'limit'),
+          offset: any(named: 'offset'),
+          withHidden: any(named: 'withHidden'),
+          type: null,
+        ),
+      ).called(1);
+    });
+
+    test('passes type=person for the people filter', () async {
+      stubGetSpacePeople((_) async => [spacePerson('sp1')]);
+
+      await repository.getSpacePeople('space-1', sortBy: PeopleSortBy.name, filterBy: PeopleFilterBy.people);
+
+      verify(
+        () => mockApi.getSpacePeople(
+          'space-1',
+          limit: any(named: 'limit'),
+          offset: any(named: 'offset'),
+          withHidden: any(named: 'withHidden'),
+          type: 'person',
+        ),
+      ).called(1);
+    });
+
+    test('passes type=pet for the pets filter', () async {
+      stubGetSpacePeople((_) async => [spacePerson('sp1')]);
+
+      await repository.getSpacePeople('space-1', sortBy: PeopleSortBy.name, filterBy: PeopleFilterBy.pets);
+
+      verify(
+        () => mockApi.getSpacePeople(
+          'space-1',
+          limit: any(named: 'limit'),
+          offset: any(named: 'offset'),
+          withHidden: any(named: 'withHidden'),
+          type: 'pet',
+        ),
+      ).called(1);
+    });
+
+    // M11: the paging walk builds its request fresh on every iteration, so a test that only
+    // checks page 1 proves nothing about later pages. Stub two full pages plus a short one
+    // and assert `type` on every captured call.
+    test('M11: sends the type parameter on every page of the paging walk', () async {
+      final capturedTypes = <String?>[];
+      var call = 0;
+      when(
+        () => mockApi.getSpacePeople(
+          any(),
+          limit: any(named: 'limit'),
+          offset: any(named: 'offset'),
+          withHidden: any(named: 'withHidden'),
+          type: any(named: 'type'),
+        ),
+      ).thenAnswer((invocation) async {
+        capturedTypes.add(invocation.namedArguments[#type] as String?);
+        call++;
+        return [spacePerson('p$call')];
+      });
+
+      // Force every page to be "full" (== pageSize) except the last, by using a pageSize of 1.
+      await repository.getSpacePeople(
+        'space-1',
+        sortBy: PeopleSortBy.name,
+        filterBy: PeopleFilterBy.pets,
+        pageSize: 1,
+        maxPages: 3,
+      );
+
+      expect(capturedTypes.length, greaterThan(1)); // page 1 alone proves nothing
+      expect(capturedTypes, everyElement('pet'));
     });
   });
 }

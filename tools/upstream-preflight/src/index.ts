@@ -1,12 +1,16 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import micromatch from 'micromatch';
 import { Command } from 'commander';
 import { runCiInvariantAudits } from './audits/ci-invariants';
+import { runCommitAutolinkAudit } from './audits/commit-autolinks';
 import { runMobileDriftAudit } from './audits/mobile-drift';
+import { runUpstreamFkKeyAudit } from './audits/upstream-fk-keys';
 import { runPatchAudits } from './audits/patches';
 import {
+  parseQueryBlocks,
   runPostRebaseAudits,
   writePostRebaseAuditReport,
 } from './audits/post-rebase';
@@ -26,7 +30,14 @@ import {
   findUncoveredFiles,
   validateManifestForkHead,
 } from './coverage';
-import { collectGitRange, getGitPath, getMergeBase, revParse } from './git';
+import {
+  collectGitRange,
+  findWhitespaceHeavyFiles,
+  getGitPath,
+  getMergeBase,
+  revParse,
+  runGit,
+} from './git';
 import { defaultManifestPath, loadManifest } from './manifest';
 import {
   evaluateReadiness,
@@ -77,6 +88,11 @@ function buildPreflightContext(manifestPath: string) {
     `${mergeBase}..${upstreamRef}`,
   );
   const forkRange = collectGitRange(process.cwd(), `${mergeBase}..${forkRef}`);
+  const whitespaceHeavyFiles = findWhitespaceHeavyFiles(
+    process.cwd(),
+    mergeBase,
+    forkRef,
+  );
   const classifiedCommits = upstreamRange.commits.map((commit) =>
     classifyCommit(commit, manifest, forkRange.files),
   );
@@ -126,6 +142,7 @@ function buildPreflightContext(manifestPath: string) {
     headValidation,
     broadOptionalOnly,
     forkSurfaceSignals,
+    whitespaceHeavyFiles,
   };
 }
 
@@ -210,13 +227,14 @@ function renderPreflightForContext(
       context.upstreamRange.files,
     ),
     mobileDriftChanges: collectSignalFiles(context.upstreamRange.files, [
-      'mobile/lib/infrastructure/repositories/db.repository.dart',
+      'mobile/lib/data/db/main/database.dart',
       'mobile/drift_schemas/main/**',
     ]),
     ciWorkflowChanges: collectSignalFiles(context.upstreamRange.files, [
       '.github/workflows/**',
     ]),
     broadRefactorHints: collectBroadRefactorHints(context.classifiedCommits),
+    whitespaceHeavyFiles: context.whitespaceHeavyFiles,
     batchMarkdown: context.batchMarkdown,
     auditResults: [
       runMobileDriftAudit(
@@ -226,6 +244,11 @@ function renderPreflightForContext(
       ),
       ...runCiInvariantAudits(context.manifest, repoRoot()),
       ...runPatchAudits(context.manifest, repoRoot()),
+      runUpstreamFkKeyAudit(
+        `${context.manifest.metadata.upstream_remote}/${context.manifest.metadata.upstream_branch}`,
+        context.upstreamRange.files,
+        repoRoot(),
+      ),
     ],
     extensionHotspots: collectExtensionHotspots(
       context.manifest,
@@ -486,6 +509,42 @@ program
     process.exitCode = results.every((result) => result.ok) ? 0 : 1;
   });
 
+function upstreamRefFromManifest() {
+  const topLevel = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+    encoding: 'utf8',
+  }).trim();
+  const manifest = loadManifest(path.join(topLevel, defaultManifestPath));
+  return `${manifest.metadata.upstream_remote}/${manifest.metadata.upstream_branch}`;
+}
+
+program
+  .command('commit-autolink-check')
+  .option(
+    '--range <range>',
+    "commit range to scan (default: the manifest's upstream ref..HEAD)",
+  )
+  .option(
+    '--fork-pr-ceiling <n>',
+    'highest PR number that belongs to this repo; above it, #N resolves upstream',
+  )
+  .action((options: { range?: string; forkPrCeiling?: string }) => {
+    // The rolling branch may track a release branch rather than main; scanning from main would
+    // then count upstream's own release-line cherry-picks as fork commits.
+    const range = options.range ?? `${upstreamRefFromManifest()}..HEAD`;
+    const ceiling = options.forkPrCeiling
+      ? Number(options.forkPrCeiling)
+      : undefined;
+    if (ceiling !== undefined && !Number.isInteger(ceiling)) {
+      throw new Error(
+        `--fork-pr-ceiling must be an integer, got ${options.forkPrCeiling}`,
+      );
+    }
+    const result = runCommitAutolinkAudit(range, repoRoot(), ceiling);
+    console.log(`${result.ok ? 'OK' : 'ISSUE'}: ${result.title}`);
+    for (const detail of result.details) console.log(`- ${detail}`);
+    process.exitCode = result.ok ? 0 : 1;
+  });
+
 program
   .command('fork-patches-check')
   .option('--manifest <path>', 'ownership manifest path', defaultManifestPath)
@@ -559,12 +618,17 @@ program
   .option('--batch <id>', 'upstream batch id')
   .option('--plan-dir <path>', 'persisted batch plan directory')
   .option('--output-dir <path>', 'post-rebase audit output directory')
+  .option(
+    '--base <ref>',
+    'baseline ref for generated-query-block survival (default: newest backup/rolling-pre-* branch)',
+  )
   .action(
     (options: {
       manifest: string;
       batch?: string;
       planDir?: string;
       outputDir?: string;
+      base?: string;
     }) => {
       const batch = options.batch ?? process.env.BATCH;
       const auditInput = batch
@@ -590,6 +654,7 @@ program
         auditInput.manifest,
         auditInput.auditScope.upstreamTouchedFiles,
         repoRoot(),
+        readBaselineQueryBlocks(repoRoot(), options.base),
       );
       for (const result of results) {
         console.log(`${result.ok ? 'OK' : 'ISSUE'}: ${result.title}`);
@@ -616,6 +681,56 @@ program
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Query blocks in `server/src/queries/*.sql` as of the baseline, for the survival check.
+ *
+ * Defaults to the newest `backup/rolling-pre-*` branch, which the rolling flow creates before every
+ * cycle. Returns undefined when there is no baseline to compare against, which skips the check
+ * rather than inventing one — a wrong baseline is worse than none.
+ */
+function readBaselineQueryBlocks(
+  cwd: string,
+  base?: string,
+): Record<string, string[]> | undefined {
+  let ref = base;
+  if (!ref) {
+    const branches = runGit(cwd, [
+      'for-each-ref',
+      '--format=%(refname:short)',
+      '--sort=-committerdate',
+      'refs/heads/backup/rolling-pre-*',
+    ])
+      .split('\n')
+      .filter(Boolean);
+    ref = branches[0];
+  }
+  if (!ref) return undefined;
+
+  try {
+    const files = runGit(cwd, [
+      'ls-tree',
+      '-r',
+      '--name-only',
+      ref,
+      '--',
+      'server/src/queries',
+    ])
+      .split('\n')
+      .filter((file) => file.endsWith('.sql'));
+    if (files.length === 0) return undefined;
+
+    return Object.fromEntries(
+      files.map((file) => [
+        file,
+        parseQueryBlocks(runGit(cwd, ['show', `${ref}:${file}`])),
+      ]),
+    );
+  } catch {
+    // An unreadable baseline (pruned backup branch, shallow clone) must not fail the audit.
+    return undefined;
+  }
 }
 
 program.parse(process.argv);

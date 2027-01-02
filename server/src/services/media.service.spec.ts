@@ -1,9 +1,5 @@
-import { ShallowDehydrateObject } from 'kysely';
-import { OutputInfo } from 'sharp';
-import { SystemConfig } from 'src/config';
-import { StorageCore } from 'src/cores/storage.core';
-import { Exif } from 'src/database';
-import { AssetEditAction } from 'src/dtos/editing.dto';
+import { Mock } from 'vitest';
+import { AssetEditAction } from 'src/dtos/editing.dto.js';
 import {
   AssetFileType,
   AssetPathType,
@@ -11,31 +7,41 @@ import {
   AssetType,
   AssetVisibility,
   AudioCodec,
+  ColorTransfer,
   Colorspace,
+  DvProfile,
+  DvSignalCompatibility,
   ExifOrientation,
+  ImageEffort,
   ImageFormat,
   JobName,
   JobStatus,
-  RawExtractedFormat,
   TranscodeHardwareAcceleration,
   TranscodePolicy,
   VideoCodec,
-} from 'src/enum';
-import { MediaService } from 'src/services/media.service';
-import { AudioStreamInfo, JobCounts, RawImageInfo, VideoFormat, VideoStreamInfo } from 'src/types';
-import { AssetFaceFactory } from 'test/factories/asset-face.factory';
-import { AssetFactory } from 'test/factories/asset.factory';
-import { PersonFactory } from 'test/factories/person.factory';
-import { probeStub, videoInfoStub } from 'test/fixtures/media.stub';
-import { personThumbnailStub } from 'test/fixtures/person.stub';
-import { systemConfigStub } from 'test/fixtures/system-config.stub';
-import { getForGenerateThumbnail } from 'test/mappers';
-import { factory, newUuid } from 'test/small.factory';
-import { makeStream, newTestService, ServiceMocks } from 'test/utils';
+} from 'src/enum.js';
+import { storageBackends } from 'src/gallery/utils/storage-backends.js';
+import { MediaService } from 'src/services/media.service.js';
+import type { AudioStreamInfo, Bitmap, JobCounts, VideoFormat, VideoStreamInfo } from 'src/types.js';
+import { AssetFaceFactory } from 'test/factories/asset-face.factory.js';
+import { AssetFactory } from 'test/factories/asset.factory.js';
+import { PersonFactory } from 'test/factories/person.factory.js';
+import { probeStub } from 'test/fixtures/media.stub.js';
+import { personThumbnailStub } from 'test/fixtures/person.stub.js';
+import { systemConfigStub } from 'test/fixtures/system-config.stub.js';
+import { getForGenerateThumbnail } from 'test/mappers.js';
+import { factory, newUuid } from 'test/small.factory.js';
+import { ServiceMocks, makeStream, newTestService } from 'test/utils.js';
 
-const fullsizeBuffer = Buffer.from('embedded image data');
-const rawBuffer = Buffer.from('raw image data');
+const stubBitmap = (properties: Partial<Bitmap>) =>
+  ({ isTransparent: false, [Symbol.dispose]: () => {}, ...properties }) as Bitmap;
+const fullsizeBuffer = stubBitmap({ width: 200, height: 200 });
+const rawBuffer = stubBitmap({ width: 100, height: 100 });
 const extractedBuffer = Buffer.from('embedded image file');
+
+/** StorageCore.getImagePath with the media location stripped: where a derivative lives as an S3 key */
+const expectedKey = (asset: { id: string; ownerId: string }, name: string) =>
+  `thumbs/${asset.ownerId}/${asset.id.slice(0, 2)}/${asset.id.slice(2, 4)}/${asset.id}_${name}`;
 
 describe(MediaService.name, () => {
   let sut: MediaService;
@@ -47,40 +53,6 @@ describe(MediaService.name, () => {
 
   it('should be defined', () => {
     expect(sut).toBeDefined();
-  });
-
-  describe('persistFile', () => {
-    afterEach(() => {
-      // vitest.config.mjs sets no restoreMocks and there are no setupFiles, so a
-      // getWriteBackend spy would leak into every later test in this file and
-      // silently run the disk-mode tests against S3.
-      vi.restoreAllMocks();
-    });
-
-    it('uploads to the write backend and removes the local temp (S3 mode)', async () => {
-      const put = vi.fn().mockResolvedValue(void 0);
-      const stream = makeStream([Buffer.from('data')]);
-      const { StorageService } = await import('src/services/storage.service.js');
-      vi.spyOn(StorageService, 'getWriteBackend').mockReturnValue({ put } as any);
-      mocks.storage.createPlainReadStream.mockReturnValue(stream as any);
-
-      const result = await (sut as any).persistFile('/local/out.jpg', 'thumbs/aa/bb/x.jpg', 'image/jpeg');
-
-      expect(mocks.storage.createPlainReadStream).toHaveBeenCalledWith('/local/out.jpg');
-      expect(put).toHaveBeenCalledWith('thumbs/aa/bb/x.jpg', stream, { contentType: 'image/jpeg' });
-      expect(mocks.storage.unlink).toHaveBeenCalledWith('/local/out.jpg');
-      expect(result).toBe('thumbs/aa/bb/x.jpg');
-    });
-
-    it('returns the local path and deletes nothing (disk mode)', async () => {
-      // StorageService.diskBackend is undefined in this spec file, so getWriteBackend()
-      // returns undefined and persistFile takes its disk branch.
-      const result = await (sut as any).persistFile('/local/out.jpg', 'thumbs/aa/bb/x.jpg', 'image/jpeg');
-
-      expect(result).toBe('/local/out.jpg');
-      expect(mocks.storage.createPlainReadStream).not.toHaveBeenCalled();
-      expect(mocks.storage.unlink).not.toHaveBeenCalled();
-    });
   });
 
   // TODO these should all become medium tests of either the service or the repository.
@@ -107,7 +79,7 @@ describe(MediaService.name, () => {
       expect(mocks.job.queueAll).toHaveBeenCalledWith([
         {
           name: JobName.PersonGenerateThumbnail,
-          data: { id: person.id },
+          data: { ownerId: person.ownerId, personGroupId: person.personGroupId },
         },
       ]);
     });
@@ -164,7 +136,8 @@ describe(MediaService.name, () => {
         {
           name: JobName.PersonGenerateThumbnail,
           data: {
-            id: person1.id,
+            ownerId: person1.ownerId,
+            personGroupId: person1.personGroupId,
           },
         },
       ]);
@@ -242,8 +215,7 @@ describe(MediaService.name, () => {
       await sut.handleQueueGenerateThumbnails({ force: false });
 
       expect(mocks.assetJob.streamForThumbnailJob).toHaveBeenCalledWith({ force: false, fullsizeEnabled: false });
-      expect(mocks.job.queueAll).toHaveBeenCalledWith([]);
-
+      expect(mocks.job.queueAll).toHaveBeenCalledTimes(1);
       expect(mocks.person.getAll).toHaveBeenCalledWith({ thumbnailPath: '' });
     });
 
@@ -272,7 +244,10 @@ describe(MediaService.name, () => {
       await sut.handleQueueGenerateThumbnails({ force: false });
 
       expect(mocks.assetJob.streamForThumbnailJob).toHaveBeenCalledWith({ force: false, fullsizeEnabled: false });
-      expect(mocks.job.queueAll).toHaveBeenCalledWith([]);
+      expect(mocks.job.queueAll).toHaveBeenCalledTimes(1);
+      expect(mocks.job.queueAll).toHaveBeenCalledWith([
+        { name: JobName.AssetEditThumbnailGeneration, data: { id: asset.id } },
+      ]);
 
       expect(mocks.person.getAll).toHaveBeenCalledWith({ thumbnailPath: '' });
     });
@@ -343,7 +318,12 @@ describe(MediaService.name, () => {
 
       expect(mocks.storage.removeEmptyDirs).toHaveBeenCalledTimes(2);
       expect(mocks.job.queueAll).toHaveBeenCalledWith([{ name: JobName.AssetFileMigration, data: { id: asset.id } }]);
-      expect(mocks.job.queueAll).toHaveBeenCalledWith([{ name: JobName.PersonFileMigration, data: { id: person.id } }]);
+      expect(mocks.job.queueAll).toHaveBeenCalledWith([
+        {
+          name: JobName.PersonFileMigration,
+          data: { ownerId: person.ownerId, personGroupId: person.personGroupId },
+        },
+      ]);
     });
   });
 
@@ -355,18 +335,80 @@ describe(MediaService.name, () => {
       expect(mocks.move.getByEntity).not.toHaveBeenCalled();
     });
 
-    it('should skip S3 assets with relative paths', async () => {
-      const asset = AssetFactory.from({ originalPath: 'upload/user/ab/cd/file.jpg' })
-        .files([AssetFileType.FullSize, AssetFileType.Preview, AssetFileType.Thumbnail])
-        .build();
-      mocks.assetJob.getForMigrationJob.mockResolvedValue(asset);
+    describe('with S3 files', () => {
+      let s3Backend: { exists: Mock; copy: Mock; stat: Mock; delete: Mock };
+      let previousS3Backend: unknown;
 
-      await expect(sut.handleAssetMigration({ id: asset.id })).resolves.toBe(JobStatus.Skipped);
+      beforeEach(() => {
+        previousS3Backend = (storageBackends as any).s3Backend;
+        s3Backend = {
+          exists: vi.fn().mockResolvedValue(true),
+          copy: vi.fn().mockResolvedValue(void 0),
+          stat: vi.fn().mockResolvedValue({ size: 1024 }),
+          delete: vi.fn().mockResolvedValue(void 0),
+        };
+        (storageBackends as any).s3Backend = s3Backend;
+        mocks.move.create.mockImplementation((move) => Promise.resolve({ id: `move-${move.pathType}`, ...move }));
+      });
 
-      expect(mocks.move.create).not.toHaveBeenCalled();
-      expect(mocks.move.getByEntity).not.toHaveBeenCalled();
-      expect(mocks.storage.rename).not.toHaveBeenCalled();
-      expect(mocks.storage.copyFile).not.toHaveBeenCalled();
+      afterEach(() => {
+        (storageBackends as any).s3Backend = previousS3Backend;
+      });
+
+      it('should move the files of an S3 asset within S3 to their expected keys', async () => {
+        const asset = AssetFactory.from({ originalPath: 'upload/user/ab/cd/file.jpg' })
+          .files([AssetFileType.FullSize, AssetFileType.Preview, AssetFileType.Thumbnail])
+          .build();
+        for (const file of asset.files) {
+          file.path = `thumbs/user/ab/cd/${file.type}.jpeg`;
+        }
+        mocks.assetJob.getForMigrationJob.mockResolvedValue(asset);
+
+        await expect(sut.handleAssetMigration({ id: asset.id })).resolves.toBe(JobStatus.Success);
+
+        const moves = [
+          [AssetFileType.FullSize, expectedKey(asset, 'fullsize.jpeg')],
+          [AssetFileType.Preview, expectedKey(asset, 'preview.jpeg')],
+          [AssetFileType.Thumbnail, expectedKey(asset, 'thumbnail.webp')],
+        ] as const;
+        for (const [type, newPath] of moves) {
+          const oldPath = `thumbs/user/ab/cd/${type}.jpeg`;
+          expect(mocks.move.create).toHaveBeenCalledWith({ entityId: asset.id, pathType: type, oldPath, newPath });
+          expect(s3Backend.copy).toHaveBeenCalledWith(oldPath, newPath);
+          expect(mocks.asset.upsertFile).toHaveBeenCalledWith({ assetId: asset.id, type, path: newPath });
+          expect(s3Backend.delete).toHaveBeenCalledWith(oldPath);
+          expect(mocks.move.delete).toHaveBeenCalledWith(`move-${type}`);
+        }
+        expect(s3Backend.copy).toHaveBeenCalledTimes(3);
+        expect(s3Backend.delete).toHaveBeenCalledTimes(3);
+        expect(mocks.storage.mkdirSync).not.toHaveBeenCalled();
+        expect(mocks.storage.rename).not.toHaveBeenCalled();
+        expect(mocks.storage.copyFile).not.toHaveBeenCalled();
+      });
+
+      it('should make no S3 calls for files already at their expected keys', async () => {
+        const asset = AssetFactory.from({ originalPath: 'upload/user/ab/cd/file.jpg' })
+          .files([AssetFileType.FullSize, AssetFileType.Preview, AssetFileType.Thumbnail])
+          .build();
+        const names = {
+          [AssetFileType.FullSize]: 'fullsize.jpeg',
+          [AssetFileType.Preview]: 'preview.jpeg',
+          [AssetFileType.Thumbnail]: 'thumbnail.webp',
+        } as Record<AssetFileType, string>;
+        for (const file of asset.files) {
+          file.path = expectedKey(asset, names[file.type]);
+        }
+        mocks.assetJob.getForMigrationJob.mockResolvedValue(asset);
+
+        await expect(sut.handleAssetMigration({ id: asset.id })).resolves.toBe(JobStatus.Success);
+
+        expect(mocks.move.getByEntity).not.toHaveBeenCalled();
+        expect(mocks.move.create).not.toHaveBeenCalled();
+        expect(mocks.asset.upsertFile).not.toHaveBeenCalled();
+        for (const call of Object.values(s3Backend)) {
+          expect(call).not.toHaveBeenCalled();
+        }
+      });
     });
 
     it('should move asset files', async () => {
@@ -406,20 +448,17 @@ describe(MediaService.name, () => {
   });
 
   describe('handleGenerateThumbnails', () => {
-    let rawInfo: RawImageInfo;
-
     beforeEach(() => {
-      rawInfo = { width: 100, height: 100, channels: 3 };
       mocks.person.getFaces.mockResolvedValue([]);
       mocks.ocr.getByAssetId.mockResolvedValue([]);
       mocks.media.decodeImage.mockImplementation((input) =>
         Promise.resolve(
           typeof input === 'string'
-            ? { data: rawBuffer, info: rawInfo as OutputInfo } // string implies original file
-            : { data: fullsizeBuffer, info: rawInfo as OutputInfo }, // buffer implies embedded image extracted
+            ? rawBuffer // string implies original file
+            : fullsizeBuffer, // buffer implies embedded image extracted
         ),
       );
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 100, height: 100, isTransparent: false });
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 100, height: 100 });
     });
 
     it('should skip thumbnail generation if asset not found', async () => {
@@ -462,30 +501,6 @@ describe(MediaService.name, () => {
       expect(mocks.asset.update).not.toHaveBeenCalledWith();
     });
 
-    it('should drop cached derived images once new thumbnails exist (Gallery-fork presets)', async () => {
-      const asset = AssetFactory.from().exif().build();
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.asset.deleteDerivedFilesForAsset.mockResolvedValue(['/data/thumbs/aa/bb/x_landscape_1600.webp']);
-
-      await sut.handleGenerateThumbnails({ id: asset.id });
-
-      expect(mocks.asset.deleteDerivedFilesForAsset).toHaveBeenCalledWith(asset.id);
-      expect(mocks.job.queue).toHaveBeenCalledWith({
-        name: JobName.FileDelete,
-        data: { files: ['/data/thumbs/aa/bb/x_landscape_1600.webp'] },
-      });
-    });
-
-    it('should not queue a file delete when no derived images were cached', async () => {
-      const asset = AssetFactory.from().exif().build();
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.asset.deleteDerivedFilesForAsset.mockResolvedValue([]);
-
-      await sut.handleGenerateThumbnails({ id: asset.id });
-
-      expect(mocks.job.queue).not.toHaveBeenCalledWith(expect.objectContaining({ name: JobName.FileDelete }));
-    });
-
     it('should delete previous preview if different path', async () => {
       const asset = AssetFactory.from().file({ type: AssetFileType.Preview }).exif().build();
       mocks.systemMetadata.get.mockResolvedValue({ image: { thumbnail: { format: ImageFormat.Webp } } });
@@ -501,61 +516,16 @@ describe(MediaService.name, () => {
       });
     });
 
-    it('should generate P3 thumbnails for a wide gamut image', async () => {
-      const asset = AssetFactory.from()
-        .exif({ profileDescription: 'Adobe RGB', bitsPerSample: 14 })
-        .files([AssetFileType.Preview, AssetFileType.Thumbnail])
-        .build();
+    it('should save the thumbhash and files of an image', async () => {
+      const asset = AssetFactory.from().exif().files([AssetFileType.Preview, AssetFileType.Thumbnail]).build();
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
       const thumbhashBuffer = Buffer.from('a thumbhash', 'utf8');
       mocks.media.generateThumbhash.mockResolvedValue(thumbhashBuffer);
 
       await sut.handleGenerateThumbnails({ id: asset.id });
 
-      expect(mocks.storage.mkdirSync).toHaveBeenCalledWith(expect.any(String));
-
-      expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
-      expect(mocks.media.decodeImage).toHaveBeenCalledWith(asset.originalPath, {
-        colorspace: Colorspace.P3,
-        processInvalidImages: false,
-        size: 1440,
-      });
-
-      expect(mocks.media.generateThumbnail).toHaveBeenCalledTimes(2);
-      expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
-        rawBuffer,
-        {
-          colorspace: Colorspace.P3,
-          format: ImageFormat.Jpeg,
-          size: 1440,
-          quality: 80,
-          progressive: false,
-          processInvalidImages: false,
-          raw: rawInfo,
-          edits: [],
-        },
-        expect.any(String),
-      );
-      expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
-        rawBuffer,
-        {
-          colorspace: Colorspace.P3,
-          format: ImageFormat.Webp,
-          size: 250,
-          quality: 80,
-          progressive: false,
-          processInvalidImages: false,
-          raw: rawInfo,
-          edits: [],
-        },
-        expect.any(String),
-      );
-
       expect(mocks.media.generateThumbhash).toHaveBeenCalledOnce();
       expect(mocks.media.generateThumbhash).toHaveBeenCalledWith(rawBuffer, {
-        colorspace: Colorspace.P3,
-        processInvalidImages: false,
-        raw: rawInfo,
         edits: [],
       });
 
@@ -586,27 +556,115 @@ describe(MediaService.name, () => {
         ...getForGenerateThumbnail(asset),
         ...probeStub.videoStream2160p,
       });
+      const frame = Buffer.from('a frame');
+      mocks.media.getVideoFrame.mockResolvedValue(frame);
+      mocks.media.decodeImage.mockResolvedValue(rawBuffer);
       await sut.handleGenerateThumbnails({ id: asset.id });
 
       expect(mocks.storage.mkdirSync).toHaveBeenCalledWith(expect.any(String));
-      expect(mocks.media.transcode).toHaveBeenCalledWith(
+      expect(mocks.media.getVideoFrame).toHaveBeenCalledOnce();
+      expect(mocks.media.getVideoFrame).toHaveBeenCalledWith(
         '/original/path.ext',
-        expect.any(String),
         expect.objectContaining({
           inputOptions: ['-skip_frame', 'nointra', '-sws_flags', 'accurate_rnd+full_chroma_int'],
           outputOptions: expect.arrayContaining([
-            '-fps_mode',
-            'vfr',
             '-frames:v',
             '1',
-            '-update',
-            '1',
+            '-c:v',
+            'png',
+            '-compression_level',
+            '0',
+            '-f',
+            'image2pipe',
             '-v',
             'verbose',
             '-vf',
-            String.raw`fps=12:start_time=0:eof_action=pass:round=down,thumbnail=12,select=gt(scene\,0.1)-eq(prev_selected_n\,n)+isnan(prev_selected_n)+gt(n\,20),trim=end_frame=2,reverse,scale=-2:1440:flags=lanczos+accurate_rnd+full_chroma_int:out_range=pc`,
+            'scale=flags=accurate_rnd+full_chroma_int:out_range=pc,format=rgb48be',
           ]),
           twoPass: false,
+        }),
+      );
+      expect(mocks.media.decodeImage).toHaveBeenCalledWith(frame, { profile: Colorspace.P3, strict: true, size: 1440 });
+      expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
+        rawBuffer,
+        expect.objectContaining({ format: ImageFormat.Jpeg, size: 1440, decodingTier: 0 }),
+        expect.stringMatching(/_preview\.jpeg$/),
+      );
+      expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
+        rawBuffer,
+        expect.objectContaining({ format: ImageFormat.Webp, size: 360, decodingTier: 4 }),
+        expect.stringMatching(/_thumbnail\.webp$/),
+      );
+      expect(mocks.media.generateThumbhash).toHaveBeenCalledWith(rawBuffer, {});
+      expect(mocks.asset.upsertFiles).toHaveBeenCalledWith([
+        {
+          assetId: asset.id,
+          type: AssetFileType.Preview,
+          path: expect.any(String),
+          isEdited: false,
+          isProgressive: false,
+          isTransparent: false,
+        },
+        {
+          assetId: asset.id,
+          type: AssetFileType.Thumbnail,
+          path: expect.any(String),
+          isEdited: false,
+          isProgressive: false,
+          isTransparent: false,
+        },
+      ]);
+    });
+
+    it('should generate JPEG XL video thumbnails when configured', async () => {
+      const asset = AssetFactory.from({ type: AssetType.Video, originalPath: '/original/path.ext' }).exif().build();
+      mocks.systemMetadata.get.mockResolvedValue({
+        image: { preview: { format: ImageFormat.Jxl }, thumbnail: { format: ImageFormat.Jxl } },
+      });
+      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue({
+        ...getForGenerateThumbnail(asset),
+        ...probeStub.videoStream2160p,
+      });
+
+      await sut.handleGenerateThumbnails({ id: asset.id });
+
+      expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ format: ImageFormat.Jxl }),
+        expect.stringMatching(/_preview\.jxl$/),
+      );
+      expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ format: ImageFormat.Jxl }),
+        expect.stringMatching(/_thumbnail\.jxl$/),
+      );
+    });
+
+    it('should keep the light of an hdr video', async () => {
+      const asset = AssetFactory.from({ type: AssetType.Video, originalPath: '/original/path.ext' }).exif().build();
+      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue({
+        ...getForGenerateThumbnail(asset),
+        ...probeStub.videoStreamHDR,
+      });
+      await sut.handleGenerateThumbnails({ id: asset.id });
+
+      expect(mocks.media.getVideoFrame).toHaveBeenCalledWith(
+        '/original/path.ext',
+        expect.objectContaining({
+          outputOptions: expect.arrayContaining([
+            '-frames:v',
+            '1',
+            '-c:v',
+            'png',
+            '-compression_level',
+            '0',
+            '-f',
+            'image2pipe',
+            '-v',
+            'verbose',
+            '-vf',
+            'scale=flags=accurate_rnd+full_chroma_int:out_range=pc,format=rgb48be',
+          ]),
         }),
       );
       expect(mocks.asset.upsertFiles).toHaveBeenCalledWith([
@@ -629,53 +687,41 @@ describe(MediaService.name, () => {
       ]);
     });
 
-    it('should tonemap thumbnail for hdr video', async () => {
+    it('should apply dolby vision reshaping when the base layer does not stand alone', async () => {
       const asset = AssetFactory.from({ type: AssetType.Video, originalPath: '/original/path.ext' }).exif().build();
+      const { videoStream, ...streams } = probeStub.videoStreamHDR;
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue({
         ...getForGenerateThumbnail(asset),
-        ...probeStub.videoStreamHDR,
+        ...streams,
+        videoStream: {
+          ...videoStream!,
+          colorTransfer: ColorTransfer.Unknown,
+          dvProfile: DvProfile.Dvhe05,
+          dvBlSignalCompatibilityId: DvSignalCompatibility.None,
+        },
       });
       await sut.handleGenerateThumbnails({ id: asset.id });
 
-      expect(mocks.storage.mkdirSync).toHaveBeenCalledWith(expect.any(String));
-      expect(mocks.media.transcode).toHaveBeenCalledWith(
+      expect(mocks.media.getVideoFrame).toHaveBeenCalledWith(
         '/original/path.ext',
-        expect.any(String),
         expect.objectContaining({
-          inputOptions: ['-skip_frame', 'nointra', '-sws_flags', 'accurate_rnd+full_chroma_int'],
           outputOptions: expect.arrayContaining([
-            '-fps_mode',
-            'vfr',
             '-frames:v',
             '1',
-            '-update',
-            '1',
+            '-c:v',
+            'png',
+            '-compression_level',
+            '0',
+            '-f',
+            'image2pipe',
             '-v',
             'verbose',
             '-vf',
-            String.raw`fps=12:start_time=0:eof_action=pass:round=down,thumbnail=12,select=gt(scene\,0.1)-eq(prev_selected_n\,n)+isnan(prev_selected_n)+gt(n\,20),trim=end_frame=2,reverse,scale=-2:250:flags=lanczos+accurate_rnd+full_chroma_int:out_range=pc,tonemapx=tonemap=hable:desat=0:p=bt709:t=bt709:m=bt709:r=pc:peak=100:format=yuv420p`,
+            'tonemapx=tonemap=none:p=bt2020:t=smpte2084:m=bt2020:r=pc:format=yuv420p10le,' +
+              'scale=flags=accurate_rnd+full_chroma_int:out_range=pc,format=rgb48be',
           ]),
-          twoPass: false,
         }),
       );
-      expect(mocks.asset.upsertFiles).toHaveBeenCalledWith([
-        {
-          assetId: asset.id,
-          type: AssetFileType.Preview,
-          path: expect.any(String),
-          isEdited: false,
-          isProgressive: false,
-          isTransparent: false,
-        },
-        {
-          assetId: asset.id,
-          type: AssetFileType.Thumbnail,
-          path: expect.any(String),
-          isEdited: false,
-          isProgressive: false,
-          isTransparent: false,
-        },
-      ]);
     });
 
     it('should always generate video thumbnail in one pass', async () => {
@@ -689,25 +735,9 @@ describe(MediaService.name, () => {
       });
       await sut.handleGenerateThumbnails({ id: asset.id });
 
-      expect(mocks.media.transcode).toHaveBeenCalledWith(
+      expect(mocks.media.getVideoFrame).toHaveBeenCalledWith(
         '/original/path.ext',
-        expect.any(String),
-        expect.objectContaining({
-          inputOptions: ['-skip_frame', 'nointra', '-sws_flags', 'accurate_rnd+full_chroma_int'],
-          outputOptions: expect.arrayContaining([
-            '-fps_mode',
-            'vfr',
-            '-frames:v',
-            '1',
-            '-update',
-            '1',
-            '-v',
-            'verbose',
-            '-vf',
-            String.raw`fps=12:start_time=0:eof_action=pass:round=down,thumbnail=12,select=gt(scene\,0.1)-eq(prev_selected_n\,n)+isnan(prev_selected_n)+gt(n\,20),trim=end_frame=2,reverse,scale=-2:250:flags=lanczos+accurate_rnd+full_chroma_int:out_range=pc,tonemapx=tonemap=hable:desat=0:p=bt709:t=bt709:m=bt709:r=pc:peak=100:format=yuv420p`,
-          ]),
-          twoPass: false,
-        }),
+        expect.objectContaining({ twoPass: false }),
       );
     });
 
@@ -719,9 +749,8 @@ describe(MediaService.name, () => {
       });
       await sut.handleGenerateThumbnails({ id: asset.id });
 
-      expect(mocks.media.transcode).toHaveBeenCalledWith(
+      expect(mocks.media.getVideoFrame).toHaveBeenCalledWith(
         '/original/path.ext',
-        expect.any(String),
         expect.objectContaining({
           inputOptions: ['-sws_flags', 'accurate_rnd+full_chroma_int'],
           outputOptions: expect.any(Array),
@@ -739,9 +768,8 @@ describe(MediaService.name, () => {
       });
       await sut.handleGenerateThumbnails({ id: asset.id });
 
-      expect(mocks.media.transcode).toHaveBeenCalledWith(
+      expect(mocks.media.getVideoFrame).toHaveBeenCalledWith(
         '/original/path.ext',
-        expect.any(String),
         expect.objectContaining({
           inputOptions: expect.arrayContaining([
             '-bsf:0',
@@ -754,7 +782,7 @@ describe(MediaService.name, () => {
       );
     });
 
-    it('should use scaling divisible by 2 even when using quick sync', async () => {
+    it('should take the same frame with hardware acceleration', async () => {
       const asset = AssetFactory.from({ type: AssetType.Video, originalPath: '/original/path.ext' }).exif().build();
       mocks.systemMetadata.get.mockResolvedValue({ ffmpeg: { accel: TranscodeHardwareAcceleration.Qsv } });
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue({
@@ -763,12 +791,24 @@ describe(MediaService.name, () => {
       });
       await sut.handleGenerateThumbnails({ id: asset.id });
 
-      expect(mocks.media.transcode).toHaveBeenCalledWith(
+      expect(mocks.media.getVideoFrame).toHaveBeenCalledWith(
         '/original/path.ext',
-        expect.any(String),
         expect.objectContaining({
-          inputOptions: expect.any(Array),
-          outputOptions: expect.arrayContaining([expect.stringContaining('scale=-2:1440')]),
+          inputOptions: ['-skip_frame', 'nointra', '-sws_flags', 'accurate_rnd+full_chroma_int'],
+          outputOptions: expect.arrayContaining([
+            '-frames:v',
+            '1',
+            '-c:v',
+            'png',
+            '-compression_level',
+            '0',
+            '-f',
+            'image2pipe',
+            '-v',
+            'verbose',
+            '-vf',
+            'scale=flags=accurate_rnd+full_chroma_int:out_range=pc,format=rgb48be',
+          ]),
           twoPass: false,
         }),
       );
@@ -788,8 +828,8 @@ describe(MediaService.name, () => {
       expect(mocks.storage.mkdirSync).toHaveBeenCalledWith(expect.any(String));
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(asset.originalPath, {
-        colorspace: Colorspace.Srgb,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
         size: 1440,
       });
 
@@ -797,28 +837,26 @@ describe(MediaService.name, () => {
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
         rawBuffer,
         {
-          colorspace: Colorspace.Srgb,
           format,
           size: 1440,
           quality: 80,
           progressive: false,
-          processInvalidImages: false,
-          raw: rawInfo,
+          effort: ImageEffort.Medium,
           edits: [],
+          decodingTier: 0,
         },
         previewPath,
       );
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
         rawBuffer,
         {
-          colorspace: Colorspace.Srgb,
           format: ImageFormat.Webp,
-          size: 250,
+          size: 360,
           quality: 80,
           progressive: false,
-          processInvalidImages: false,
-          raw: rawInfo,
+          effort: ImageEffort.Medium,
           edits: [],
+          decodingTier: 4,
         },
         thumbnailPath,
       );
@@ -838,8 +876,8 @@ describe(MediaService.name, () => {
       expect(mocks.storage.mkdirSync).toHaveBeenCalledWith(expect.any(String));
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(asset.originalPath, {
-        colorspace: Colorspace.Srgb,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
         size: 1440,
       });
 
@@ -847,28 +885,26 @@ describe(MediaService.name, () => {
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
         rawBuffer,
         {
-          colorspace: Colorspace.Srgb,
           format: ImageFormat.Jpeg,
           size: 1440,
           quality: 80,
           progressive: false,
-          processInvalidImages: false,
-          raw: rawInfo,
+          effort: ImageEffort.Medium,
           edits: [],
+          decodingTier: 0,
         },
         previewPath,
       );
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
         rawBuffer,
         {
-          colorspace: Colorspace.Srgb,
           format,
-          size: 250,
+          size: 360,
           quality: 80,
           progressive: false,
-          processInvalidImages: false,
-          raw: rawInfo,
+          effort: ImageEffort.Medium,
           edits: [],
+          decodingTier: 4,
         },
         thumbnailPath,
       );
@@ -888,6 +924,7 @@ describe(MediaService.name, () => {
         expect.objectContaining({
           format: ImageFormat.Jpeg,
           progressive: true,
+          effort: ImageEffort.Medium,
         }),
         expect.stringContaining('preview.jpeg'),
       );
@@ -896,6 +933,7 @@ describe(MediaService.name, () => {
         expect.objectContaining({
           format: ImageFormat.Webp,
           progressive: false,
+          effort: ImageEffort.Medium,
         }),
         expect.stringContaining('thumbnail.webp'),
       );
@@ -927,6 +965,7 @@ describe(MediaService.name, () => {
         expect.objectContaining({
           format: ImageFormat.Jpeg,
           progressive: false,
+          effort: ImageEffort.Medium,
         }),
         expect.stringContaining('preview.jpeg'),
       );
@@ -935,6 +974,7 @@ describe(MediaService.name, () => {
         expect.objectContaining({
           format: ImageFormat.Jpeg,
           progressive: true,
+          effort: ImageEffort.Medium,
         }),
         expect.stringContaining('thumbnail.jpeg'),
       );
@@ -952,7 +992,25 @@ describe(MediaService.name, () => {
       ]);
     });
 
-    it('should never set isProgressive for videos', async () => {
+    it('should never set isProgressive for JPEG XL', async () => {
+      const asset = AssetFactory.from().exif().build();
+      mocks.systemMetadata.get.mockResolvedValue({
+        image: {
+          preview: { format: ImageFormat.Jxl, progressive: true },
+          thumbnail: { format: ImageFormat.Jxl, progressive: true },
+        },
+      });
+      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
+
+      await sut.handleGenerateThumbnails({ id: asset.id });
+
+      expect(mocks.asset.upsertFiles).toHaveBeenCalledWith([
+        expect.objectContaining({ type: AssetFileType.Preview, isProgressive: false }),
+        expect.objectContaining({ type: AssetFileType.Thumbnail, isProgressive: false }),
+      ]);
+    });
+
+    it('should set isProgressive for video thumbnails as for images', async () => {
       const asset = AssetFactory.from({ type: AssetType.Video, originalPath: '/original/path.ext' }).exif().build();
       mocks.systemMetadata.get.mockResolvedValue({
         image: { preview: { progressive: true }, thumbnail: { progressive: true } },
@@ -967,7 +1025,7 @@ describe(MediaService.name, () => {
       expect(mocks.asset.upsertFiles).toHaveBeenCalledWith([
         expect.objectContaining({
           type: AssetFileType.Preview,
-          isProgressive: false,
+          isProgressive: true,
           isTransparent: false,
         }),
         expect.objectContaining({
@@ -994,11 +1052,9 @@ describe(MediaService.name, () => {
     });
 
     it('should extract embedded image if enabled and available', async () => {
-      const asset = AssetFactory.from({ originalFileName: 'file.dng' })
-        .exif({ fileSizeInByte: 5000, profileDescription: 'Adobe RGB', bitsPerSample: 14, orientation: undefined })
-        .build();
-      mocks.media.extract.mockResolvedValue({ buffer: extractedBuffer, format: RawExtractedFormat.Jpeg });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160, isTransparent: false });
+      const asset = AssetFactory.from({ originalFileName: 'file.dng' }).exif({ orientation: undefined }).build();
+      mocks.media.getEmbeddedImages.mockResolvedValue([{ tag: 'JpgFromRaw', buffer: extractedBuffer }]);
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160 });
       mocks.systemMetadata.get.mockResolvedValue({ image: { extractEmbedded: true } });
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
 
@@ -1006,8 +1062,8 @@ describe(MediaService.name, () => {
 
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(extractedBuffer, {
-        colorspace: Colorspace.P3,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
         size: 1440,
       });
     });
@@ -1021,12 +1077,13 @@ describe(MediaService.name, () => {
       await sut.handleGenerateThumbnails({ id: asset.id });
 
       expect(mocks.media.probe).not.toHaveBeenCalled();
-      expect(mocks.media.extractFrame).not.toHaveBeenCalled();
+      expect(mocks.videoTrim.extractFrame).not.toHaveBeenCalled();
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(asset.originalPath, {
-        colorspace: Colorspace.Srgb,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
         size: 1440,
+        orientation: undefined,
       });
       expect(mocks.media.generateThumbnail).toHaveBeenCalledTimes(2);
     });
@@ -1034,13 +1091,8 @@ describe(MediaService.name, () => {
     it('should decode S3-backed HEIC thumbnails from the local temp file through the image pipeline', async () => {
       const cleanup = vi.fn(async () => {});
       const ensureLocalFile = vi
-        .spyOn(
-          sut as unknown as {
-            ensureLocalFile: (filePath: string) => Promise<{ localPath: string; cleanup: () => Promise<void> }>;
-          },
-          'ensureLocalFile',
-        )
-        .mockResolvedValue({ localPath: '/tmp/immich-s3-heic.tmp', cleanup });
+        .spyOn(sut['backendMedia'], 'ensureLocalFile')
+        .mockResolvedValue({ localPath: '/tmp/immich-s3-heic.tmp', cleanup, [Symbol.asyncDispose]: cleanup });
       const asset = AssetFactory.from({
         originalFileName: 'IMG_1234.HEIC',
         originalPath: 'upload/user/12/34/asset.HEIC',
@@ -1053,64 +1105,34 @@ describe(MediaService.name, () => {
 
       expect(ensureLocalFile).toHaveBeenCalledWith(asset.originalPath);
       expect(mocks.media.probe).not.toHaveBeenCalled();
-      expect(mocks.media.extractFrame).not.toHaveBeenCalled();
+      expect(mocks.videoTrim.extractFrame).not.toHaveBeenCalled();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith('/tmp/immich-s3-heic.tmp', {
-        colorspace: Colorspace.Srgb,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
         size: 1440,
+        orientation: undefined,
       });
       expect(cleanup).toHaveBeenCalled();
     });
 
-    it('should not check transparency metadata for raw files without extracted images', async () => {
-      const asset = AssetFactory.from({ originalFileName: 'file.dng' })
-        .exif({ fileSizeInByte: 5000, profileDescription: 'Adobe RGB', bitsPerSample: 14, orientation: undefined })
-        .build();
-      mocks.systemMetadata.get.mockResolvedValue({ image: { extractEmbedded: false } });
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-
-      await sut.handleGenerateThumbnails({ id: asset.id });
-
-      expect(mocks.media.getImageMetadata).not.toHaveBeenCalled();
-    });
-
-    it('should not check transparency metadata for raw files with extracted images', async () => {
-      const asset = AssetFactory.from({ originalFileName: 'file.dng' })
-        .exif({ fileSizeInByte: 5000, profileDescription: 'Adobe RGB', bitsPerSample: 14, orientation: undefined })
-        .build();
-      mocks.media.extract.mockResolvedValue({ buffer: extractedBuffer, format: RawExtractedFormat.Jpeg });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160, isTransparent: false });
-      mocks.systemMetadata.get.mockResolvedValue({ image: { extractEmbedded: true } });
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-
-      await sut.handleGenerateThumbnails({ id: asset.id });
-
-      expect(mocks.media.getImageMetadata).toHaveBeenCalledOnce();
-      expect(mocks.media.getImageMetadata).toHaveBeenCalledWith(extractedBuffer);
-    });
-
     it('should resize original image if embedded image is too small', async () => {
-      const asset = AssetFactory.from({ originalFileName: 'file.dng' })
-        .exif({ fileSizeInByte: 5000, profileDescription: 'Adobe RGB', bitsPerSample: 14, orientation: undefined })
-        .build();
-      mocks.media.extract.mockResolvedValue({ buffer: extractedBuffer, format: RawExtractedFormat.Jpeg });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 1000, height: 1000, isTransparent: false });
+      const asset = AssetFactory.from({ originalFileName: 'file.dng' }).exif().build();
+      mocks.media.getEmbeddedImages.mockResolvedValue([{ tag: 'JpgFromRaw', buffer: extractedBuffer }]);
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 1000, height: 1000 });
       mocks.systemMetadata.get.mockResolvedValue({ image: { extractEmbedded: true } });
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
 
       await sut.handleGenerateThumbnails({ id: asset.id });
 
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(asset.originalPath, {
-        colorspace: Colorspace.P3,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
         size: 1440,
       });
     });
 
     it('should resize original image if embedded image not found', async () => {
-      const asset = AssetFactory.from({ originalFileName: 'file.dng' })
-        .exif({ fileSizeInByte: 5000, profileDescription: 'Adobe RGB', bitsPerSample: 14, orientation: undefined })
-        .build();
+      const asset = AssetFactory.from({ originalFileName: 'file.dng' }).exif().build();
       mocks.systemMetadata.get.mockResolvedValue({ image: { extractEmbedded: true } });
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
 
@@ -1118,35 +1140,119 @@ describe(MediaService.name, () => {
 
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(asset.originalPath, {
-        colorspace: Colorspace.P3,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
         size: 1440,
       });
     });
 
+    describe('embedded image selection', () => {
+      const asset = AssetFactory.from({ originalFileName: 'file.dng' }).exif().build();
+      const smaller = Buffer.from('smaller');
+      const large = Buffer.from('large');
+
+      beforeEach(() => {
+        mocks.systemMetadata.get.mockResolvedValue({ image: { extractEmbedded: true } });
+        mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
+        mocks.media.getImageMetadata.mockImplementation((image) =>
+          Promise.resolve(image === smaller ? { width: 2160, height: 1440 } : { width: 6000, height: 4000 }),
+        );
+      });
+
+      const expectDecodedFrom = (input: string | Buffer) =>
+        expect(mocks.media.decodeImage).toHaveBeenCalledWith(input, expect.objectContaining({ size: 1440 }));
+
+      it('should skip embedded images that contain raw sensor data', async () => {
+        const raw = Buffer.from('raw');
+        mocks.media.getEmbeddedImages.mockResolvedValue([
+          { tag: 'PreviewJXL', buffer: raw, photometricInterpretation: 34_892 },
+          { tag: 'PreviewImage', buffer: large, photometricInterpretation: 6 },
+        ]);
+
+        await sut.handleGenerateThumbnails({ id: asset.id });
+
+        expect(mocks.media.getImageMetadata).not.toHaveBeenCalledWith(raw);
+        expectDecodedFrom(large);
+      });
+
+      it('should use a JXL preview that is a rendered image', async () => {
+        mocks.media.getEmbeddedImages.mockResolvedValue([
+          { tag: 'PreviewJXL', buffer: large, photometricInterpretation: 6 },
+        ]);
+
+        await sut.handleGenerateThumbnails({ id: asset.id });
+
+        expectDecodedFrom(large);
+      });
+
+      it('should prefer the largest embedded image', async () => {
+        mocks.media.getEmbeddedImages.mockResolvedValue([
+          { tag: 'JpgFromRaw', buffer: smaller },
+          { tag: 'PreviewImage', buffer: large },
+        ]);
+
+        await sut.handleGenerateThumbnails({ id: asset.id });
+
+        expectDecodedFrom(large);
+      });
+
+      it('should prefer the earlier tag between embedded images of the same size', async () => {
+        const other = Buffer.from('other');
+        mocks.media.getEmbeddedImages.mockResolvedValue([
+          { tag: 'JpgFromRaw', buffer: large },
+          { tag: 'PreviewImage', buffer: other },
+        ]);
+
+        await sut.handleGenerateThumbnails({ id: asset.id });
+
+        expectDecodedFrom(large);
+      });
+
+      it('should skip embedded images that cannot be read', async () => {
+        const broken = Buffer.from('broken');
+        mocks.media.getEmbeddedImages.mockResolvedValue([
+          { tag: 'JpgFromRaw', buffer: broken },
+          { tag: 'PreviewImage', buffer: large },
+        ]);
+        mocks.media.getImageMetadata.mockImplementation((image) =>
+          image === broken
+            ? Promise.reject(new Error('unsupported image format'))
+            : Promise.resolve({ width: 6000, height: 4000 }),
+        );
+
+        await sut.handleGenerateThumbnails({ id: asset.id });
+
+        expectDecodedFrom(large);
+      });
+
+      it('should resize original image if embedded images cannot be read', async () => {
+        mocks.media.getEmbeddedImages.mockRejectedValue(new Error('exiftool failed'));
+
+        await sut.handleGenerateThumbnails({ id: asset.id });
+
+        expectDecodedFrom(asset.originalPath);
+      });
+    });
+
     it('should resize original image if embedded image extraction is not enabled', async () => {
-      const asset = AssetFactory.from({ originalFileName: 'file.dng' })
-        .exif({ fileSizeInByte: 5000, profileDescription: 'Adobe RGB', bitsPerSample: 14, orientation: undefined })
-        .build();
+      const asset = AssetFactory.from({ originalFileName: 'file.dng' }).exif().build();
       mocks.systemMetadata.get.mockResolvedValue({ image: { extractEmbedded: false } });
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
 
       await sut.handleGenerateThumbnails({ id: asset.id });
 
-      expect(mocks.media.extract).not.toHaveBeenCalled();
+      expect(mocks.media.getEmbeddedImages).not.toHaveBeenCalled();
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(asset.originalPath, {
-        colorspace: Colorspace.P3,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
         size: 1440,
       });
     });
 
     it('should process invalid images if enabled', async () => {
       vi.stubEnv('IMMICH_PROCESS_INVALID_IMAGES', 'true');
-      const asset = AssetFactory.from({ originalFileName: 'file.dng' })
-        .exif({ fileSizeInByte: 5000, profileDescription: 'Adobe RGB', bitsPerSample: 14, orientation: undefined })
-        .build();
+      const asset = AssetFactory.from({ originalFileName: 'file.dng' }).exif().build();
 
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
 
@@ -1155,48 +1261,28 @@ describe(MediaService.name, () => {
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(
         asset.originalPath,
-        expect.objectContaining({ processInvalidImages: true }),
-      );
-
-      expect(mocks.media.generateThumbnail).toHaveBeenCalledTimes(2);
-      expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
-        rawBuffer,
-        expect.objectContaining({ processInvalidImages: false }),
-        expect.any(String),
-      );
-      expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
-        rawBuffer,
-        expect.objectContaining({ processInvalidImages: false }),
-        expect.any(String),
-      );
-
-      expect(mocks.media.generateThumbhash).toHaveBeenCalledOnce();
-      expect(mocks.media.generateThumbhash).toHaveBeenCalledWith(
-        rawBuffer,
-        expect.objectContaining({ processInvalidImages: false }),
+        expect.objectContaining({ strict: false }),
       );
 
       vi.unstubAllEnvs();
     });
 
     it('should extract full-size JPEG preview from RAW', async () => {
-      const asset = AssetFactory.from({ originalFileName: 'file.dng' })
-        .exif({ fileSizeInByte: 5000, profileDescription: 'Adobe RGB', bitsPerSample: 14, orientation: undefined })
-        .build();
+      const asset = AssetFactory.from({ originalFileName: 'file.dng' }).exif({ orientation: undefined }).build();
 
       mocks.systemMetadata.get.mockResolvedValue({
         image: { fullsize: { enabled: true, format: ImageFormat.Webp }, extractEmbedded: true },
       });
-      mocks.media.extract.mockResolvedValue({ buffer: extractedBuffer, format: RawExtractedFormat.Jpeg });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160, isTransparent: false });
+      mocks.media.getEmbeddedImages.mockResolvedValue([{ tag: 'JpgFromRaw', buffer: extractedBuffer }]);
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160 });
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
 
       await sut.handleGenerateThumbnails({ id: asset.id });
 
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(extractedBuffer, {
-        colorspace: Colorspace.P3,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
         size: 1440, // capped to preview size as fullsize conversion is skipped
       });
 
@@ -1204,112 +1290,106 @@ describe(MediaService.name, () => {
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
         fullsizeBuffer,
         {
-          colorspace: Colorspace.P3,
           format: ImageFormat.Jpeg,
           size: 1440,
           quality: 80,
           progressive: false,
-          processInvalidImages: false,
-          raw: rawInfo,
+          effort: ImageEffort.Medium,
           edits: [],
+          decodingTier: 0,
         },
         expect.any(String),
       );
     });
 
     it('should convert full-size WEBP preview from JXL preview of RAW', async () => {
-      const asset = AssetFactory.from({ originalFileName: 'file.dng' })
-        .exif({ fileSizeInByte: 5000, profileDescription: 'Adobe RGB', bitsPerSample: 14, orientation: undefined })
-        .build();
+      const asset = AssetFactory.from({ originalFileName: 'file.dng' }).exif({ orientation: undefined }).build();
 
       mocks.systemMetadata.get.mockResolvedValue({
         image: { fullsize: { enabled: true, format: ImageFormat.Webp }, extractEmbedded: true },
       });
-      mocks.media.extract.mockResolvedValue({ buffer: extractedBuffer, format: RawExtractedFormat.Jxl });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160, isTransparent: false });
+      mocks.media.getEmbeddedImages.mockResolvedValue([{ tag: 'PreviewJXL', buffer: extractedBuffer }]);
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160 });
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
 
       await sut.handleGenerateThumbnails({ id: asset.id });
 
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(extractedBuffer, {
-        colorspace: Colorspace.P3,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
       });
 
       expect(mocks.media.generateThumbnail).toHaveBeenCalledTimes(3);
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
         fullsizeBuffer,
         {
-          colorspace: Colorspace.P3,
           format: ImageFormat.Webp,
+          size: 16_383,
+          fit: 'inside',
           quality: 80,
           progressive: false,
-          processInvalidImages: false,
-          raw: rawInfo,
+          effort: ImageEffort.Medium,
           edits: [],
+          decodingTier: 0,
         },
         expect.any(String),
       );
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
         fullsizeBuffer,
         {
-          colorspace: Colorspace.P3,
           format: ImageFormat.Jpeg,
           size: 1440,
           quality: 80,
           progressive: false,
-          processInvalidImages: false,
-          raw: rawInfo,
+          effort: ImageEffort.Medium,
           edits: [],
+          decodingTier: 0,
         },
         expect.any(String),
       );
     });
 
     it('should generate full-size preview directly from RAW images when extractEmbedded is false', async () => {
-      const asset = AssetFactory.from({ originalFileName: 'file.dng' })
-        .exif({ fileSizeInByte: 5000, profileDescription: 'Adobe RGB', bitsPerSample: 14, orientation: undefined })
-        .build();
+      const asset = AssetFactory.from({ originalFileName: 'file.dng' }).exif().build();
 
       mocks.systemMetadata.get.mockResolvedValue({ image: { fullsize: { enabled: true }, extractEmbedded: false } });
-      mocks.media.extract.mockResolvedValue({ buffer: extractedBuffer, format: RawExtractedFormat.Jpeg });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160, isTransparent: false });
+      mocks.media.getEmbeddedImages.mockResolvedValue([{ tag: 'JpgFromRaw', buffer: extractedBuffer }]);
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160 });
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
 
       await sut.handleGenerateThumbnails({ id: asset.id });
 
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(asset.originalPath, {
-        colorspace: Colorspace.P3,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
       });
 
       expect(mocks.media.generateThumbnail).toHaveBeenCalledTimes(3);
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
         rawBuffer,
         {
-          colorspace: Colorspace.P3,
           format: ImageFormat.Jpeg,
+          fit: 'inside',
           quality: 80,
           progressive: false,
-          processInvalidImages: false,
-          raw: rawInfo,
+          effort: ImageEffort.Medium,
           edits: [],
+          decodingTier: 0,
         },
         expect.any(String),
       );
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
         rawBuffer,
         {
-          colorspace: Colorspace.P3,
           format: ImageFormat.Jpeg,
           quality: 80,
           progressive: false,
+          effort: ImageEffort.Medium,
           size: 1440,
-          processInvalidImages: false,
-          raw: rawInfo,
           edits: [],
+          decodingTier: 0,
         },
         expect.any(String),
       );
@@ -1317,36 +1397,30 @@ describe(MediaService.name, () => {
 
     it('should generate full-size preview from non-web-friendly images', async () => {
       mocks.systemMetadata.get.mockResolvedValue({ image: { fullsize: { enabled: true } } });
-      mocks.media.extract.mockResolvedValue({ buffer: extractedBuffer, format: RawExtractedFormat.Jpeg });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160, isTransparent: false });
-      const asset = AssetFactory.from({ originalFileName: 'image.tif' })
-        .exif({
-          fileSizeInByte: 5000,
-          profileDescription: 'Adobe RGB',
-          bitsPerSample: 14,
-        })
-        .build();
+      mocks.media.getEmbeddedImages.mockResolvedValue([{ tag: 'JpgFromRaw', buffer: extractedBuffer }]);
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160 });
+      const asset = AssetFactory.from({ originalFileName: 'image.tif' }).exif().build();
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
 
       await sut.handleGenerateThumbnails({ id: asset.id });
 
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(asset.originalPath, {
-        colorspace: Colorspace.P3,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
       });
 
       expect(mocks.media.generateThumbnail).toHaveBeenCalledTimes(3);
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
         rawBuffer,
         {
-          colorspace: Colorspace.P3,
           format: ImageFormat.Jpeg,
+          fit: 'inside',
           quality: 80,
           progressive: false,
-          processInvalidImages: false,
-          raw: rawInfo,
+          effort: ImageEffort.Medium,
           edits: [],
+          decodingTier: 0,
         },
         expect.any(String),
       );
@@ -1355,16 +1429,16 @@ describe(MediaService.name, () => {
     it('should skip generating full-size preview for web-friendly images', async () => {
       const asset = AssetFactory.from().exif().build();
       mocks.systemMetadata.get.mockResolvedValue({ image: { fullsize: { enabled: true } } });
-      mocks.media.extract.mockResolvedValue({ buffer: extractedBuffer, format: RawExtractedFormat.Jpeg });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160, isTransparent: false });
+      mocks.media.getEmbeddedImages.mockResolvedValue([{ tag: 'JpgFromRaw', buffer: extractedBuffer }]);
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160 });
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
 
       await sut.handleGenerateThumbnails({ id: asset.id });
 
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(asset.originalPath, {
-        colorspace: Colorspace.Srgb,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
         size: 1440,
       });
 
@@ -1378,15 +1452,12 @@ describe(MediaService.name, () => {
 
     it('should always generate full-size preview from non-web-friendly panoramas', async () => {
       mocks.systemMetadata.get.mockResolvedValue({ image: { fullsize: { enabled: false } } });
-      mocks.media.extract.mockResolvedValue({ buffer: extractedBuffer, format: RawExtractedFormat.Jpeg });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160, isTransparent: false });
+      mocks.media.getEmbeddedImages.mockResolvedValue([{ tag: 'JpgFromRaw', buffer: extractedBuffer }]);
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160 });
       mocks.media.copyTagGroup.mockResolvedValue(true);
 
       const asset = AssetFactory.from({ originalFileName: 'panorama.tif' })
-        .exif({
-          fileSizeInByte: 5000,
-          projectionType: 'EQUIRECTANGULAR',
-        })
+        .exif({ projectionType: 'EQUIRECTANGULAR' })
         .build();
 
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
@@ -1395,9 +1466,9 @@ describe(MediaService.name, () => {
 
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(asset.originalPath, {
-        colorspace: Colorspace.Srgb,
+        profile: Colorspace.P3,
         orientation: undefined,
-        processInvalidImages: false,
+        strict: true,
         size: undefined,
       });
 
@@ -1405,13 +1476,13 @@ describe(MediaService.name, () => {
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
         rawBuffer,
         {
-          colorspace: Colorspace.Srgb,
           format: ImageFormat.Jpeg,
+          fit: 'inside',
           quality: 80,
           progressive: false,
-          processInvalidImages: false,
-          raw: rawInfo,
+          effort: ImageEffort.Medium,
           edits: [],
+          decodingTier: 0,
         },
         expect.any(String),
       );
@@ -1424,36 +1495,31 @@ describe(MediaService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue({
         image: { fullsize: { enabled: true, format: ImageFormat.Webp, quality: 90 } },
       });
-      mocks.media.extract.mockResolvedValue({ buffer: extractedBuffer, format: RawExtractedFormat.Jpeg });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160, isTransparent: false });
-      const asset = AssetFactory.from({ originalFileName: 'image.tif' })
-        .exif({
-          fileSizeInByte: 5000,
-          profileDescription: 'Adobe RGB',
-          bitsPerSample: 14,
-        })
-        .build();
+      mocks.media.getEmbeddedImages.mockResolvedValue([{ tag: 'JpgFromRaw', buffer: extractedBuffer }]);
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160 });
+      const asset = AssetFactory.from({ originalFileName: 'image.tif' }).exif().build();
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
 
       await sut.handleGenerateThumbnails({ id: asset.id });
 
       expect(mocks.media.decodeImage).toHaveBeenCalledOnce();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(asset.originalPath, {
-        colorspace: Colorspace.P3,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
       });
 
       expect(mocks.media.generateThumbnail).toHaveBeenCalledTimes(3);
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
         rawBuffer,
         {
-          colorspace: Colorspace.P3,
           format: ImageFormat.Webp,
+          size: 16_383,
+          fit: 'inside',
           quality: 90,
           progressive: false,
-          processInvalidImages: false,
-          raw: rawInfo,
+          effort: ImageEffort.Medium,
           edits: [],
+          decodingTier: 0,
         },
         expect.any(String),
       );
@@ -1463,15 +1529,9 @@ describe(MediaService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue({
         image: { fullsize: { enabled: true, format: ImageFormat.Jpeg, progressive: true } },
       });
-      mocks.media.extract.mockResolvedValue({ buffer: extractedBuffer, format: RawExtractedFormat.Jpeg });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160, isTransparent: false });
-      const asset = AssetFactory.from({ originalFileName: 'image.tif' })
-        .exif({
-          fileSizeInByte: 5000,
-          profileDescription: 'Adobe RGB',
-          bitsPerSample: 14,
-        })
-        .build();
+      mocks.media.getEmbeddedImages.mockResolvedValue([{ tag: 'JpgFromRaw', buffer: extractedBuffer }]);
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 3840, height: 2160 });
+      const asset = AssetFactory.from({ originalFileName: 'image.tif' }).exif().build();
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
 
       await sut.handleGenerateThumbnails({ id: asset.id });
@@ -1482,6 +1542,7 @@ describe(MediaService.name, () => {
         expect.objectContaining({
           format: ImageFormat.Jpeg,
           progressive: true,
+          effort: ImageEffort.Medium,
         }),
         expect.stringContaining('fullsize.jpeg'),
       );
@@ -1489,20 +1550,17 @@ describe(MediaService.name, () => {
   });
 
   describe('handleAssetEditThumbnailGeneration', () => {
-    let rawInfo: RawImageInfo;
-
     beforeEach(() => {
-      rawInfo = { width: 100, height: 100, channels: 3 };
       mocks.person.getFaces.mockResolvedValue([]);
       mocks.ocr.getByAssetId.mockResolvedValue([]);
       mocks.media.decodeImage.mockImplementation((input) =>
         Promise.resolve(
           typeof input === 'string'
-            ? { data: rawBuffer, info: rawInfo as OutputInfo } // string implies original file
-            : { data: fullsizeBuffer, info: rawInfo as OutputInfo }, // buffer implies embedded image extracted
+            ? rawBuffer // string implies original file
+            : fullsizeBuffer, // buffer implies embedded image extracted
         ),
       );
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 100, height: 100, isTransparent: false });
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 100, height: 100 });
     });
 
     it('should skip videos', async () => {
@@ -1562,6 +1620,29 @@ describe(MediaService.name, () => {
           ],
         }),
         expect.any(String),
+      );
+    });
+
+    it('should decode the embedded image at full size for edited raw images', async () => {
+      const asset = AssetFactory.from({ originalFileName: 'file.dng' })
+        .exif({ orientation: '6' })
+        .edit({ action: AssetEditAction.Crop, parameters: { height: 2230, width: 2230, x: 0, y: 823 } })
+        .build();
+      mocks.media.getEmbeddedImages.mockResolvedValue([{ tag: 'JpgFromRaw', buffer: extractedBuffer }]);
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 4032, height: 3024 });
+      mocks.systemMetadata.get.mockResolvedValue({ image: { extractEmbedded: true } });
+      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
+
+      await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
+
+      expect(mocks.media.decodeImage).toHaveBeenCalledWith(
+        extractedBuffer,
+        expect.objectContaining({ size: undefined }),
+      );
+      expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
+        fullsizeBuffer,
+        expect.objectContaining({ fit: 'inside', edits: [expect.objectContaining({ action: AssetEditAction.Crop })] }),
+        expect.stringContaining('fullsize'),
       );
     });
 
@@ -1639,523 +1720,48 @@ describe(MediaService.name, () => {
       expect(mocks.asset.update).toHaveBeenCalledWith(expect.objectContaining({ thumbhash: thumbhashBuffer }));
     });
 
-    it('should trim video when edits contain Trim action', async () => {
-      const asset = AssetFactory.from({ type: AssetType.Video })
+    it('should keep the ocr search text if the edits have no crop', async () => {
+      const asset = AssetFactory.from()
         .exif()
-        .edit({ action: AssetEditAction.Trim, parameters: { startTime: 5, endTime: 25 } as any })
+        .edit({ action: AssetEditAction.Rotate, parameters: { angle: 90 } })
         .build();
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.media.probe.mockResolvedValue({
-        ...videoInfoStub.noAudioStreams,
-        format: { ...videoInfoStub.noAudioStreams.format, duration: 20 },
-      });
-      mocks.media.decodeImage.mockResolvedValue({ data: rawBuffer, info: rawInfo as OutputInfo });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
+      mocks.ocr.getByAssetId.mockResolvedValue([factory.assetOcr({ assetId: asset.id, text: 'Hello World' })]);
 
       await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
 
-      expect(mocks.media.trim).toHaveBeenCalledWith(expect.any(String), expect.any(String), 5, 20);
+      expect(mocks.ocr.updateOcrVisibilities).toHaveBeenCalledWith(asset.id, [], [], 'Hello World');
     });
 
-    it('always trims the original, even if an encoded video row is present', async () => {
-      const asset = AssetFactory.from({ type: AssetType.Video })
-        .exif()
-        .edit({ action: AssetEditAction.Trim, parameters: { startTime: 5, endTime: 25 } as any })
-        .files([{ type: AssetFileType.EncodedVideo, isEdited: false, path: 'encoded-video/owner/ab/cd/video.mp4' }])
+    it('should tokenize the ocr search text inside the crop', async () => {
+      const asset = AssetFactory.from()
+        .exif({ exifImageWidth: 1000, exifImageHeight: 1000 })
+        .edit({ action: AssetEditAction.Crop, parameters: { x: 0, y: 0, width: 500, height: 500 } })
         .build();
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.media.probe.mockResolvedValue({
-        ...videoInfoStub.noAudioStreams,
-        format: { ...videoInfoStub.noAudioStreams.format, duration: 20 },
+      const inside = factory.assetOcr({ assetId: asset.id, text: '東京タワー' });
+      const outside = factory.assetOcr({
+        assetId: asset.id,
+        text: 'World',
+        x1: 0.6,
+        y1: 0.6,
+        x2: 0.8,
+        y2: 0.6,
+        x3: 0.8,
+        y3: 0.8,
+        x4: 0.6,
+        y4: 0.8,
       });
-      mocks.media.decodeImage.mockResolvedValue({ data: rawBuffer, info: rawInfo as OutputInfo });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
+      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
+      mocks.ocr.getByAssetId.mockResolvedValue([inside, outside]);
 
       await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
 
-      // The encoded video is never a valid ffmpeg input: on S3 its path is a relative key.
-      // The original is both readable and higher quality.
-      expect(mocks.media.trim).toHaveBeenCalledWith(asset.originalPath, expect.any(String), 5, 20);
-    });
-
-    it('should update asset duration after trimming', async () => {
-      const asset = AssetFactory.from({ type: AssetType.Video })
-        .exif()
-        .edit({ action: AssetEditAction.Trim, parameters: { startTime: 5, endTime: 25 } as any })
-        .build();
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.media.probe.mockResolvedValue({
-        ...videoInfoStub.noAudioStreams,
-        format: { ...videoInfoStub.noAudioStreams.format, duration: 19.5 },
-      });
-      mocks.media.decodeImage.mockResolvedValue({ data: rawBuffer, info: rawInfo as OutputInfo });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
-
-      await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-      expect(mocks.asset.update).toHaveBeenCalledWith(expect.objectContaining({ id: asset.id, duration: 19_500 }));
-    });
-
-    it('should generate thumbnails from extracted frame after trim', async () => {
-      const asset = AssetFactory.from({ type: AssetType.Video })
-        .exif()
-        .edit({ action: AssetEditAction.Trim, parameters: { startTime: 0, endTime: 10 } as any })
-        .build();
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.media.probe.mockResolvedValue({
-        ...videoInfoStub.noAudioStreams,
-        format: { ...videoInfoStub.noAudioStreams.format, duration: 10 },
-      });
-      mocks.media.decodeImage.mockResolvedValue({ data: rawBuffer, info: rawInfo as OutputInfo });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
-
-      await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-      expect(mocks.media.extractFrame).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.stringMatching(/\.frame-[\w-]+\.jpg$/),
-        expect.any(Number),
+      expect(mocks.ocr.updateOcrVisibilities).toHaveBeenCalledWith(
+        asset.id,
+        [inside],
+        [outside],
+        '東京 京タ タワ ワー',
       );
-      expect(mocks.media.generateThumbnail).toHaveBeenCalled();
-    });
-
-    it('should return failed when trim ffmpeg errors', async () => {
-      const asset = AssetFactory.from({ type: AssetType.Video })
-        .exif()
-        .edit({ action: AssetEditAction.Trim, parameters: { startTime: 5, endTime: 25 } as any })
-        .build();
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.media.trim.mockRejectedValue(new Error('FFmpeg error'));
-
-      const result = await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-      expect(result).toBe(JobStatus.Failed);
-    });
-
-    it('should serialize concurrent trim jobs for the same asset', async () => {
-      // Rapid re-trims race: the second job overwrites `{id}_edited.mp4` while the
-      // first may still read it, and the first job's temp-frame cleanup deletes the
-      // frame the second just extracted (issue #743 item 2).
-      const asset = AssetFactory.from({ type: AssetType.Video })
-        .exif()
-        .edit({ action: AssetEditAction.Trim, parameters: { startTime: 1, endTime: 3 } as any })
-        .build();
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.media.probe.mockResolvedValue({
-        ...videoInfoStub.noAudioStreams,
-        format: { ...videoInfoStub.noAudioStreams.format, duration: 2 },
-      });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
-
-      const order: string[] = [];
-      let releaseFirstTrim!: () => void;
-      mocks.media.trim
-        .mockImplementationOnce(async () => {
-          order.push('trim1:start');
-          await new Promise<void>((resolve) => (releaseFirstTrim = resolve));
-          order.push('trim1:end');
-        })
-        .mockImplementationOnce(() => {
-          order.push('trim2:start');
-          return Promise.resolve();
-        });
-
-      const first = sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-      await vi.waitFor(() => expect(order).toContain('trim1:start'));
-
-      const second = sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-      // Give the second job time to (incorrectly) reach ffmpeg — it must block instead.
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(order).toEqual(['trim1:start']);
-
-      releaseFirstTrim();
-      await Promise.all([first, second]);
-      expect(order).toEqual(['trim1:start', 'trim1:end', 'trim2:start']);
-    });
-
-    it('should use a distinct temp frame path per trim invocation', async () => {
-      // The in-process lock does not cover overlapping trims in different worker
-      // processes — with a fixed frame name, one job's temp-frame cleanup unlinks
-      // the frame another job is still reading (issue #743 item 2).
-      const asset = AssetFactory.from({ type: AssetType.Video })
-        .exif()
-        .edit({ action: AssetEditAction.Trim, parameters: { startTime: 1, endTime: 3 } as any })
-        .build();
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.media.probe.mockResolvedValue({
-        ...videoInfoStub.noAudioStreams,
-        format: { ...videoInfoStub.noAudioStreams.format, duration: 2 },
-      });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
-
-      await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-      await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-      const framePaths = mocks.media.extractFrame.mock.calls.map(([, framePath]) => framePath);
-      expect(framePaths).toHaveLength(2);
-      expect(framePaths[0]).not.toBe(framePaths[1]);
-    });
-
-    it('should trim to a temporary path and rename into place', async () => {
-      // ffmpeg writing `{id}_edited.mp4` in place lets a concurrent reader (probe /
-      // frame extraction in another worker process) see a partial file; an atomic
-      // rename means readers only ever open a complete video (issue #743 item 2).
-      const asset = AssetFactory.from({ type: AssetType.Video })
-        .exif()
-        .edit({ action: AssetEditAction.Trim, parameters: { startTime: 1, endTime: 3 } as any })
-        .build();
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.media.probe.mockResolvedValue({
-        ...videoInfoStub.noAudioStreams,
-        format: { ...videoInfoStub.noAudioStreams.format, duration: 2 },
-      });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
-
-      await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-      const [, trimOutputPath] = mocks.media.trim.mock.calls[0];
-      expect(trimOutputPath).not.toMatch(/_edited\.mp4$/);
-      expect(mocks.storage.rename).toHaveBeenCalledWith(trimOutputPath, expect.stringMatching(/_edited\.mp4$/));
-    });
-
-    it('cleans up the trimmed video when a post-trim step fails', async () => {
-      const asset = AssetFactory.from({ type: AssetType.Video })
-        .exif()
-        .edit({ action: AssetEditAction.Trim, parameters: { startTime: 5, endTime: 25 } as any })
-        .build();
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.media.probe.mockResolvedValue({
-        ...videoInfoStub.noAudioStreams,
-        format: { ...videoInfoStub.noAudioStreams.format, duration: 20 },
-      });
-      // trim() succeeds, but a later step (frame extraction) throws. The locally-written
-      // trimmed video must not be left behind — on S3 outputPath is a pod-local temp.
-      mocks.media.extractFrame.mockRejectedValue(new Error('bad frame'));
-
-      await expect(sut.handleAssetEditThumbnailGeneration({ id: asset.id })).rejects.toThrow('bad frame');
-
-      const outputPath = StorageCore.getEditedEncodedVideoPath(asset as any);
-      expect(mocks.storage.unlink).toHaveBeenCalledWith(outputPath);
-    });
-
-    it('should handle video undo by cleaning up edited files', async () => {
-      const asset = AssetFactory.from({ type: AssetType.Video })
-        .exif()
-        .files([
-          { type: AssetFileType.EncodedVideo, isEdited: true, path: '/edited-video.mp4' },
-          { type: AssetFileType.Preview, isEdited: true, path: '/edited-preview.jpg' },
-        ])
-        .build();
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-
-      const result = await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-      expect(result).toBe(JobStatus.Success);
-      expect(mocks.job.queue).toHaveBeenCalledWith({
-        name: JobName.AssetGenerateThumbnails,
-        data: { id: asset.id },
-      });
-    });
-
-    it('deletes the edited encoded video when the trim is undone', async () => {
-      const asset = AssetFactory.from({ type: AssetType.Video })
-        .exif()
-        .files([{ type: AssetFileType.Preview, isEdited: true, path: '/data/preview_edited.jpeg' }])
-        .build();
-      // no edits => the undo path
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue({
-        ...getForGenerateThumbnail(asset),
-        edits: [],
-      } as any);
-      mocks.asset.getEditedEncodedVideo.mockResolvedValue({
-        id: 'file-id-1',
-        path: 'encoded-video/owner/ab/cd/video_edited.mp4',
-      });
-
-      await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-      // Without this, getForVideo (isEdited DESC) keeps serving the TRIMMED video after an undo.
-      expect(mocks.asset.deleteFiles).toHaveBeenCalledWith([expect.objectContaining({ id: 'file-id-1' })]);
-      expect(mocks.job.queue).toHaveBeenCalledWith({
-        name: JobName.FileDelete,
-        data: { files: ['encoded-video/owner/ab/cd/video_edited.mp4'] },
-      });
-    });
-
-    it('undoes cleanly when there is no edited encoded video', async () => {
-      // No edited files at all — unlike U1, this isolates the assertion to the
-      // getEditedEncodedVideo guard: an unrelated edited Preview row would also
-      // produce a deleteFiles call via syncFiles' own cleanup, which would make
-      // the "no deleteFiles call" assertion below pass/fail for the wrong reason.
-      const asset = AssetFactory.from({ type: AssetType.Video }).exif().build();
-      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue({
-        ...getForGenerateThumbnail(asset),
-        edits: [],
-      } as any);
-      mocks.asset.getEditedEncodedVideo.mockResolvedValue(void 0);
-
-      const result = await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-      expect(result).toBe(JobStatus.Success);
-      expect(mocks.asset.deleteFiles).not.toHaveBeenCalled();
-    });
-
-    describe('trim video persistence (S3)', () => {
-      afterEach(() => {
-        // vitest.config.mjs sets no restoreMocks and there are no setupFiles, so a
-        // getWriteBackend spy would leak into every later test in this file and
-        // silently run the disk-mode tests against S3.
-        vi.restoreAllMocks();
-      });
-
-      it('uploads the trimmed video under the _edited key and stores that key (S3)', async () => {
-        const put = vi.fn().mockResolvedValue(void 0);
-        const { StorageService } = await import('src/services/storage.service.js');
-        vi.spyOn(StorageService, 'getWriteBackend').mockReturnValue({ put } as any);
-        mocks.storage.createPlainReadStream.mockReturnValue(makeStream([Buffer.from('mp4')]) as any);
-
-        const asset = AssetFactory.from({ type: AssetType.Video })
-          .exif()
-          .edit({ action: AssetEditAction.Trim, parameters: { startTime: 5, endTime: 25 } as any })
-          .build();
-        mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-        mocks.media.probe.mockResolvedValue({
-          ...videoInfoStub.noAudioStreams,
-          format: { ...videoInfoStub.noAudioStreams.format, duration: 20 },
-        });
-        mocks.media.decodeImage.mockResolvedValue({ data: rawBuffer, info: rawInfo as OutputInfo });
-        mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
-
-        await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-        const editedKey = StorageCore.getRelativeEditedEncodedVideoPath(asset as any);
-        expect(put).toHaveBeenCalledWith(editedKey, expect.anything(), { contentType: 'video/mp4' });
-        expect(mocks.asset.upsertFiles).toHaveBeenCalledWith(
-          expect.arrayContaining([
-            expect.objectContaining({ type: AssetFileType.EncodedVideo, isEdited: true, path: editedKey }),
-          ]),
-        );
-      });
-
-      it('does not commit the trimmed duration when persisting the video fails (S3)', async () => {
-        // Upload fails part-way. The new duration must NOT already be committed, or the DB would
-        // report the trimmed length while getForVideo still serves the full-length original.
-        const put = vi.fn().mockRejectedValue(new Error('s3 down'));
-        const { StorageService } = await import('src/services/storage.service.js');
-        vi.spyOn(StorageService, 'getWriteBackend').mockReturnValue({ put } as any);
-        mocks.storage.createPlainReadStream.mockReturnValue(makeStream([Buffer.from('mp4')]) as any);
-
-        const asset = AssetFactory.from({ type: AssetType.Video })
-          .exif()
-          .edit({ action: AssetEditAction.Trim, parameters: { startTime: 5, endTime: 25 } as any })
-          .build();
-        mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-        mocks.media.probe.mockResolvedValue({
-          ...videoInfoStub.noAudioStreams,
-          format: { ...videoInfoStub.noAudioStreams.format, duration: 20 },
-        });
-        mocks.media.decodeImage.mockResolvedValue({ data: rawBuffer, info: rawInfo as OutputInfo });
-        mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
-
-        await expect(sut.handleAssetEditThumbnailGeneration({ id: asset.id })).rejects.toThrow('s3 down');
-
-        expect(mocks.asset.update).not.toHaveBeenCalledWith(expect.objectContaining({ duration: expect.anything() }));
-      });
-
-      it('never uploads the trimmed video over the transcoded original (S3)', async () => {
-        const put = vi.fn().mockResolvedValue(void 0);
-        const { StorageService } = await import('src/services/storage.service.js');
-        vi.spyOn(StorageService, 'getWriteBackend').mockReturnValue({ put } as any);
-        mocks.storage.createPlainReadStream.mockReturnValue(makeStream([Buffer.from('mp4')]) as any);
-
-        const asset = AssetFactory.from({ type: AssetType.Video })
-          .exif()
-          .edit({ action: AssetEditAction.Trim, parameters: { startTime: 5, endTime: 25 } as any })
-          .build();
-        mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-        mocks.media.probe.mockResolvedValue({
-          ...videoInfoStub.noAudioStreams,
-          format: { ...videoInfoStub.noAudioStreams.format, duration: 20 },
-        });
-        mocks.media.decodeImage.mockResolvedValue({ data: rawBuffer, info: rawInfo as OutputInfo });
-        mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
-
-        await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-        const nonEditedKey = StorageCore.getRelativeEncodedVideoPath(asset as any);
-        const keys = put.mock.calls.map((call) => call[0]);
-        expect(keys).not.toContain(nonEditedKey);
-      });
-
-      it('uploads the trimmed video only after the thumbnail frame is extracted (S3)', async () => {
-        const put = vi.fn().mockResolvedValue(void 0);
-        const { StorageService } = await import('src/services/storage.service.js');
-        vi.spyOn(StorageService, 'getWriteBackend').mockReturnValue({ put } as any);
-        mocks.storage.createPlainReadStream.mockReturnValue(makeStream([Buffer.from('mp4')]) as any);
-
-        const asset = AssetFactory.from({ type: AssetType.Video })
-          .exif()
-          .edit({ action: AssetEditAction.Trim, parameters: { startTime: 5, endTime: 25 } as any })
-          .build();
-        mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-        mocks.media.probe.mockResolvedValue({
-          ...videoInfoStub.noAudioStreams,
-          format: { ...videoInfoStub.noAudioStreams.format, duration: 20 },
-        });
-        mocks.media.decodeImage.mockResolvedValue({ data: rawBuffer, info: rawInfo as OutputInfo });
-        mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
-
-        await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-        // persistFile unlinks the local file after upload, so extractFrame MUST run first.
-        const extractOrder = mocks.media.extractFrame.mock.invocationCallOrder[0];
-        const putOrder = put.mock.invocationCallOrder[0];
-        expect(extractOrder).toBeLessThan(putOrder);
-      });
-
-      it('does not delete the edited video it just re-uploaded when re-trimming (S3)', async () => {
-        const put = vi.fn().mockResolvedValue(void 0);
-        const { StorageService } = await import('src/services/storage.service.js');
-        vi.spyOn(StorageService, 'getWriteBackend').mockReturnValue({ put } as any);
-        mocks.storage.createPlainReadStream.mockReturnValue(makeStream([Buffer.from('mp4')]) as any);
-
-        const asset = AssetFactory.from({ type: AssetType.Video })
-          .exif()
-          .edit({ action: AssetEditAction.Trim, parameters: { startTime: 5, endTime: 25 } as any })
-          .build();
-        const editedKey = StorageCore.getRelativeEditedEncodedVideoPath(asset as any);
-        const withExistingEdit = {
-          ...getForGenerateThumbnail(asset),
-          files: [
-            {
-              type: AssetFileType.EncodedVideo,
-              isEdited: true,
-              path: editedKey,
-              isProgressive: false,
-              isTransparent: false,
-            },
-          ],
-        };
-        mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(withExistingEdit as any);
-        mocks.media.probe.mockResolvedValue({
-          ...videoInfoStub.noAudioStreams,
-          format: { ...videoInfoStub.noAudioStreams.format, duration: 20 },
-        });
-        mocks.media.decodeImage.mockResolvedValue({ data: rawBuffer, info: rawInfo as OutputInfo });
-        mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
-
-        await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-        // The key is deterministic, so the re-trim overwrote the same object. syncFiles must
-        // NOT then queue a delete for it — that would erase what we just uploaded.
-        const deletedFiles = mocks.job.queue.mock.calls
-          .filter(([job]) => job.name === JobName.FileDelete)
-          .flatMap(([job]) => (job as any).data.files as string[]);
-        expect(deletedFiles).not.toContain(editedKey);
-      });
-
-      it('uploads the trim thumbnails under _edited keys and stores those keys (S3)', async () => {
-        const put = vi.fn().mockResolvedValue(void 0);
-        const { StorageService } = await import('src/services/storage.service.js');
-        vi.spyOn(StorageService, 'getWriteBackend').mockReturnValue({ put } as any);
-        mocks.storage.createPlainReadStream.mockReturnValue(makeStream([Buffer.from('data')]) as any);
-
-        const asset = AssetFactory.from({ type: AssetType.Video })
-          .exif()
-          .edit({ action: AssetEditAction.Trim, parameters: { startTime: 5, endTime: 25 } as any })
-          .build();
-        mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-        mocks.media.probe.mockResolvedValue({
-          ...videoInfoStub.noAudioStreams,
-          format: { ...videoInfoStub.noAudioStreams.format, duration: 20 },
-        });
-        mocks.media.decodeImage.mockResolvedValue({ data: rawBuffer, info: rawInfo as OutputInfo });
-        mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
-
-        await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-        const putKeys = put.mock.calls.map((call) => call[0] as string);
-        const thumbnailKeys = putKeys.filter((key) => key.startsWith('thumbs/'));
-
-        // preview + thumbnail at minimum (fullsize too, when the config generates one)
-        expect(thumbnailKeys.length).toBeGreaterThanOrEqual(2);
-        for (const key of thumbnailKeys) {
-          expect(key).toContain('_edited');
-        }
-
-        // and the keys — not local paths — are what get written to the DB
-        const upserted = mocks.asset.upsertFiles.mock.calls.flatMap(([files]) => files as any[]);
-        const upsertedThumbs = upserted.filter((file) => file.type !== AssetFileType.EncodedVideo);
-        expect(upsertedThumbs.length).toBeGreaterThanOrEqual(2);
-        for (const file of upsertedThumbs) {
-          expect(file.path.startsWith('/')).toBe(false);
-          expect(file.path).toContain('_edited');
-        }
-      });
-
-      it('never overwrites the non-edited preview or thumbnail objects (S3)', async () => {
-        const put = vi.fn().mockResolvedValue(void 0);
-        const { StorageService } = await import('src/services/storage.service.js');
-        vi.spyOn(StorageService, 'getWriteBackend').mockReturnValue({ put } as any);
-        mocks.storage.createPlainReadStream.mockReturnValue(makeStream([Buffer.from('data')]) as any);
-
-        const asset = AssetFactory.from({ type: AssetType.Video })
-          .exif()
-          .edit({ action: AssetEditAction.Trim, parameters: { startTime: 5, endTime: 25 } as any })
-          .build();
-        mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-        mocks.media.probe.mockResolvedValue({
-          ...videoInfoStub.noAudioStreams,
-          format: { ...videoInfoStub.noAudioStreams.format, duration: 20 },
-        });
-        mocks.media.decodeImage.mockResolvedValue({ data: rawBuffer, info: rawInfo as OutputInfo });
-        mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
-
-        await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-        // A trim must not clobber the asset's normal preview/thumbnail objects: every
-        // image key it writes carries the _edited marker.
-        //
-        // Asserted without a bare for-of over a filtered array: with zero thumbnail uploads
-        // such a loop never executes and the test passes with no assertions at all.
-        const putKeys = put.mock.calls.map((call) => call[0] as string);
-        const thumbnailKeys = putKeys.filter((key) => key.startsWith('thumbs/'));
-
-        expect(thumbnailKeys.length).toBeGreaterThanOrEqual(2);
-        expect(thumbnailKeys.every((key) => key.includes('_edited'))).toBe(true);
-
-        // and specifically not the non-edited keys, which belong to the untrimmed asset.
-        // Derived from the edited keys themselves, so this cannot pass by comparing against
-        // a key string that was never a real target.
-        for (const editedKey of thumbnailKeys) {
-          expect(putKeys).not.toContain(editedKey.replace('_edited', ''));
-        }
-      });
-
-      it('keeps disk-mode trim paths absolute and uploads nothing (regression guard)', async () => {
-        // No getWriteBackend spy: StorageService.diskBackend is undefined in this spec file,
-        // so persistFile takes its disk branch. Nothing here may become a relative key.
-        const asset = AssetFactory.from({ type: AssetType.Video })
-          .exif()
-          .edit({ action: AssetEditAction.Trim, parameters: { startTime: 5, endTime: 25 } as any })
-          .build();
-        mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-        mocks.media.probe.mockResolvedValue({
-          ...videoInfoStub.noAudioStreams,
-          format: { ...videoInfoStub.noAudioStreams.format, duration: 20 },
-        });
-        mocks.media.decodeImage.mockResolvedValue({ data: rawBuffer, info: rawInfo as OutputInfo });
-        mocks.media.getImageMetadata.mockResolvedValue({ width: 1920, height: 1080, isTransparent: false });
-
-        await sut.handleAssetEditThumbnailGeneration({ id: asset.id });
-
-        const upserted = mocks.asset.upsertFiles.mock.calls.flatMap(([files]) => files);
-        expect(upserted.length).toBeGreaterThanOrEqual(3); // edited video + preview + thumbnail
-        for (const file of upserted) {
-          expect(file.path.startsWith('/')).toBe(true);
-        }
-        expect(mocks.storage.createPlainReadStream).not.toHaveBeenCalled();
-      });
     });
   });
 
@@ -2164,12 +1770,11 @@ describe(MediaService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue(systemConfigStub.machineLearningDisabled);
       mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(personThumbnailStub.newThumbnailMiddle);
       mocks.media.generateThumbnail.mockResolvedValue();
-      mocks.media.decodeImage.mockResolvedValue({
-        data: Buffer.from(''),
-        info: { width: 1000, height: 1000 } as OutputInfo,
-      });
+      mocks.media.decodeImage.mockResolvedValue(stubBitmap({ width: 1000, height: 1000 }));
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: 'person-1' })).resolves.toBe(JobStatus.Success);
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: 'owner-1', personGroupId: 'person-group-1' }),
+      ).resolves.toBe(JobStatus.Success);
       expect(mocks.media.generateThumbnail).toHaveBeenCalled();
     });
 
@@ -2183,24 +1788,28 @@ describe(MediaService.name, () => {
         metadata: { faces: { import: false } },
       });
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: 'person-1' })).resolves.toBe(JobStatus.Failed);
-      expect(mocks.person.getDataForThumbnailGenerationJob).toHaveBeenCalledWith('person-1');
+      await expect(sut.handleGeneratePersonThumbnail({ ownerId: 'owner-id', personGroupId: 'person-1' })).resolves.toBe(
+        JobStatus.Failed,
+      );
+      expect(mocks.person.getDataForThumbnailGenerationJob).toHaveBeenCalledWith({
+        ownerId: 'owner-id',
+        personGroupId: 'person-1',
+      });
     });
 
     it('should skip a person not found', async () => {
-      await sut.handleGeneratePersonThumbnail({ id: 'person-1' });
+      await sut.handleGeneratePersonThumbnail({ ownerId: 'owner-1', personGroupId: 'person-group-1' });
       expect(mocks.media.generateThumbnail).not.toHaveBeenCalled();
     });
 
     it('should skip a person without a face asset id', async () => {
       const person = PersonFactory.create({ faceAssetId: null });
-      mocks.person.getById.mockResolvedValue(person);
-      await sut.handleGeneratePersonThumbnail({ id: person.id });
+      await sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId });
       expect(mocks.media.generateThumbnail).not.toHaveBeenCalled();
     });
 
     it('should skip a person with face not found', async () => {
-      await sut.handleGeneratePersonThumbnail({ id: 'person-1' });
+      await sut.handleGeneratePersonThumbnail({ ownerId: 'owner-1', personGroupId: 'person-group-1' });
       expect(mocks.media.generateThumbnail).not.toHaveBeenCalled();
     });
 
@@ -2209,26 +1818,30 @@ describe(MediaService.name, () => {
 
       mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(personThumbnailStub.newThumbnailMiddle);
       mocks.media.generateThumbnail.mockResolvedValue();
-      const data = Buffer.from('');
-      const info = { width: 1000, height: 1000 } as OutputInfo;
-      mocks.media.decodeImage.mockResolvedValue({ data, info });
+      const bitmap = stubBitmap({ width: 1000, height: 1000 });
+      mocks.media.decodeImage.mockResolvedValue(bitmap);
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: person.id })).resolves.toBe(JobStatus.Success);
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
 
-      expect(mocks.person.getDataForThumbnailGenerationJob).toHaveBeenCalledWith(person.id);
+      expect(mocks.person.getDataForThumbnailGenerationJob).toHaveBeenCalledWith({
+        ownerId: person.ownerId,
+        personGroupId: person.personGroupId,
+      });
       expect(mocks.storage.mkdirSync).toHaveBeenCalledWith(expect.any(String));
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(personThumbnailStub.newThumbnailMiddle.originalPath, {
-        colorspace: Colorspace.P3,
+        profile: Colorspace.P3,
         orientation: undefined,
-        processInvalidImages: false,
+        strict: true,
       });
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
-        data,
+        bitmap,
         {
-          colorspace: Colorspace.P3,
-          format: ImageFormat.Jpeg,
+          format: ImageFormat.Webp,
           quality: 80,
           progressive: false,
+          effort: ImageEffort.Medium,
           edits: [
             {
               action: 'crop',
@@ -2240,13 +1853,138 @@ describe(MediaService.name, () => {
               },
             },
           ],
-          raw: info,
-          processInvalidImages: false,
           size: 250,
+          decodingTier: 4,
         },
         expect.any(String),
       );
-      expect(mocks.person.update).toHaveBeenCalledWith({ id: person.id, thumbnailPath: expect.any(String) });
+      expect(mocks.person.update).toHaveBeenCalledWith({
+        ownerId: person.ownerId,
+        personGroupId: person.personGroupId,
+        thumbnailPath: expect.any(String),
+      });
+    });
+
+    it("should use the representative face's best frame for a video sampled across the whole video", async () => {
+      const person = PersonFactory.create();
+      const framePath = '/data/thumbs/user-id/as/se/asset-id_faces/face-id.jpeg';
+
+      mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(personThumbnailStub.videoThumbnail);
+      mocks.videoFace.getRepresentativeFramePath.mockResolvedValue(framePath);
+      mocks.media.generateThumbnail.mockResolvedValue();
+      mocks.media.decodeImage.mockResolvedValue(stubBitmap({ width: 1000, height: 1000 }));
+
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
+
+      expect(mocks.videoFace.getRepresentativeFramePath).toHaveBeenCalledWith({
+        ownerId: person.ownerId,
+        personGroupId: person.personGroupId,
+      });
+      expect(mocks.media.decodeImage).toHaveBeenCalledWith(framePath, expect.anything());
+    });
+
+    it('should crop a small video face from its best frame with its surroundings', async () => {
+      const person = PersonFactory.create();
+      mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue({
+        ...personThumbnailStub.videoThumbnail,
+        x1: 100,
+        y1: 100,
+        x2: 120,
+        y2: 120,
+      });
+      mocks.videoFace.getRepresentativeFramePath.mockResolvedValue(
+        '/data/thumbs/user-id/as/se/asset-id_faces/face-id.jpeg',
+      );
+      mocks.media.generateThumbnail.mockResolvedValue();
+      mocks.media.decodeImage.mockResolvedValue(stubBitmap({ width: 1000, height: 1000 }));
+
+      await sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId });
+
+      // A 20 px face is cropped as a 50 px region (2.5x) around its centre, not as the face alone.
+      const [, options] = mocks.media.generateThumbnail.mock.calls[0];
+      expect(options.edits).toEqual([{ action: 'crop', parameters: { x: 207, y: 152, width: 136, height: 136 } }]);
+    });
+
+    it('should replace a thumbnail in a different format', async () => {
+      const person = PersonFactory.create();
+
+      mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue({
+        ...personThumbnailStub.newThumbnailMiddle,
+        thumbnailPath: '/data/thumbs/person.jpeg',
+      });
+      mocks.media.generateThumbnail.mockResolvedValue();
+      mocks.media.decodeImage.mockResolvedValue(stubBitmap({ width: 1000, height: 1000 }));
+
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
+
+      expect(mocks.person.update).toHaveBeenCalledWith({
+        ownerId: person.ownerId,
+        personGroupId: person.personGroupId,
+        thumbnailPath: expect.stringMatching(/\.webp$/),
+      });
+      expect(mocks.job.queue).toHaveBeenCalledWith({
+        name: JobName.FileDelete,
+        data: { files: ['/data/thumbs/person.jpeg'] },
+      });
+    });
+
+    it('should respect the thumbnail settings', async () => {
+      const person = PersonFactory.create();
+
+      mocks.systemMetadata.get.mockResolvedValue({
+        image: {
+          thumbnail: { format: ImageFormat.Jxl, quality: 90, progressive: true, effort: ImageEffort.High },
+        },
+      });
+      mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(personThumbnailStub.newThumbnailMiddle);
+      mocks.media.generateThumbnail.mockResolvedValue();
+      mocks.media.decodeImage.mockResolvedValue(stubBitmap({ width: 1000, height: 1000 }));
+
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
+
+      expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          format: ImageFormat.Jxl,
+          quality: 90,
+          progressive: true,
+          effort: ImageEffort.High,
+        }),
+        expect.stringMatching(/\.jxl$/),
+      );
+    });
+
+    it('should apply rotate/mirror edits to the face crop and ignore the editor crop', async () => {
+      const person = PersonFactory.create();
+
+      mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(personThumbnailStub.editedThumbnailMiddle);
+      mocks.media.generateThumbnail.mockResolvedValue();
+      const bitmap = stubBitmap({ width: 400, height: 500 });
+      mocks.media.decodeImage.mockResolvedValue(bitmap);
+
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
+
+      expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
+        bitmap,
+        expect.objectContaining({
+          edits: [
+            {
+              action: AssetEditAction.Crop,
+              parameters: expect.objectContaining({ x: expect.any(Number), y: expect.any(Number) }),
+            },
+            { action: AssetEditAction.Rotate, parameters: { angle: 90 } },
+          ],
+        }),
+        expect.any(String),
+      );
     });
 
     it('should use preview path if video', async () => {
@@ -2254,26 +1992,30 @@ describe(MediaService.name, () => {
 
       mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(personThumbnailStub.videoThumbnail);
       mocks.media.generateThumbnail.mockResolvedValue();
-      const data = Buffer.from('');
-      const info = { width: 1000, height: 1000 } as OutputInfo;
-      mocks.media.decodeImage.mockResolvedValue({ data, info });
+      const bitmap = stubBitmap({ width: 1000, height: 1000 });
+      mocks.media.decodeImage.mockResolvedValue(bitmap);
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: person.id })).resolves.toBe(JobStatus.Success);
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
 
-      expect(mocks.person.getDataForThumbnailGenerationJob).toHaveBeenCalledWith(person.id);
+      expect(mocks.person.getDataForThumbnailGenerationJob).toHaveBeenCalledWith({
+        ownerId: person.ownerId,
+        personGroupId: person.personGroupId,
+      });
       expect(mocks.storage.mkdirSync).toHaveBeenCalledWith(expect.any(String));
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(expect.any(String), {
-        colorspace: Colorspace.P3,
+        profile: Colorspace.P3,
         orientation: undefined,
-        processInvalidImages: false,
+        strict: true,
       });
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
-        data,
+        bitmap,
         {
-          colorspace: Colorspace.P3,
-          format: ImageFormat.Jpeg,
+          format: ImageFormat.Webp,
           quality: 80,
           progressive: false,
+          effort: ImageEffort.Medium,
           edits: [
             {
               action: 'crop',
@@ -2285,13 +2027,16 @@ describe(MediaService.name, () => {
               },
             },
           ],
-          raw: info,
-          processInvalidImages: false,
           size: 250,
+          decodingTier: 4,
         },
         expect.any(String),
       );
-      expect(mocks.person.update).toHaveBeenCalledWith({ id: person.id, thumbnailPath: expect.any(String) });
+      expect(mocks.person.update).toHaveBeenCalledWith({
+        ownerId: person.ownerId,
+        personGroupId: person.personGroupId,
+        thumbnailPath: expect.any(String),
+      });
     });
 
     it('should generate a thumbnail without going negative', async () => {
@@ -2299,24 +2044,25 @@ describe(MediaService.name, () => {
 
       mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(personThumbnailStub.newThumbnailStart);
       mocks.media.generateThumbnail.mockResolvedValue();
-      const data = Buffer.from('');
-      const info = { width: 2160, height: 3840 } as OutputInfo;
-      mocks.media.decodeImage.mockResolvedValue({ data, info });
+      const bitmap = stubBitmap({ width: 2160, height: 3840 });
+      mocks.media.decodeImage.mockResolvedValue(bitmap);
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: person.id })).resolves.toBe(JobStatus.Success);
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
 
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(personThumbnailStub.newThumbnailStart.originalPath, {
-        colorspace: Colorspace.P3,
+        profile: Colorspace.P3,
         orientation: undefined,
-        processInvalidImages: false,
+        strict: true,
       });
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
-        data,
+        bitmap,
         {
-          colorspace: Colorspace.P3,
-          format: ImageFormat.Jpeg,
+          format: ImageFormat.Webp,
           quality: 80,
           progressive: false,
+          effort: ImageEffort.Medium,
           edits: [
             {
               action: 'crop',
@@ -2328,9 +2074,8 @@ describe(MediaService.name, () => {
               },
             },
           ],
-          raw: info,
-          processInvalidImages: false,
           size: 250,
+          decodingTier: 4,
         },
         expect.any(String),
       );
@@ -2342,24 +2087,25 @@ describe(MediaService.name, () => {
       mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(personThumbnailStub.newThumbnailEnd);
       mocks.person.update.mockResolvedValue(person);
       mocks.media.generateThumbnail.mockResolvedValue();
-      const data = Buffer.from('');
-      const info = { width: 1000, height: 1000 } as OutputInfo;
-      mocks.media.decodeImage.mockResolvedValue({ data, info });
+      const bitmap = stubBitmap({ width: 1000, height: 1000 });
+      mocks.media.decodeImage.mockResolvedValue(bitmap);
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: person.id })).resolves.toBe(JobStatus.Success);
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
 
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(personThumbnailStub.newThumbnailEnd.originalPath, {
-        colorspace: Colorspace.P3,
+        profile: Colorspace.P3,
         orientation: undefined,
-        processInvalidImages: false,
+        strict: true,
       });
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
-        data,
+        bitmap,
         {
-          colorspace: Colorspace.P3,
-          format: ImageFormat.Jpeg,
+          format: ImageFormat.Webp,
           quality: 80,
           progressive: false,
+          effort: ImageEffort.Medium,
           edits: [
             {
               action: 'crop',
@@ -2371,9 +2117,8 @@ describe(MediaService.name, () => {
               },
             },
           ],
-          raw: info,
-          processInvalidImages: false,
           size: 250,
+          decodingTier: 4,
         },
         expect.any(String),
       );
@@ -2385,24 +2130,25 @@ describe(MediaService.name, () => {
       mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(personThumbnailStub.negativeCoordinate);
       mocks.person.update.mockResolvedValue(person);
       mocks.media.generateThumbnail.mockResolvedValue();
-      const data = Buffer.from('');
-      const info = { width: 4624, height: 3080 } as OutputInfo;
-      mocks.media.decodeImage.mockResolvedValue({ data, info });
+      const bitmap = stubBitmap({ width: 4624, height: 3080 });
+      mocks.media.decodeImage.mockResolvedValue(bitmap);
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: person.id })).resolves.toBe(JobStatus.Success);
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
 
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(personThumbnailStub.negativeCoordinate.originalPath, {
-        colorspace: Colorspace.P3,
+        profile: Colorspace.P3,
         orientation: undefined,
-        processInvalidImages: false,
+        strict: true,
       });
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
-        data,
+        bitmap,
         {
-          colorspace: Colorspace.P3,
-          format: ImageFormat.Jpeg,
+          format: ImageFormat.Webp,
           quality: 80,
           progressive: false,
+          effort: ImageEffort.Medium,
           edits: [
             {
               action: 'crop',
@@ -2414,9 +2160,8 @@ describe(MediaService.name, () => {
               },
             },
           ],
-          raw: info,
-          processInvalidImages: false,
           size: 250,
+          decodingTier: 4,
         },
         expect.any(String),
       );
@@ -2428,24 +2173,25 @@ describe(MediaService.name, () => {
       mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(personThumbnailStub.overflowingCoordinate);
       mocks.person.update.mockResolvedValue(person);
       mocks.media.generateThumbnail.mockResolvedValue();
-      const data = Buffer.from('');
-      const info = { width: 4624, height: 3080 } as OutputInfo;
-      mocks.media.decodeImage.mockResolvedValue({ data, info });
+      const bitmap = stubBitmap({ width: 4624, height: 3080 });
+      mocks.media.decodeImage.mockResolvedValue(bitmap);
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: person.id })).resolves.toBe(JobStatus.Success);
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
 
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(personThumbnailStub.overflowingCoordinate.originalPath, {
-        colorspace: Colorspace.P3,
+        profile: Colorspace.P3,
         orientation: undefined,
-        processInvalidImages: false,
+        strict: true,
       });
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
-        data,
+        bitmap,
         {
-          colorspace: Colorspace.P3,
-          format: ImageFormat.Jpeg,
+          format: ImageFormat.Webp,
           quality: 80,
           progressive: false,
+          effort: ImageEffort.Medium,
           edits: [
             {
               action: 'crop',
@@ -2457,9 +2203,8 @@ describe(MediaService.name, () => {
               },
             },
           ],
-          raw: info,
-          processInvalidImages: false,
           size: 250,
+          decodingTier: 4,
         },
         expect.any(String),
       );
@@ -2473,27 +2218,31 @@ describe(MediaService.name, () => {
       mocks.person.update.mockResolvedValue(person);
       mocks.media.generateThumbnail.mockResolvedValue();
       const extracted = Buffer.from('');
-      const data = Buffer.from('');
-      const info = { width: 2160, height: 3840 } as OutputInfo;
-      mocks.media.extract.mockResolvedValue({ buffer: extracted, format: RawExtractedFormat.Jpeg });
-      mocks.media.decodeImage.mockResolvedValue({ data, info });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 2160, height: 3840, isTransparent: false });
+      const bitmap = stubBitmap({ width: 2160, height: 3840 });
+      mocks.media.getEmbeddedImages.mockResolvedValue([{ tag: 'JpgFromRaw', buffer: extracted }]);
+      mocks.media.decodeImage.mockResolvedValue(bitmap);
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 2160, height: 3840 });
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: person.id })).resolves.toBe(JobStatus.Success);
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
 
-      expect(mocks.media.extract).toHaveBeenCalledWith(personThumbnailStub.rawEmbeddedThumbnail.originalPath);
+      expect(mocks.media.getEmbeddedImages).toHaveBeenCalledWith(
+        personThumbnailStub.rawEmbeddedThumbnail.originalPath,
+        expect.any(Array),
+      );
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(extracted, {
-        colorspace: Colorspace.P3,
+        profile: Colorspace.P3,
         orientation: ExifOrientation.Horizontal,
-        processInvalidImages: false,
+        strict: true,
       });
       expect(mocks.media.generateThumbnail).toHaveBeenCalledWith(
-        data,
+        bitmap,
         {
-          colorspace: Colorspace.P3,
-          format: ImageFormat.Jpeg,
+          format: ImageFormat.Webp,
           quality: 80,
           progressive: false,
+          effort: ImageEffort.Medium,
           edits: [
             {
               action: 'crop',
@@ -2505,9 +2254,8 @@ describe(MediaService.name, () => {
               },
             },
           ],
-          raw: info,
-          processInvalidImages: false,
           size: 250,
+          decodingTier: 4,
         },
         expect.any(String),
       );
@@ -2518,13 +2266,14 @@ describe(MediaService.name, () => {
 
       mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(personThumbnailStub.newThumbnailMiddle);
       mocks.media.generateThumbnail.mockResolvedValue();
-      const data = Buffer.from('');
-      const info = { width: 2160, height: 3840 } as OutputInfo;
-      mocks.media.decodeImage.mockResolvedValue({ data, info });
+      const bitmap = stubBitmap({ width: 2160, height: 3840 });
+      mocks.media.decodeImage.mockResolvedValue(bitmap);
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: person.id })).resolves.toBe(JobStatus.Success);
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
 
-      expect(mocks.media.extract).not.toHaveBeenCalled();
+      expect(mocks.media.getEmbeddedImages).not.toHaveBeenCalled();
       expect(mocks.media.generateThumbnail).toHaveBeenCalled();
     });
 
@@ -2538,18 +2287,17 @@ describe(MediaService.name, () => {
 
       mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(data);
       mocks.media.generateThumbnail.mockResolvedValue();
-      mocks.media.decodeImage.mockResolvedValue({
-        data: Buffer.from(''),
-        info: { width: 2160, height: 3840 } as OutputInfo,
-      });
+      mocks.media.decodeImage.mockResolvedValue(stubBitmap({ width: 2160, height: 3840 }));
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: person.id })).resolves.toBe(JobStatus.Success);
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
 
       expect(mocks.media.probe).not.toHaveBeenCalled();
-      expect(mocks.media.extractFrame).not.toHaveBeenCalled();
+      expect(mocks.videoTrim.extractFrame).not.toHaveBeenCalled();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(data.originalPath, {
-        colorspace: Colorspace.P3,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
       });
       expect(mocks.media.generateThumbnail).toHaveBeenCalled();
     });
@@ -2557,13 +2305,8 @@ describe(MediaService.name, () => {
     it('should decode S3-backed HEIC person thumbnails from the local temp file through the image pipeline', async () => {
       const cleanup = vi.fn(async () => {});
       const ensureLocalFile = vi
-        .spyOn(
-          sut as unknown as {
-            ensureLocalFile: (filePath: string) => Promise<{ localPath: string; cleanup: () => Promise<void> }>;
-          },
-          'ensureLocalFile',
-        )
-        .mockResolvedValue({ localPath: '/tmp/immich-s3-person-heic.tmp', cleanup });
+        .spyOn(sut['backendMedia'], 'ensureLocalFile')
+        .mockResolvedValue({ localPath: '/tmp/immich-s3-person-heic.tmp', cleanup, [Symbol.asyncDispose]: cleanup });
       const person = PersonFactory.create();
       const data = {
         ...personThumbnailStub.newThumbnailMiddle,
@@ -2573,19 +2316,18 @@ describe(MediaService.name, () => {
 
       mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(data);
       mocks.media.generateThumbnail.mockResolvedValue();
-      mocks.media.decodeImage.mockResolvedValue({
-        data: Buffer.from(''),
-        info: { width: 2160, height: 3840 } as OutputInfo,
-      });
+      mocks.media.decodeImage.mockResolvedValue(stubBitmap({ width: 2160, height: 3840 }));
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: person.id })).resolves.toBe(JobStatus.Success);
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
 
       expect(ensureLocalFile).toHaveBeenCalledWith(data.originalPath);
       expect(mocks.media.probe).not.toHaveBeenCalled();
-      expect(mocks.media.extractFrame).not.toHaveBeenCalled();
+      expect(mocks.videoTrim.extractFrame).not.toHaveBeenCalled();
       expect(mocks.media.decodeImage).toHaveBeenCalledWith('/tmp/immich-s3-person-heic.tmp', {
-        colorspace: Colorspace.P3,
-        processInvalidImages: false,
+        profile: Colorspace.P3,
+        strict: true,
       });
       expect(cleanup).toHaveBeenCalled();
     });
@@ -2596,17 +2338,21 @@ describe(MediaService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue({ image: { extractEmbedded: true } });
       mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(personThumbnailStub.rawEmbeddedThumbnail);
       mocks.media.generateThumbnail.mockResolvedValue();
-      const data = Buffer.from('');
-      const info = { width: 2160, height: 3840 } as OutputInfo;
-      mocks.media.decodeImage.mockResolvedValue({ data, info });
+      const bitmap = stubBitmap({ width: 2160, height: 3840 });
+      mocks.media.decodeImage.mockResolvedValue(bitmap);
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: person.id })).resolves.toBe(JobStatus.Success);
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
 
-      expect(mocks.media.extract).toHaveBeenCalledWith(personThumbnailStub.rawEmbeddedThumbnail.originalPath);
+      expect(mocks.media.getEmbeddedImages).toHaveBeenCalledWith(
+        personThumbnailStub.rawEmbeddedThumbnail.originalPath,
+        expect.any(Array),
+      );
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(personThumbnailStub.rawEmbeddedThumbnail.originalPath, {
-        colorspace: Colorspace.P3,
+        profile: Colorspace.P3,
         orientation: undefined,
-        processInvalidImages: false,
+        strict: true,
       });
       expect(mocks.media.generateThumbnail).toHaveBeenCalled();
     });
@@ -2618,19 +2364,23 @@ describe(MediaService.name, () => {
       mocks.person.getDataForThumbnailGenerationJob.mockResolvedValue(personThumbnailStub.rawEmbeddedThumbnail);
       mocks.media.generateThumbnail.mockResolvedValue();
       const extracted = Buffer.from('');
-      const data = Buffer.from('');
-      const info = { width: 1000, height: 1000 } as OutputInfo;
-      mocks.media.decodeImage.mockResolvedValue({ data, info });
-      mocks.media.extract.mockResolvedValue({ buffer: extracted, format: RawExtractedFormat.Jpeg });
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 1000, height: 1000, isTransparent: false });
+      const bitmap = stubBitmap({ width: 1000, height: 1000 });
+      mocks.media.decodeImage.mockResolvedValue(bitmap);
+      mocks.media.getEmbeddedImages.mockResolvedValue([{ tag: 'JpgFromRaw', buffer: extracted }]);
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 1000, height: 1000 });
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: person.id })).resolves.toBe(JobStatus.Success);
+      await expect(
+        sut.handleGeneratePersonThumbnail({ ownerId: person.ownerId, personGroupId: person.personGroupId }),
+      ).resolves.toBe(JobStatus.Success);
 
-      expect(mocks.media.extract).toHaveBeenCalledWith(personThumbnailStub.rawEmbeddedThumbnail.originalPath);
+      expect(mocks.media.getEmbeddedImages).toHaveBeenCalledWith(
+        personThumbnailStub.rawEmbeddedThumbnail.originalPath,
+        expect.any(Array),
+      );
       expect(mocks.media.decodeImage).toHaveBeenCalledWith(personThumbnailStub.rawEmbeddedThumbnail.originalPath, {
-        colorspace: Colorspace.P3,
+        profile: Colorspace.P3,
         orientation: undefined,
-        processInvalidImages: false,
+        strict: true,
       });
       expect(mocks.media.generateThumbnail).toHaveBeenCalled();
     });
@@ -2667,11 +2417,25 @@ describe(MediaService.name, () => {
         },
       ]);
     });
+
+    it('should queue hidden assets when force is not set', async () => {
+      const asset = AssetFactory.create({ type: AssetType.Video, visibility: AssetVisibility.Hidden });
+      mocks.assetJob.streamForVideoConversion.mockReturnValue(makeStream([asset]));
+
+      await sut.handleQueueVideoConversion({});
+      expect(mocks.assetJob.streamForVideoConversion).toHaveBeenCalledWith(void 0);
+      expect(mocks.job.queueAll).toHaveBeenCalledWith([
+        {
+          name: JobName.AssetEncodeVideo,
+          data: { id: asset.id },
+        },
+      ]);
+    });
   });
 
   describe('handleVideoConversion', () => {
     let asset: ReturnType<typeof AssetFactory.create> & {
-      videoStream: VideoStreamInfo & { timeBase: number };
+      videoStream: VideoStreamInfo & { timeBase: number; timeBaseNum: number };
       audioStream: AudioStreamInfo | null;
       format: VideoFormat;
     };
@@ -2738,14 +2502,6 @@ describe(MediaService.name, () => {
     it('should skip a video without any height', async () => {
       mocks.assetJob.getForVideoConversion.mockResolvedValue({ ...asset, ...probeStub.noHeight });
       await sut.handleVideoConversion({ id: 'video-id' });
-      expect(mocks.media.transcode).not.toHaveBeenCalled();
-    });
-
-    it('should throw an error if an unknown transcode policy is configured', async () => {
-      mocks.assetJob.getForVideoConversion.mockResolvedValue({ ...asset, ...probeStub.noAudioStreams });
-      mocks.systemMetadata.get.mockResolvedValue({ ffmpeg: { transcode: 'foo' } } as never as SystemConfig);
-
-      await expect(sut.handleVideoConversion({ id: 'video-id' })).rejects.toThrowError();
       expect(mocks.media.transcode).not.toHaveBeenCalled();
     });
 
@@ -2873,6 +2629,45 @@ describe(MediaService.name, () => {
       );
     });
 
+    it('should scale horizontally when a vertical video is rotated to landscape', async () => {
+      mocks.assetJob.getForVideoConversion.mockResolvedValue({
+        ...asset,
+        ...probeStub.videoStreamRotatedHorizontal2160p,
+      });
+      mocks.systemMetadata.get.mockResolvedValue({ ffmpeg: { transcode: TranscodePolicy.Optimal } });
+      await sut.handleVideoConversion({ id: 'video-id' });
+      expect(mocks.media.transcode).toHaveBeenCalledWith(
+        '/original/path.ext',
+        expect.any(String),
+        expect.objectContaining({
+          inputOptions: expect.any(Array),
+          outputOptions: expect.arrayContaining([expect.stringMatching(/scale(_.+)?=-2:720/)]),
+          twoPass: false,
+        }),
+      );
+    });
+
+    it.each([
+      { accel: TranscodeHardwareAcceleration.Nvenc, scaling: 'scale_cuda=-2:720' },
+      { accel: TranscodeHardwareAcceleration.Qsv, scaling: 'scale_qsv=-1:720' },
+      { accel: TranscodeHardwareAcceleration.Vaapi, scaling: 'scale_vaapi=-2:720' },
+      { accel: TranscodeHardwareAcceleration.Rkmpp, scaling: 'scale_rkrga=-2:720' },
+    ])('should scale rotated video by its stored dimensions when decoding with $accel', async ({ accel, scaling }) => {
+      mocks.assetJob.getForVideoConversion.mockResolvedValue({ ...asset, ...probeStub.videoStreamVertical2160p });
+      mocks.systemMetadata.get.mockResolvedValue({
+        ffmpeg: { accel, accelDecode: true, transcode: TranscodePolicy.Optimal },
+      });
+      await sut.handleVideoConversion({ id: 'video-id' });
+      expect(mocks.media.transcode).toHaveBeenCalledWith(
+        '/original/path.ext',
+        expect.any(String),
+        expect.objectContaining({
+          inputOptions: expect.arrayContaining(['-noautorotate']),
+          outputOptions: expect.arrayContaining([expect.stringContaining(scaling)]),
+        }),
+      );
+    });
+
     it('should always scale video if height is uneven', async () => {
       mocks.assetJob.getForVideoConversion.mockResolvedValue({ ...asset, ...probeStub.videoStreamOddHeight });
       mocks.systemMetadata.get.mockResolvedValue({
@@ -2995,7 +2790,7 @@ describe(MediaService.name, () => {
         expect.any(String),
         expect.objectContaining({
           inputOptions: expect.any(Array),
-          outputOptions: expect.arrayContaining(['-c:v', 'h264', '-c:a', 'copy']),
+          outputOptions: expect.arrayContaining(['-c:v', 'libx264', '-c:a', 'copy']),
           twoPass: false,
         }),
       );
@@ -3013,14 +2808,6 @@ describe(MediaService.name, () => {
           twoPass: false,
         }),
       );
-    });
-
-    it('should throw an exception if transcode value is invalid', async () => {
-      mocks.assetJob.getForVideoConversion.mockResolvedValue({ ...asset, ...probeStub.videoStream2160p });
-      mocks.systemMetadata.get.mockResolvedValue({ ffmpeg: { transcode: 'invalid' as any } });
-
-      await expect(sut.handleVideoConversion({ id: 'video-id' })).rejects.toThrowError();
-      expect(mocks.media.transcode).not.toHaveBeenCalled();
     });
 
     it('should not transcode if transcoding is disabled', async () => {
@@ -3069,7 +2856,7 @@ describe(MediaService.name, () => {
         expect.any(String),
         expect.objectContaining({
           inputOptions: expect.any(Array),
-          outputOptions: expect.arrayContaining(['-c:v', 'h264', '-maxrate', '4500k', '-bufsize', '9000k']),
+          outputOptions: expect.arrayContaining(['-c:v', 'libx264', '-maxrate', '4500k', '-bufsize', '9000k']),
           twoPass: false,
         }),
       );
@@ -3084,7 +2871,7 @@ describe(MediaService.name, () => {
         expect.any(String),
         expect.objectContaining({
           inputOptions: expect.any(Array),
-          outputOptions: expect.arrayContaining(['-c:v', 'h264', '-maxrate', '4500k', '-bufsize', '9000k']),
+          outputOptions: expect.arrayContaining(['-c:v', 'libx264', '-maxrate', '4500k', '-bufsize', '9000k']),
           twoPass: false,
         }),
       );
@@ -3101,7 +2888,7 @@ describe(MediaService.name, () => {
           inputOptions: expect.any(Array),
           outputOptions: expect.arrayContaining([
             '-c:v',
-            'h264',
+            'libx264',
             '-b:v',
             '3104k',
             '-minrate',
@@ -3123,7 +2910,7 @@ describe(MediaService.name, () => {
         expect.any(String),
         expect.objectContaining({
           inputOptions: expect.any(Array),
-          outputOptions: expect.arrayContaining(['-c:v', 'h264', '-c:a', 'copy']),
+          outputOptions: expect.arrayContaining(['-c:v', 'libx264', '-c:a', 'copy']),
           twoPass: false,
         }),
       );
@@ -3180,7 +2967,7 @@ describe(MediaService.name, () => {
         expect.any(String),
         expect.objectContaining({
           inputOptions: expect.any(Array),
-          outputOptions: expect.arrayContaining(['-cpu-used', '2']),
+          outputOptions: expect.arrayContaining(['-c:v', 'libvpx-vp9', '-cpu-used', '2']),
           twoPass: false,
         }),
       );
@@ -3257,7 +3044,7 @@ describe(MediaService.name, () => {
           inputOptions: expect.any(Array),
           outputOptions: expect.arrayContaining([
             '-c:v',
-            'hevc',
+            'libx265',
             '-threads',
             '1',
             '-x265-params',
@@ -3299,6 +3086,8 @@ describe(MediaService.name, () => {
             'faststart',
             '-fps_mode',
             'passthrough',
+            '-enc_time_base:v',
+            'filter',
             '-map',
             '0:0',
             '-map',
@@ -3445,13 +3234,6 @@ describe(MediaService.name, () => {
       expect(mocks.media.transcode).not.toHaveBeenCalled();
     });
 
-    it('should fail if hwaccel option is invalid', async () => {
-      mocks.assetJob.getForVideoConversion.mockResolvedValue({ ...asset, ...probeStub.matroskaContainer });
-      mocks.systemMetadata.get.mockResolvedValue({ ffmpeg: { accel: 'invalid' as any } });
-      await expect(sut.handleVideoConversion({ id: 'video-id' })).rejects.toThrowError();
-      expect(mocks.media.transcode).not.toHaveBeenCalled();
-    });
-
     it('should set options for nvenc sw decode', async () => {
       mocks.assetJob.getForVideoConversion.mockResolvedValue({ ...asset, ...probeStub.matroskaContainer });
       mocks.systemMetadata.get.mockResolvedValue({
@@ -3480,6 +3262,8 @@ describe(MediaService.name, () => {
             'faststart',
             '-fps_mode',
             'passthrough',
+            '-enc_time_base:v',
+            'filter',
             '-map',
             '0:0',
             '-map',
@@ -3675,6 +3459,8 @@ describe(MediaService.name, () => {
             'faststart',
             '-fps_mode',
             'passthrough',
+            '-enc_time_base:v',
+            'filter',
             '-map',
             '0:0',
             '-map',
@@ -3688,7 +3474,7 @@ describe(MediaService.name, () => {
             '-v',
             'verbose',
             '-vf',
-            'hwupload=extra_hw_frames=64,scale_qsv=-1:720:mode=hq:format=nv12',
+            'format=nv12,hwupload=extra_hw_frames=64,scale_qsv=-1:720:mode=hq:format=nv12',
             '-preset',
             '7',
             '-global_quality:v',
@@ -3701,6 +3487,24 @@ describe(MediaService.name, () => {
             '20000k',
           ]),
           twoPass: false,
+        }),
+      );
+    });
+
+    it('should tone-map to nv12 before upload for sw decode qsv', async () => {
+      mocks.assetJob.getForVideoConversion.mockResolvedValue({ ...asset, ...probeStub.videoStreamHDR });
+      mocks.systemMetadata.get.mockResolvedValue({
+        ffmpeg: { accel: TranscodeHardwareAcceleration.Qsv, accelDecode: false },
+      });
+      await sut.handleVideoConversion({ id: 'video-id' });
+      expect(mocks.media.transcode).toHaveBeenCalledWith(
+        '/original/path.ext',
+        expect.any(String),
+        expect.objectContaining({
+          outputOptions: expect.arrayContaining([
+            '-vf',
+            'tonemapx=tonemap=hable:desat=0:p=bt709:t=bt709:m=bt709:r=pc:peak=100:format=nv12,hwupload=extra_hw_frames=64',
+          ]),
         }),
       );
     });
@@ -3927,6 +3731,8 @@ describe(MediaService.name, () => {
             'faststart',
             '-fps_mode',
             'passthrough',
+            '-enc_time_base:v',
+            'filter',
             '-map',
             '0:0',
             '-map',
@@ -3936,13 +3742,46 @@ describe(MediaService.name, () => {
             '-v',
             'verbose',
             '-vf',
-            'hwupload=extra_hw_frames=64,scale_vaapi=-2:720:mode=hq:out_range=pc:format=nv12',
+            'format=nv12,hwupload=extra_hw_frames=64,scale_vaapi=-2:720:mode=hq:format=nv12',
             '-compression_level',
             '7',
             '-rc_mode',
             '1',
           ]),
           twoPass: false,
+        }),
+      );
+    });
+
+    it('should convert to nv12 before upload for sw decode vaapi without scaling', async () => {
+      mocks.assetJob.getForVideoConversion.mockResolvedValue({ ...asset, ...probeStub.matroskaContainer });
+      mocks.systemMetadata.get.mockResolvedValue({
+        ffmpeg: { accel: TranscodeHardwareAcceleration.Vaapi, accelDecode: false, targetResolution: 'original' },
+      });
+      await sut.handleVideoConversion({ id: 'video-id' });
+      expect(mocks.media.transcode).toHaveBeenCalledWith(
+        '/original/path.ext',
+        expect.any(String),
+        expect.objectContaining({
+          outputOptions: expect.arrayContaining(['-vf', 'format=nv12,hwupload=extra_hw_frames=64']),
+        }),
+      );
+    });
+
+    it('should tone-map to nv12 before upload for sw decode vaapi', async () => {
+      mocks.assetJob.getForVideoConversion.mockResolvedValue({ ...asset, ...probeStub.videoStreamHDR });
+      mocks.systemMetadata.get.mockResolvedValue({
+        ffmpeg: { accel: TranscodeHardwareAcceleration.Vaapi, accelDecode: false },
+      });
+      await sut.handleVideoConversion({ id: 'video-id' });
+      expect(mocks.media.transcode).toHaveBeenCalledWith(
+        '/original/path.ext',
+        expect.any(String),
+        expect.objectContaining({
+          outputOptions: expect.arrayContaining([
+            '-vf',
+            'tonemapx=tonemap=hable:desat=0:p=bt709:t=bt709:m=bt709:r=pc:peak=100:format=nv12,hwupload=extra_hw_frames=64',
+          ]),
         }),
       );
     });
@@ -4075,7 +3914,7 @@ describe(MediaService.name, () => {
             '-hwaccel_device',
             '/dev/dri/renderD128',
           ]),
-          outputOptions: expect.arrayContaining([expect.stringContaining('scale_vaapi=-2:720:mode=hq:out_range=pc')]),
+          outputOptions: expect.arrayContaining([expect.stringContaining('scale_vaapi=-2:720:mode=hq')]),
           twoPass: false,
         }),
       );
@@ -4194,7 +4033,7 @@ describe(MediaService.name, () => {
         expect.any(String),
         expect.objectContaining({
           inputOptions: expect.any(Array),
-          outputOptions: expect.arrayContaining(['-c:v', 'h264']),
+          outputOptions: expect.arrayContaining(['-c:v', 'libx264']),
           twoPass: false,
         }),
       );
@@ -4213,7 +4052,7 @@ describe(MediaService.name, () => {
         expect.any(String),
         expect.objectContaining({
           inputOptions: expect.any(Array),
-          outputOptions: expect.arrayContaining(['-c:v', 'h264']),
+          outputOptions: expect.arrayContaining(['-c:v', 'libx264']),
           twoPass: false,
         }),
       );
@@ -4255,6 +4094,8 @@ describe(MediaService.name, () => {
             'faststart',
             '-fps_mode',
             'passthrough',
+            '-enc_time_base:v',
+            'filter',
             '-map',
             '0:0',
             '-map',
@@ -4457,7 +4298,7 @@ describe(MediaService.name, () => {
           inputOptions: expect.any(Array),
           outputOptions: expect.arrayContaining([
             '-c:v',
-            'h264',
+            'libx264',
             '-c:a',
             'copy',
             '-vf',
@@ -4479,7 +4320,7 @@ describe(MediaService.name, () => {
           inputOptions: expect.any(Array),
           outputOptions: expect.arrayContaining([
             '-c:v',
-            'h264',
+            'libx264',
             '-c:a',
             'copy',
             '-vf',
@@ -4499,7 +4340,7 @@ describe(MediaService.name, () => {
         expect.any(String),
         expect.objectContaining({
           inputOptions: expect.any(Array),
-          outputOptions: expect.arrayContaining(['-c:v', 'h264', '-c:a', 'copy', '-vf', 'format=yuv420p']),
+          outputOptions: expect.arrayContaining(['-c:v', 'libx264', '-c:a', 'copy', '-vf', 'format=yuv420p']),
           twoPass: false,
         }),
       );
@@ -4514,7 +4355,14 @@ describe(MediaService.name, () => {
         expect.any(String),
         expect.objectContaining({
           inputOptions: expect.any(Array),
-          outputOptions: expect.arrayContaining(['-c:v', 'h264', '-c:a', 'copy', '-vf', 'scale=-2:720,format=yuv420p']),
+          outputOptions: expect.arrayContaining([
+            '-c:v',
+            'libx264',
+            '-c:a',
+            'copy',
+            '-vf',
+            'scale=-2:720,format=yuv420p',
+          ]),
           twoPass: false,
         }),
       );
@@ -4555,46 +4403,6 @@ describe(MediaService.name, () => {
           outputOptions: expect.arrayContaining(['-c:a', 'copy']),
           twoPass: false,
         }),
-      );
-    });
-  });
-
-  describe('isSRGB', () => {
-    it('should return true for srgb colorspace', () => {
-      expect(sut.isSRGB({ colorspace: 'sRGB' } as ShallowDehydrateObject<Exif>)).toEqual(true);
-    });
-
-    it('should return true for srgb profile description', () => {
-      expect(sut.isSRGB({ profileDescription: 'sRGB v1.31' } as ShallowDehydrateObject<Exif>)).toEqual(true);
-    });
-
-    it('should return true for 8-bit image with no colorspace metadata', () => {
-      expect(sut.isSRGB({ bitsPerSample: 8 } as ShallowDehydrateObject<Exif>)).toEqual(true);
-    });
-
-    it('should return true for image with no colorspace or bit depth metadata', () => {
-      expect(sut.isSRGB({} as Exif)).toEqual(true);
-    });
-
-    it('should return false for non-srgb colorspace', () => {
-      expect(sut.isSRGB({ colorspace: 'Adobe RGB' } as ShallowDehydrateObject<Exif>)).toEqual(false);
-    });
-
-    it('should return false for non-srgb profile description', () => {
-      expect(sut.isSRGB({ profileDescription: 'sP3C' } as ShallowDehydrateObject<Exif>)).toEqual(false);
-    });
-
-    it('should return false for 16-bit image with no colorspace metadata', () => {
-      expect(sut.isSRGB({ bitsPerSample: 16 } as ShallowDehydrateObject<Exif>)).toEqual(false);
-    });
-
-    it('should return true for 16-bit image with sRGB colorspace', () => {
-      expect(sut.isSRGB({ colorspace: 'sRGB', bitsPerSample: 16 } as ShallowDehydrateObject<Exif>)).toEqual(true);
-    });
-
-    it('should return true for 16-bit image with sRGB profile', () => {
-      expect(sut.isSRGB({ profileDescription: 'sRGB', bitsPerSample: 16 } as ShallowDehydrateObject<Exif>)).toEqual(
-        true,
       );
     });
   });
@@ -5126,6 +4934,7 @@ describe(MediaService.name, () => {
         formatLongName: 'QuickTime / MOV',
         duration: 0,
         bitrate: 0,
+        isFragmented: false,
       },
     };
 
@@ -5240,20 +5049,13 @@ describe(MediaService.name, () => {
   });
 
   describe('handleGenerateThumbnails - asset type checks', () => {
-    let rawInfo: RawImageInfo;
-
     beforeEach(() => {
-      rawInfo = { width: 100, height: 100, channels: 3 };
       mocks.person.getFaces.mockResolvedValue([]);
       mocks.ocr.getByAssetId.mockResolvedValue([]);
       mocks.media.decodeImage.mockImplementation((input) =>
-        Promise.resolve(
-          typeof input === 'string'
-            ? { data: rawBuffer, info: rawInfo as OutputInfo }
-            : { data: fullsizeBuffer, info: rawInfo as OutputInfo },
-        ),
+        Promise.resolve(typeof input === 'string' ? rawBuffer : fullsizeBuffer),
       );
-      mocks.media.getImageMetadata.mockResolvedValue({ width: 100, height: 100, isTransparent: false });
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 100, height: 100 });
     });
 
     it('should skip non-image non-video assets', async () => {
@@ -5297,7 +5099,9 @@ describe(MediaService.name, () => {
         previewPath: null,
       });
 
-      await expect(sut.handleGeneratePersonThumbnail({ id: 'person-1' })).resolves.toBe(JobStatus.Failed);
+      await expect(sut.handleGeneratePersonThumbnail({ ownerId: 'owner-id', personGroupId: 'person-1' })).resolves.toBe(
+        JobStatus.Failed,
+      );
     });
   });
 
@@ -5313,46 +5117,6 @@ describe(MediaService.name, () => {
 
       expect(mocks.person.update).not.toHaveBeenCalled();
       expect(mocks.job.queueAll).toHaveBeenCalledWith([]);
-    });
-  });
-
-  // Gallery-fork: derived image presets. See specs/2026-09-22-derived-image-presets-design.md.
-  describe('handleDerivedFileCleanup', () => {
-    it('should remove every variant whose preset/width is no longer configured, batch by batch', async () => {
-      mocks.systemMetadata.get.mockResolvedValue({
-        image: { presets: { square: { aspectRatio: '1:1', widths: [1024, 320] } } },
-      });
-      mocks.asset.deleteStaleDerivedFiles
-        .mockResolvedValueOnce(['/data/thumbs/a_landscape_1600.webp', '/data/thumbs/b_landscape_1600.webp'])
-        .mockResolvedValueOnce(['/data/thumbs/c_square_768.webp'])
-        .mockResolvedValueOnce([]);
-
-      await expect(sut.handleDerivedFileCleanup()).resolves.toBe(JobStatus.Success);
-
-      expect(mocks.asset.deleteStaleDerivedFiles).toHaveBeenCalledTimes(3);
-      expect(mocks.asset.deleteStaleDerivedFiles).toHaveBeenCalledWith([
-        { preset: 'square', width: 1024 },
-        { preset: 'square', width: 320 },
-      ]);
-      expect(mocks.job.queue).toHaveBeenCalledTimes(2);
-      expect(mocks.job.queue).toHaveBeenNthCalledWith(1, {
-        name: JobName.FileDelete,
-        data: { files: ['/data/thumbs/a_landscape_1600.webp', '/data/thumbs/b_landscape_1600.webp'] },
-      });
-      expect(mocks.job.queue).toHaveBeenNthCalledWith(2, {
-        name: JobName.FileDelete,
-        data: { files: ['/data/thumbs/c_square_768.webp'] },
-      });
-    });
-
-    it('should treat an empty preset map as "everything is stale"', async () => {
-      mocks.systemMetadata.get.mockResolvedValue({});
-      mocks.asset.deleteStaleDerivedFiles.mockResolvedValueOnce([]);
-
-      await sut.handleDerivedFileCleanup();
-
-      expect(mocks.asset.deleteStaleDerivedFiles).toHaveBeenCalledWith([]);
-      expect(mocks.job.queue).not.toHaveBeenCalled();
     });
   });
 });

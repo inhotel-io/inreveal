@@ -1,32 +1,33 @@
 /**
- * Fix A — Timeline bucket explicit-`visibility` bypass (content leak regression lock).
- *
- * The leak: `getTimeBuckets` / `getTimeBucket` / `getTimeBucketCovers` gate visibility
- * through `withDefaultVisibility` ONLY when `options.visibility === undefined`. When the
- * caller passes an explicit `visibility` (e.g. `visibility=HIDDEN` or `visibility=LOCKED`),
- * the top-level filter becomes `asset.visibility = <requested>` and the space-membership
- * branches (`spaceId`, `timelineSpaceIds`, `spacePersonIds`) carry NO independent visibility
- * gate — so `visibility=HIDDEN AND spaceReachable` surfaces OTHER members' Hidden/Locked
- * in-space assets (id + thumbhash + EXIF/GPS).
- *
- * The fix mirrors `searchAssetBuilder`: every space branch ANDs an independent
- * `eb.or([ ownerId ∈ userIds, spaceVisibilityGate(eb) ])` so an explicit `visibility=HIDDEN`
- * can only surface the CALLER'S OWN hidden rows, never other members'.
- *
- * These tests exercise the repository directly (bypassing the service-level guards) because
- * the leak is in the repository query itself — the primary defense must hold there.
- */
+Fix A — Timeline bucket explicit-`visibility` bypass (content leak regression lock).
+
+The leak: `getTimeBuckets` / `getTimeBucket` / `getTimeBucketCovers` gate visibility
+through `withDefaultVisibility` ONLY when `options.visibility === undefined`. When the
+caller passes an explicit `visibility` (e.g. `visibility=HIDDEN` or `visibility=LOCKED`),
+the top-level filter becomes `asset.visibility = <requested>` and the space-membership
+branches (`spaceId`, `timelineSpaceIds`, `spacePersonIds`) carry NO independent visibility
+gate — so `visibility=HIDDEN AND spaceReachable` surfaces OTHER members' Hidden/Locked
+in-space assets (id + thumbhash + EXIF/GPS).
+
+The fix mirrors `searchAssetBuilder`: every space branch ANDs an independent
+`eb.or([ ownerId ∈ userIds, spaceVisibilityGate(eb) ])` so an explicit `visibility=HIDDEN`
+can only surface the CALLER'S OWN hidden rows, never other members'.
+
+These tests exercise the repository directly (bypassing the service-level guards) because
+the leak is in the repository query itself — the primary defense must hold there.
+*/
 
 import { Kysely } from 'kysely';
-import { AssetVisibility, TimeBucketSize } from 'src/enum';
-import { AssetRepository, TimeBucketOptions } from 'src/repositories/asset.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { DB } from 'src/schema';
-import { BaseService } from 'src/services/base.service';
-import { newMediumService } from 'test/medium.factory';
-import { newEmbedding } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
+import { AssetVisibility, TimeBucketSize } from 'src/enum.js';
+import { GalleryAssetRepository } from 'src/gallery/repositories/gallery-asset.repository.js';
+import { AssetRepository, TimeBucketOptions } from 'src/repositories/asset.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { DB } from 'src/schema/index.js';
+import { BaseService } from 'src/services/base.service.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { factory, newEmbedding } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
@@ -39,6 +40,7 @@ const setup = () => {
   return {
     ctx,
     assetRepo: ctx.get(AssetRepository),
+    galleryAssetRepo: ctx.get(GalleryAssetRepository),
     spaceRepo: ctx.get(SharedSpaceRepository),
   };
 };
@@ -71,11 +73,12 @@ const makeBucketAsset = async (
   return asset.id;
 };
 
-const countBuckets = (buckets: Array<{ count: number }>) => buckets.reduce((sum, b) => sum + Number(b.count), 0);
+const countBuckets = (buckets: Array<{ count: number }>) => buckets.reduce((sum, b) => sum + b.count, 0);
 
 // getTimeBucket returns a pre-jsonified `{ assets: string }` — parse the id array out of it.
 const bucketAssetIds = async (
   assetRepo: AssetRepository,
+  // eslint-disable-next-line unicorn/no-unnecessary-parameters
   timeBucket: string,
   options: TimeBucketOptions,
   authUserId: string,
@@ -122,7 +125,7 @@ const seedSpacePerson = async (
 
 describe('timeline bucket explicit-visibility — spaceId browse (no userIds)', () => {
   it("visibility=HIDDEN does NOT surface another member's Hidden in-space assets (direct/library/album)", async () => {
-    const { assetRepo, spaceRepo, ctx } = setup();
+    const { assetRepo, galleryAssetRepo, spaceRepo, ctx } = setup();
     const { user: owner } = await ctx.newUser();
     const { user: viewer } = await ctx.newUser();
     const { space } = await ctx.newSharedSpace({ createdById: owner.id });
@@ -151,7 +154,7 @@ describe('timeline bucket explicit-visibility — spaceId browse (no userIds)', 
     };
 
     // getTimeBuckets — count must be 0 (no other-member Hidden leaks)
-    expect(countBuckets(await assetRepo.getTimeBuckets(opts))).toBe(0);
+    expect(countBuckets(await assetRepo.getTimeBuckets(opts, factory.auth()))).toBe(0);
 
     // getTimeBucket — none of the ids present
     const ids = await bucketAssetIds(assetRepo, BUCKET, opts, viewer.id);
@@ -160,7 +163,7 @@ describe('timeline bucket explicit-visibility — spaceId browse (no userIds)', 
     expect(ids.has(hiAlbum)).toBe(false);
 
     // getTimeBucketCovers — no cover produced
-    const covers = await assetRepo.getTimeBucketCovers({ ...opts, timeBuckets: [BUCKET] });
+    const covers = await galleryAssetRepo.getTimeBucketCovers({ ...opts, timeBuckets: [BUCKET] });
     const coverIds = new Set(covers.map((c) => c.representativeAssetId));
     expect(coverIds.has(hiDirect)).toBe(false);
     expect(coverIds.has(hiLib)).toBe(false);
@@ -181,7 +184,7 @@ describe('timeline bucket explicit-visibility — spaceId browse (no userIds)', 
       visibility: AssetVisibility.Locked,
       bucketSize: TimeBucketSize.Year,
     };
-    expect(countBuckets(await assetRepo.getTimeBuckets(opts))).toBe(0);
+    expect(countBuckets(await assetRepo.getTimeBuckets(opts, factory.auth()))).toBe(0);
   });
 
   it('regression: visibility=Timeline space assets are STILL present (no over-block)', async () => {
@@ -198,7 +201,7 @@ describe('timeline bucket explicit-visibility — spaceId browse (no userIds)', 
       visibility: AssetVisibility.Timeline,
       bucketSize: TimeBucketSize.Year,
     };
-    expect(countBuckets(await assetRepo.getTimeBuckets(opts))).toBe(1);
+    expect(countBuckets(await assetRepo.getTimeBuckets(opts, factory.auth()))).toBe(1);
     const ids = await bucketAssetIds(assetRepo, BUCKET, opts, owner.id);
     expect(ids.has(tl)).toBe(true);
   });
@@ -210,7 +213,7 @@ describe('timeline bucket explicit-visibility — spaceId browse (no userIds)', 
 
 describe('timeline bucket explicit-visibility — withSharedSpaces (timelineSpaceIds)', () => {
   it("visibility=HIDDEN does NOT surface another member's Hidden in-space asset", async () => {
-    const { assetRepo, spaceRepo, ctx } = setup();
+    const { assetRepo, galleryAssetRepo, spaceRepo, ctx } = setup();
     const { user: owner } = await ctx.newUser();
     const { user: viewer } = await ctx.newUser();
     const { space } = await ctx.newSharedSpace({ createdById: owner.id });
@@ -233,13 +236,13 @@ describe('timeline bucket explicit-visibility — withSharedSpaces (timelineSpac
       bucketSize: TimeBucketSize.Year,
     };
 
-    expect(countBuckets(await assetRepo.getTimeBuckets(opts))).toBe(0);
+    expect(countBuckets(await assetRepo.getTimeBuckets(opts, factory.auth()))).toBe(0);
 
     const ids = await bucketAssetIds(assetRepo, BUCKET, opts, viewer.id);
     expect(ids.has(hiDirect)).toBe(false);
     expect(ids.has(hiAlbum)).toBe(false);
 
-    const covers = await assetRepo.getTimeBucketCovers({ ...opts, timeBuckets: [BUCKET] });
+    const covers = await galleryAssetRepo.getTimeBucketCovers({ ...opts, timeBuckets: [BUCKET] });
     const coverIds = new Set(covers.map((c) => c.representativeAssetId));
     expect(coverIds.has(hiDirect)).toBe(false);
     expect(coverIds.has(hiAlbum)).toBe(false);
@@ -261,7 +264,7 @@ describe('timeline bucket explicit-visibility — withSharedSpaces (timelineSpac
       visibility: AssetVisibility.Hidden,
       bucketSize: TimeBucketSize.Year,
     };
-    expect(countBuckets(await assetRepo.getTimeBuckets(opts))).toBe(1);
+    expect(countBuckets(await assetRepo.getTimeBuckets(opts, factory.auth()))).toBe(1);
     const ids = await bucketAssetIds(assetRepo, BUCKET, opts, owner.id);
     expect(ids.has(ownHidden)).toBe(true);
   });
@@ -316,7 +319,7 @@ describe('timeline bucket explicit-visibility — spacePersonIds path', () => {
       bucketSize: TimeBucketSize.Year,
     };
 
-    expect(countBuckets(await assetRepo.getTimeBuckets(opts))).toBe(0);
+    expect(countBuckets(await assetRepo.getTimeBuckets(opts, factory.auth()))).toBe(0);
     const ids = await bucketAssetIds(assetRepo, BUCKET, opts, viewer.id);
     expect(ids.has(hiAsset)).toBe(false);
   });
@@ -379,7 +382,7 @@ describe('timeline bucket explicit-visibility — albumId arm', () => {
       bucketSize: TimeBucketSize.Year,
     };
 
-    expect(countBuckets(await assetRepo.getTimeBuckets(opts))).toBe(0);
+    expect(countBuckets(await assetRepo.getTimeBuckets(opts, factory.auth()))).toBe(0);
 
     const asViewer = await bucketAssetIds(assetRepo, BUCKET, opts, s.viewer.id);
     expect(asViewer.has(s.hidden)).toBe(false);
@@ -399,7 +402,7 @@ describe('timeline bucket explicit-visibility — albumId arm', () => {
       bucketSize: TimeBucketSize.Year,
     };
 
-    expect(countBuckets(await assetRepo.getTimeBuckets(opts))).toBe(0);
+    expect(countBuckets(await assetRepo.getTimeBuckets(opts, factory.auth()))).toBe(0);
     const ids = await bucketAssetIds(assetRepo, BUCKET, opts, s.viewer.id);
     expect(ids.has(s.locked)).toBe(false);
   });
@@ -430,5 +433,57 @@ describe('timeline bucket explicit-visibility — albumId arm', () => {
 
     const ids = await bucketAssetIds(assetRepo, BUCKET, opts, s.viewer.id);
     expect(ids.has(s.archive)).toBe(true);
+  });
+});
+
+/**
+immich-30739 widened the person-scoped timeline so a viewer also sees the person's faces on assets
+shared with them through an album. The fork carried the branch but tested `options.personId`,
+which timeline.service normalises away into `personIds` before options reach the repository — so
+the branch was unreachable and the feature silently did nothing.
+
+The second half was an asymmetry: getTimeBuckets passed the viewer, getTimeBucket did not, so the
+scrubber counts and the bucket contents were computed under different rules. The file's own
+comment promises they cannot drift.
+*/
+const seedAlbumSharedPerson = async () => {
+  const { ctx, assetRepo } = setup();
+  const { user: owner } = await ctx.newUser();
+  const { user: viewer } = await ctx.newUser();
+
+  const sharedAssetId = await makeBucketAsset(ctx, owner.id, AssetVisibility.Timeline);
+  const { result: person } = await ctx.newPerson({ ownerId: owner.id, name: 'Album Person' });
+  await ctx.newAssetFace({ assetId: sharedAssetId, personGroupId: person.personGroupId });
+
+  const { album } = await ctx.newAlbum({ ownerId: owner.id }, [sharedAssetId]);
+  await ctx.newAlbumUser({ albumId: album.id, userId: viewer.id });
+
+  const options: TimeBucketOptions = {
+    personIds: [person.personGroupId],
+    userIds: [viewer.id],
+    bucketSize: TimeBucketSize.Year,
+  };
+  return { ctx, assetRepo, viewer, sharedAssetId, options };
+};
+
+describe('person-scoped timeline — album-shared widening', () => {
+  it('returns an album-shared asset in the bucket for a person-scoped timeline', async () => {
+    const { assetRepo, viewer, sharedAssetId, options } = await seedAlbumSharedPerson();
+
+    const ids = await bucketAssetIds(assetRepo, BUCKET, options, viewer.id);
+
+    expect(ids.has(sharedAssetId)).toBe(true);
+  });
+
+  it('counts the same asset in the scrubber, so buckets and contents agree', async () => {
+    const { assetRepo, viewer, sharedAssetId, options } = await seedAlbumSharedPerson();
+
+    const auth = { user: { id: viewer.id } } as any;
+    const buckets = await assetRepo.getTimeBuckets(options, auth);
+    const contents = await bucketAssetIds(assetRepo, BUCKET, options, viewer.id);
+
+    // The asymmetry this locks: a scrubber count with nothing behind it renders an empty bucket.
+    expect(countBuckets(buckets)).toBe(contents.size);
+    expect(contents.has(sharedAssetId)).toBe(true);
   });
 });

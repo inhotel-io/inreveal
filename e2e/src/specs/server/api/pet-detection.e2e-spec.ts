@@ -1,10 +1,18 @@
-import { LoginResponseDto, QueueCommand, mergePerson, updateConfig } from '@immich/sdk';
-import { errorDto } from 'src/responses';
-import { app, asBearerAuth, utils } from 'src/utils';
+import {
+  LoginResponseDto,
+  QueueCommand,
+  QueueName,
+  getQueuesLegacy,
+  mergePersonLegacy,
+  updateConfig,
+} from '@immich/sdk';
+import { errorDto } from 'src/responses.js';
+import { app, asBearerAuth, utils } from 'src/utils.js';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const getSystemConfig = (accessToken: string) => utils.getSystemConfig(accessToken);
+const getQueues = (accessToken: string) => getQueuesLegacy({ headers: asBearerAuth(accessToken) });
 
 describe('/pet-detection', () => {
   let admin: LoginResponseDto;
@@ -37,20 +45,28 @@ describe('/pet-detection', () => {
   });
 
   describe('Config Management', () => {
-    it('should have pet detection disabled by default with yolo11s and 0.6 minScore', async () => {
+    it('should have pet detection disabled by default with rfdetr-nano and 0.3 minScore', async () => {
       const config = await getSystemConfig(admin.accessToken);
 
       expect(config.machineLearning.petDetection).toEqual({
         enabled: false,
-        modelName: 'yolo11s',
-        minScore: 0.6,
+        modelName: 'rfdetr-nano',
+        minScore: 0.3,
+        video: {
+          enabled: false,
+          sampleInterval: 2,
+          sceneDetection: true,
+          maxFrames: 900,
+          maxDistance: 0.55,
+          minSightings: 2,
+        },
       });
     });
 
     it('should enable pet detection', async () => {
       const config = await getSystemConfig(admin.accessToken);
       config.machineLearning.petDetection.enabled = true;
-      const updated = await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
+      const updated = await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
 
       expect(updated.machineLearning.petDetection.enabled).toBe(true);
 
@@ -58,28 +74,28 @@ describe('/pet-detection', () => {
       expect(refetched.machineLearning.petDetection.enabled).toBe(true);
     });
 
-    it('should change model to yolo11n', async () => {
+    it('should change model to rfdetr-small', async () => {
       const config = await getSystemConfig(admin.accessToken);
-      config.machineLearning.petDetection.modelName = 'yolo11n';
-      await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
+      config.machineLearning.petDetection.modelName = 'rfdetr-small';
+      await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
 
       const refetched = await getSystemConfig(admin.accessToken);
-      expect(refetched.machineLearning.petDetection.modelName).toBe('yolo11n');
+      expect(refetched.machineLearning.petDetection.modelName).toBe('rfdetr-small');
     });
 
-    it('should change model to yolo11m', async () => {
+    it('should migrate a persisted legacy model to rfdetr-nano', async () => {
       const config = await getSystemConfig(admin.accessToken);
       config.machineLearning.petDetection.modelName = 'yolo11m';
-      await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
+      await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
 
       const refetched = await getSystemConfig(admin.accessToken);
-      expect(refetched.machineLearning.petDetection.modelName).toBe('yolo11m');
+      expect(refetched.machineLearning.petDetection.modelName).toBe('rfdetr-nano');
     });
 
     it('should change minScore to 0.3', async () => {
       const config = await getSystemConfig(admin.accessToken);
       config.machineLearning.petDetection.minScore = 0.3;
-      await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
+      await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
 
       const refetched = await getSystemConfig(admin.accessToken);
       expect(refetched.machineLearning.petDetection.minScore).toBe(0.3);
@@ -151,8 +167,152 @@ describe('/pet-detection', () => {
       const config = await getSystemConfig(admin.accessToken);
       expect(config.machineLearning.petDetection).toEqual({
         enabled: false,
-        modelName: 'yolo11s',
-        minScore: 0.6,
+        modelName: 'rfdetr-nano',
+        minScore: 0.3,
+        video: {
+          enabled: false,
+          sampleInterval: 2,
+          sceneDetection: true,
+          maxFrames: 900,
+          maxDistance: 0.55,
+          minSightings: 2,
+        },
+      });
+    });
+  });
+
+  describe('Pet Recognition Config Management', () => {
+    it('should have pet recognition disabled by default with pet-recognition-base, 0.55 maxDistance and 1 minFaces', async () => {
+      const config = await getSystemConfig(admin.accessToken);
+
+      expect(config.machineLearning.petRecognition).toEqual({
+        enabled: false,
+        modelName: 'pet-recognition-base',
+        maxDistance: 0.55,
+        minFaces: 1,
+      });
+    });
+
+    it('should enable pet recognition and round-trip the change', async () => {
+      const config = await getSystemConfig(admin.accessToken);
+      config.machineLearning.petRecognition.enabled = true;
+      const updated = await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
+
+      expect(updated.machineLearning.petRecognition.enabled).toBe(true);
+
+      const refetched = await getSystemConfig(admin.accessToken);
+      expect(refetched.machineLearning.petRecognition.enabled).toBe(true);
+
+      await utils.resetAdminConfig(admin.accessToken);
+    });
+
+    it('should reject maxDistance below 0.1', async () => {
+      const config = await getSystemConfig(admin.accessToken);
+      config.machineLearning.petRecognition.maxDistance = 0.05;
+
+      const { status, body } = await request(app)
+        .put('/system-config')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send(config);
+
+      expect(status).toBe(400);
+      expect(body).toEqual(
+        errorDto.validationError([
+          {
+            path: ['machineLearning', 'petRecognition', 'maxDistance'],
+            message: 'Too small: expected number to be >=0.1',
+          },
+        ]),
+      );
+    });
+
+    it('should reject maxDistance above 2', async () => {
+      const config = await getSystemConfig(admin.accessToken);
+      config.machineLearning.petRecognition.maxDistance = 2.5;
+
+      const { status, body } = await request(app)
+        .put('/system-config')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send(config);
+
+      expect(status).toBe(400);
+      expect(body).toEqual(
+        errorDto.validationError([
+          {
+            path: ['machineLearning', 'petRecognition', 'maxDistance'],
+            message: 'Too big: expected number to be <=2',
+          },
+        ]),
+      );
+    });
+
+    it('should reject minFaces below 1', async () => {
+      const config = await getSystemConfig(admin.accessToken);
+      config.machineLearning.petRecognition.minFaces = 0;
+
+      const { status, body } = await request(app)
+        .put('/system-config')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send(config);
+
+      expect(status).toBe(400);
+      expect(body).toEqual(
+        errorDto.validationError([
+          {
+            path: ['machineLearning', 'petRecognition', 'minFaces'],
+            message: 'Too small: expected number to be >=1',
+          },
+        ]),
+      );
+    });
+
+    it('should reject minFaces above 1000', async () => {
+      // searchPets rejects a numResults outside 1..1000 at query time, so an unbounded minFaces
+      // would be accepted here and then throw on every recognition job instead.
+      const config = await getSystemConfig(admin.accessToken);
+      config.machineLearning.petRecognition.minFaces = 1001;
+
+      const { status, body } = await request(app)
+        .put('/system-config')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send(config);
+
+      expect(status).toBe(400);
+      expect(body).toEqual(
+        errorDto.validationError([
+          {
+            path: ['machineLearning', 'petRecognition', 'minFaces'],
+            message: 'Too big: expected number to be <=1000',
+          },
+        ]),
+      );
+    });
+
+    // The whitelist lives in PetRecognitionService.onConfigValidate, not in the zod schema, so it
+    // surfaces as a plain BadRequest rather than a validation error. Unit-tested already; this pins
+    // that it actually reaches the HTTP layer.
+    it('should reject an unknown pet recognition model over HTTP', async () => {
+      const config = await getSystemConfig(admin.accessToken);
+      config.machineLearning.petRecognition.modelName = 'pet-recognition-enormous';
+
+      const { status, body } = await request(app)
+        .put('/system-config')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send(config);
+
+      expect(status).toBe(400);
+      expect(body.message).toContain('Unknown pet recognition model: pet-recognition-enormous');
+    });
+
+    it('should reset to defaults', async () => {
+      await utils.resetAdminConfig(admin.accessToken);
+
+      const config = await getSystemConfig(admin.accessToken);
+      expect(config.machineLearning.petRecognition).toEqual({
+        enabled: false,
+        modelName: 'pet-recognition-base',
+        maxDistance: 0.55,
+        minFaces: 1,
       });
     });
   });
@@ -168,8 +328,7 @@ describe('/pet-detection', () => {
     it('should accept start command on petDetection queue', async () => {
       const config = await getSystemConfig(admin.accessToken);
       config.machineLearning.petDetection.enabled = true;
-      config.machineLearning.enabled = true;
-      await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
+      await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
 
       const { status } = await request(app)
         .put('/jobs/petDetection')
@@ -210,8 +369,7 @@ describe('/pet-detection', () => {
     it('should accept force reprocessing flag', async () => {
       const config = await getSystemConfig(admin.accessToken);
       config.machineLearning.petDetection.enabled = true;
-      config.machineLearning.enabled = true;
-      await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
+      await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
 
       const { status } = await request(app)
         .put('/jobs/petDetection')
@@ -222,6 +380,56 @@ describe('/pet-detection', () => {
       await utils.waitForQueueFinish(admin.accessToken, 'petDetection');
 
       await utils.resetAdminConfig(admin.accessToken);
+    });
+  });
+
+  describe('Pet Recognition Queue Operations', () => {
+    it('should list petRecognition in queues', async () => {
+      const { status, body } = await request(app).get('/jobs').set('Authorization', `Bearer ${admin.accessToken}`);
+
+      expect(status).toBe(200);
+      expect(body).toHaveProperty('petRecognition');
+    });
+
+    it('should accept start command on petRecognition queue', async () => {
+      const config = await getSystemConfig(admin.accessToken);
+      config.machineLearning.petRecognition.enabled = true;
+      await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
+
+      const { status } = await request(app)
+        .put('/jobs/petRecognition')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ command: QueueCommand.Start, force: false });
+
+      expect(status).toBe(200);
+      await utils.waitForQueueFinish(admin.accessToken, 'petRecognition');
+
+      await utils.resetAdminConfig(admin.accessToken);
+    });
+
+    it('should pause and resume petRecognition queue', async () => {
+      const { status: pauseStatus } = await request(app)
+        .put('/jobs/petRecognition')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ command: QueueCommand.Pause, force: false });
+
+      expect(pauseStatus).toBe(200);
+
+      const { status: resumeStatus } = await request(app)
+        .put('/jobs/petRecognition')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ command: QueueCommand.Resume, force: false });
+
+      expect(resumeStatus).toBe(200);
+    });
+
+    it('should empty petRecognition queue', async () => {
+      const { status } = await request(app)
+        .put('/jobs/petRecognition')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ command: QueueCommand.Empty, force: false });
+
+      expect(status).toBe(200);
     });
   });
 
@@ -308,7 +516,7 @@ describe('/pet-detection', () => {
     });
 
     it('should link pet to asset via createFace', async () => {
-      await utils.createFace({ assetId: asset1Id, personId: petDogId });
+      await utils.createFace({ assetId: asset1Id, personGroupId: petDogId });
 
       const { body: stats } = await request(app)
         .get(`/people/${petDogId}/statistics`)
@@ -385,7 +593,7 @@ describe('/pet-detection', () => {
     });
 
     it('should return correct asset count for pet via statistics', async () => {
-      await utils.createFace({ assetId: asset2Id, personId: petCatId });
+      await utils.createFace({ assetId: asset2Id, personGroupId: petCatId });
 
       const { status, body } = await request(app)
         .get(`/people/${petCatId}/statistics`)
@@ -415,7 +623,7 @@ describe('/pet-detection', () => {
       const pet1 = await utils.createPet(admin.userId, 'bird', 'Tweety');
       const pet2 = await utils.createPet(admin.userId, 'bird', 'Birdie');
       const asset = await utils.createAsset(admin.accessToken);
-      await utils.createFace({ assetId: asset.id, personId: pet2 });
+      await utils.createFace({ assetId: asset.id, personGroupId: pet2 });
 
       const { status } = await request(app)
         .post(`/people/${pet1}/merge`)
@@ -435,7 +643,7 @@ describe('/pet-detection', () => {
       const person = await utils.createPerson(admin.accessToken, { name: 'Merge Target Person' });
       const pet = await utils.createPet(admin.userId, 'sheep');
 
-      await mergePerson(
+      await mergePersonLegacy(
         { id: person.id, mergePersonDto: { ids: [pet] } },
         { headers: asBearerAuth(admin.accessToken) },
       );
@@ -451,7 +659,7 @@ describe('/pet-detection', () => {
       const person = await utils.createPerson(admin.accessToken, { name: 'Merge Source Person' });
       const pet = await utils.createPet(admin.userId, 'zebra');
 
-      await mergePerson(
+      await mergePersonLegacy(
         { id: pet, mergePersonDto: { ids: [person.id] } },
         { headers: asBearerAuth(admin.accessToken) },
       );
@@ -475,14 +683,17 @@ describe('/pet-detection', () => {
       const asset = await utils.createAsset(admin.accessToken);
       integrationAssetId = asset.id;
 
-      integrationPetId = await utils.createPet(admin.userId, 'cat', 'Whiskers');
+      // An individual pet (a pet_search face); a species bucket is never listed.
+      ({ personGroupId: integrationPetId } = await utils.createPetWithEmbedding(
+        admin.userId,
+        'cat',
+        integrationAssetId,
+        'Whiskers',
+      ));
       const person = await utils.createPerson(admin.accessToken, { name: 'John' });
       integrationPersonId = person.id;
 
-      await Promise.all([
-        utils.createFace({ assetId: integrationAssetId, personId: integrationPetId }),
-        utils.createFace({ assetId: integrationAssetId, personId: integrationPersonId }),
-      ]);
+      await utils.createFace({ assetId: integrationAssetId, personGroupId: integrationPersonId });
     });
 
     it('should return both persons and pets in GET /people', async () => {
@@ -500,7 +711,15 @@ describe('/pet-detection', () => {
 
     it('should include pet in asset people list', async () => {
       const asset = await utils.getAssetInfo(admin.accessToken, integrationAssetId);
-      expect(asset).toBeDefined();
+
+      const petEntry = asset.people?.find((person) => person.id === integrationPetId);
+      expect(petEntry).toBeDefined();
+      expect(petEntry?.type).toBe('pet');
+      expect(petEntry?.species).toBe('cat');
+
+      const humanEntry = asset.people?.find((person) => person.id === integrationPersonId);
+      expect(humanEntry).toBeDefined();
+      expect(humanEntry?.type).toBe('person');
     });
 
     it('should handle multiple pets in same asset', async () => {
@@ -509,8 +728,8 @@ describe('/pet-detection', () => {
 
       const asset = await utils.createAsset(admin.accessToken);
       await Promise.all([
-        utils.createFace({ assetId: asset.id, personId: dogId }),
-        utils.createFace({ assetId: asset.id, personId: birdId }),
+        utils.createFace({ assetId: asset.id, personGroupId: dogId }),
+        utils.createFace({ assetId: asset.id, personGroupId: birdId }),
       ]);
 
       const [dogStats, birdStats] = await Promise.all([
@@ -546,17 +765,13 @@ describe('/pet-detection', () => {
       ]);
       await utils.connectDatabase();
 
-      user1PetId = await utils.createPet(isoUser1.userId, 'dog', 'Rover');
-      user2PetId = await utils.createPet(isoUser2.userId, 'dog', 'Spot');
-
       const [a1, a2] = await Promise.all([
         utils.createAsset(isoUser1.accessToken),
         utils.createAsset(isoUser2.accessToken),
       ]);
-      await Promise.all([
-        utils.createFace({ assetId: a1.id, personId: user1PetId }),
-        utils.createFace({ assetId: a2.id, personId: user2PetId }),
-      ]);
+      // Individual pets (a pet_search face each); a species bucket is never listed.
+      ({ personGroupId: user1PetId } = await utils.createPetWithEmbedding(isoUser1.userId, 'dog', a1.id, 'Rover'));
+      ({ personGroupId: user2PetId } = await utils.createPetWithEmbedding(isoUser2.userId, 'dog', a2.id, 'Spot'));
     });
 
     it('should not show user1 pets to user2 in GET /people', async () => {
@@ -601,6 +816,125 @@ describe('/pet-detection', () => {
       expect(pet2.species).toBe('dog');
       expect(pet1.name).toBe('Rover');
       expect(pet2.name).toBe('Spot');
+    });
+  });
+
+  // Slice 9 — the e2e stack has no ML service (no real detect->embed->cluster flow to exercise),
+  // so this covers what e2e *can* prove: the force-reset flow purges pet data and requeues
+  // detection through the real HTTP + queue + DB stack (R9.9), that the purge runs ahead of the
+  // recognition-enabled gate (R9.10), and that a non-force start still honours that gate (R9.10b).
+  describe('Force Reset & Recognition Queue Gate', () => {
+    beforeAll(async () => {
+      await utils.resetDatabase();
+      admin = await utils.adminSetup();
+      await utils.connectDatabase();
+    });
+
+    it('force-resets pet recognition: purges pet people and requeues detection under a paused petDetection queue (R9.9)', async () => {
+      const asset = await utils.createAsset(admin.accessToken);
+      const { personGroupId } = await utils.createPetWithEmbedding(admin.userId, 'dog', asset.id, 'Rex');
+
+      // Recognition's own switch is on here; the purge runs ahead of the recognition-enabled gate
+      // either way (see R9.10 below), so machine learning itself can stay off.
+      const config = await getSystemConfig(admin.accessToken);
+      config.machineLearning.petRecognition.enabled = true;
+      await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
+
+      // Pause petDetection *before* triggering the reset so the PetDetectionQueueAll{force:true}
+      // job the reset requeues is captured rather than immediately drained — a paused BullMQ
+      // queue holds newly-added jobs under `paused`, not `waiting`, so the assertion below sums
+      // both rather than asserting `waiting` alone.
+      await utils.queueCommand(admin.accessToken, QueueName.PetDetection, {
+        command: QueueCommand.Pause,
+        force: false,
+      });
+      await utils.waitForQueuePaused(admin.accessToken, 'petDetection');
+
+      const { status } = await request(app)
+        .put('/jobs/petRecognition')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ command: QueueCommand.Start, force: true });
+
+      expect(status).toBe(200);
+      await utils.waitForQueueFinish(admin.accessToken, 'petRecognition');
+
+      const { body } = await request(app)
+        .get('/people')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .query({ withHidden: true });
+      const petIds = body.people.map((p: any) => p.id);
+      expect(petIds).not.toContain(personGroupId);
+
+      const queues = await getQueues(admin.accessToken);
+      expect(queues.petDetection.jobCounts.waiting + queues.petDetection.jobCounts.paused).toBeGreaterThan(0);
+
+      // Clean up shared queue state before the next test / spec file runs (the e2e stack's
+      // BullMQ queues are a machine-wide singleton across the whole vitest run).
+      await utils.queueCommand(admin.accessToken, QueueName.PetDetection, {
+        command: QueueCommand.Resume,
+        force: false,
+      });
+      // Drain the requeued PetDetectionQueueAll{force:true} before leaving: its own purge (#718)
+      // is unconditional, so letting it land mid-way through the next test would delete that
+      // test's pets out from under it.
+      await utils.waitForQueueFinish(admin.accessToken, 'petDetection');
+      await utils.resetAdminConfig(admin.accessToken);
+    });
+
+    // The Reset dialog promises "this always deletes all named pets and their embeddings", so the
+    // purge must not sit behind the recognition-enabled gate — the same #718 ordering the sibling
+    // PetDetection queue already has. Only the non-force fan-out is gated.
+    it('force-resetting petRecognition purges pets even while recognition is disabled (R9.10)', async () => {
+      const asset = await utils.createAsset(admin.accessToken);
+      const petId = await utils.createPet(admin.userId, 'cat', 'Whiskers');
+      await utils.createFace({ assetId: asset.id, personGroupId: petId });
+
+      // Recognition (and detection) stay at their default-disabled state here.
+      const config = await getSystemConfig(admin.accessToken);
+      expect(config.machineLearning.petRecognition.enabled).toBe(false);
+
+      const { status } = await request(app)
+        .put('/jobs/petRecognition')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ command: QueueCommand.Start, force: true });
+
+      expect(status).toBe(200);
+      await utils.waitForQueueFinish(admin.accessToken, 'petRecognition');
+
+      const { status: getStatus } = await request(app)
+        .get(`/people/${petId}`)
+        .set('Authorization', `Bearer ${admin.accessToken}`);
+
+      expect(getStatus).toBe(400);
+
+      // Same reason as R9.9: the reset requeues a force detection run whose own purge would
+      // otherwise land inside the next test.
+      await utils.waitForQueueFinish(admin.accessToken, 'petDetection');
+    });
+
+    it('starting petRecognition WITHOUT force stays a no-op while recognition is disabled (R9.10b)', async () => {
+      const asset = await utils.createAsset(admin.accessToken);
+      const petId = await utils.createPet(admin.userId, 'cat', 'Mittens');
+      await utils.createFace({ assetId: asset.id, personGroupId: petId });
+
+      const config = await getSystemConfig(admin.accessToken);
+      expect(config.machineLearning.petRecognition.enabled).toBe(false);
+
+      const { status } = await request(app)
+        .put('/jobs/petRecognition')
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ command: QueueCommand.Start, force: false });
+
+      expect(status).toBe(200);
+      await utils.waitForQueueFinish(admin.accessToken, 'petRecognition');
+
+      const { status: getStatus, body } = await request(app)
+        .get(`/people/${petId}`)
+        .set('Authorization', `Bearer ${admin.accessToken}`);
+
+      expect(getStatus).toBe(200);
+      expect(body.type).toBe('pet');
+      expect(body.species).toBe('cat');
     });
   });
 });

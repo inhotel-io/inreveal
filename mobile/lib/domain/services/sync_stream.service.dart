@@ -8,15 +8,16 @@ import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/models/sync_event.model.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
+import 'package:immich_mobile/infrastructure/repositories/gallery_sync_stream.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/local_asset.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/sync_api.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/sync_migration.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/sync_stream.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/trashed_local_asset.repository.dart';
+import 'package:immich_mobile/models/server_info/server_version.model.dart';
 import 'package:immich_mobile/repositories/asset_media.repository.dart';
 import 'package:immich_mobile/repositories/permission.repository.dart';
 import 'package:immich_mobile/services/api.service.dart';
-import 'package:immich_mobile/utils/semver.dart';
 import 'package:logging/logging.dart';
 import 'package:openapi/api.dart';
 
@@ -33,10 +34,11 @@ class SyncStreamService {
 
   final SyncApiRepository _syncApiRepository;
   final SyncStreamRepository _syncStreamRepository;
-  final DriftLocalAssetRepository _localAssetRepository;
-  final DriftTrashedLocalAssetRepository _trashedLocalAssetRepository;
+  final GallerySyncStreamRepository _gallerySyncStreamRepository;
+  final LocalAssetRepository _localAssetRepository;
+  final TrashedLocalAssetRepository _trashedLocalAssetRepository;
   final AssetMediaRepository _assetMediaRepository;
-  final IPermissionRepository _permissionRepository;
+  final DevicePermissionRepository _permissionRepository;
   final SyncMigrationRepository _syncMigrationRepository;
   final ApiService _api;
   final Completer<void>? _cancellation;
@@ -44,6 +46,7 @@ class SyncStreamService {
   SyncStreamService({
     required this._syncApiRepository,
     required this._syncStreamRepository,
+    required this._gallerySyncStreamRepository,
     required this._localAssetRepository,
     required this._trashedLocalAssetRepository,
     required this._assetMediaRepository,
@@ -53,17 +56,22 @@ class SyncStreamService {
     this._cancellation,
   });
 
+  late final _galleryHandlers = gallerySyncHandlers(
+    _gallerySyncStreamRepository,
+    currentUserId: () => Store.tryGet(StoreKey.currentUser)?.id,
+  );
+
   bool get isCancelled => _cancellation?.isCompleted ?? false;
 
   Future<bool> sync() async {
     _logger.info("Remote sync request for user");
-    final serverVersion = await _api.serverInfoApi.getServerVersion();
-    if (serverVersion == null) {
+    final serverVersionDto = await _api.serverInfoApi.getServerVersion();
+    if (serverVersionDto == null) {
       _logger.severe("Cannot perform sync: unable to determine server version");
       return false;
     }
 
-    final serverSemVer = SemVer(major: serverVersion.major, minor: serverVersion.minor, patch: serverVersion.patch_);
+    final serverVersion = ServerVersion.fromDto(serverVersionDto);
 
     // Capability signal for fork-only request types: the reported version cannot carry
     // this (RC images stamp the bare base version, unbranded dev servers report the
@@ -82,7 +90,7 @@ class SyncStreamService {
     final value = Store.get(StoreKey.syncMigrationStatus, "[]");
     final migrations = (jsonDecode(value) as List).cast<String>();
     int previousLength = migrations.length;
-    await _runPreSyncTasks(migrations, serverSemVer);
+    await _runPreSyncTasks(migrations);
 
     if (migrations.length != previousLength) {
       _logger.info("Updated pre-sync migration status: $migrations");
@@ -93,7 +101,7 @@ class SyncStreamService {
     bool shouldReset = false;
     await _syncApiRepository.streamChanges(
       _handleEvents,
-      serverVersion: serverSemVer,
+      serverVersion: serverVersion,
       supportedSyncTypes: supportedSyncTypes,
       onReset: () => shouldReset = true,
       abortSignal: _cancellation?.future,
@@ -102,7 +110,7 @@ class SyncStreamService {
       _logger.info("Resetting sync state as requested by server");
       await _syncApiRepository.streamChanges(
         _handleEvents,
-        serverVersion: serverSemVer,
+        serverVersion: serverVersion,
         supportedSyncTypes: supportedSyncTypes,
         abortSignal: _cancellation?.future,
       );
@@ -119,7 +127,7 @@ class SyncStreamService {
     return true;
   }
 
-  Future<void> _runPreSyncTasks(List<String> migrations, SemVer semVer) async {
+  Future<void> _runPreSyncTasks(List<String> migrations) async {
     if (!migrations.contains(SyncMigrationTask.v20260701_ResetAlbumsV1.name)) {
       _logger.info("Running pre-sync task: v20260701_ResetAlbumsV1");
       await _syncApiRepository.deleteSyncAck([SyncEntityType.albumV1]);
@@ -137,8 +145,7 @@ class SyncStreamService {
       migrations.add(SyncMigrationTask.v20260128_ResetExifV1.name);
     }
 
-    if (!migrations.contains(SyncMigrationTask.v20260128_ResetAssetV1.name) &&
-        semVer >= const SemVer(major: 2, minor: 5, patch: 0)) {
+    if (!migrations.contains(SyncMigrationTask.v20260128_ResetAssetV1.name)) {
       _logger.info("Running pre-sync task: v20260128_ResetAssetV1");
       await _syncApiRepository.deleteSyncAck([
         SyncEntityType.assetV1,
@@ -154,8 +161,7 @@ class SyncStreamService {
       }
     }
 
-    if (!migrations.contains(SyncMigrationTask.v20260597_ResetAssetV1AssetV2.name) &&
-        semVer > const SemVer(major: 2, minor: 7, patch: 5)) {
+    if (!migrations.contains(SyncMigrationTask.v20260597_ResetAssetV1AssetV2.name)) {
       _logger.info("Running pre-sync task: v20260597_ResetAssetV1AssetV2");
       await _syncApiRepository.deleteSyncAck([SyncEntityType.assetV1, SyncEntityType.assetV2]);
       migrations.add(SyncMigrationTask.v20260597_ResetAssetV1AssetV2.name);
@@ -171,7 +177,7 @@ class SyncStreamService {
   }
 
   Future<void> _handleEvents(List<SyncEvent> events, Function() abort, Function() reset) async {
-    List<SyncEvent> items = [];
+    final List<SyncEvent> items = [];
     for (final event in events) {
       if (isCancelled) {
         _logger.warning("Sync stream cancelled");
@@ -179,7 +185,7 @@ class SyncStreamService {
         return;
       }
 
-      if (event.type != items.firstOrNull?.type) {
+      if (event.type != items.firstOrNull?.type || event.type == SyncEntityType.syncPendingResetV1) {
         await _processBatch(items);
       }
 
@@ -209,6 +215,8 @@ class SyncStreamService {
     switch (type) {
       case SyncEntityType.authUserV1:
         return _syncStreamRepository.updateAuthUsersV1(data.cast());
+      case SyncEntityType.authUserV2:
+        return _syncStreamRepository.updateAuthUsersV2(data.cast());
       case SyncEntityType.userV1:
         return _syncStreamRepository.updateUsersV1(data.cast());
       case SyncEntityType.userDeleteV1:
@@ -264,7 +272,8 @@ class SyncStreamService {
       case SyncEntityType.albumV1:
         return _syncStreamRepository.updateAlbumsV1(data.cast());
       case SyncEntityType.albumV2:
-        return _syncStreamRepository.updateAlbumsV2(data.cast());
+      case SyncEntityType.albumV3:
+        return _syncStreamRepository.updateAlbumsV3(data.cast());
       case SyncEntityType.albumDeleteV1:
         return _syncStreamRepository.deleteAlbumsV1(data.cast());
       case SyncEntityType.albumUserV1:
@@ -309,16 +318,24 @@ class SyncStreamService {
         // asset has now run, so a link whose asset arrived late can finally be written, and
         // pruning afterwards keeps the existing semantics (a link to an unreachable asset is
         // cascade-removed along with the asset).
-        await _syncStreamRepository.flushDeferredMemoryAssetsV1();
-        return _syncStreamRepository.pruneAssets();
+        await _gallerySyncStreamRepository.flushDeferredMemoryAssetsV1();
+        return _gallerySyncStreamRepository.pruneAssets();
       // Request to reset the client state. Clear everything related to remote entities
       case SyncEntityType.syncResetV1:
         return _syncStreamRepository.reset();
+      case SyncEntityType.syncPendingResetV1:
+        final requestType = data.cast<SyncPendingResetV1>().single.type;
+        return switch (requestType) {
+          SyncRequestType.assetOcrV1 => _syncStreamRepository.resetAssetOcrV1(),
+          _ => throw UnsupportedError("Cannot reset $requestType"),
+        };
       case SyncEntityType.memoryV1:
-        return _syncStreamRepository.updateMemoriesV1(data.cast());
+      case SyncEntityType.memoryV2:
+        return _syncStreamRepository.updateMemoriesV2(data.cast());
       case SyncEntityType.memoryDeleteV1:
         return _syncStreamRepository.deleteMemoriesV1(data.cast());
       case SyncEntityType.memoryToAssetV1:
+      case SyncEntityType.memoryToAssetV2:
         return _syncStreamRepository.updateMemoryAssetsV1(data.cast());
       case SyncEntityType.memoryToAssetDeleteV1:
         return _syncStreamRepository.deleteMemoryAssetsV1(data.cast());
@@ -343,93 +360,25 @@ class SyncStreamService {
       case SyncEntityType.assetFaceV1:
         return _syncStreamRepository.updateAssetFacesV1(data.cast());
       case SyncEntityType.assetFaceV2:
-        return _syncStreamRepository.updateAssetFacesV2(data.cast());
+      case SyncEntityType.assetFaceV3:
+        return _syncStreamRepository.updateAssetFacesV3(data.cast());
       case SyncEntityType.assetFaceDeleteV1:
         return _syncStreamRepository.deleteAssetFacesV1(data.cast());
       case SyncEntityType.assetOcrV1:
         return _syncStreamRepository.updateAssetOcrV1(data.cast());
       case SyncEntityType.assetOcrDeleteV1:
         return _syncStreamRepository.deleteAssetOcrV1(data.cast());
-      // --- gallery-fork: shared-space sync dispatch ---
-      case SyncEntityType.sharedSpaceV1:
-        return _syncStreamRepository.updateSharedSpacesV1(data.cast());
-      case SyncEntityType.sharedSpaceDeleteV1:
-        return _syncStreamRepository.deleteSharedSpacesV1(data.cast());
-      case SyncEntityType.sharedSpaceMemberV1:
-        return _syncStreamRepository.updateSharedSpaceMembersV1(data.cast());
-      case SyncEntityType.sharedSpaceMemberBackfillV1:
-        return _syncStreamRepository.updateSharedSpaceMembersV1(data.cast());
-      case SyncEntityType.sharedSpaceMemberDeleteV1:
-        return _syncStreamRepository.deleteSharedSpaceMembersV1(data.cast());
-      case SyncEntityType.sharedSpaceAssetCreateV1:
-      case SyncEntityType.sharedSpaceAssetUpdateV1:
-      case SyncEntityType.sharedSpaceAssetBackfillV1:
-        return _syncStreamRepository.updateSharedSpaceAssetsV1(data.cast());
-      case SyncEntityType.sharedSpaceAssetExifCreateV1:
-      case SyncEntityType.sharedSpaceAssetExifUpdateV1:
-      case SyncEntityType.sharedSpaceAssetExifBackfillV1:
-        return _syncStreamRepository.updateSharedSpaceAssetExifsV1(data.cast());
-      case SyncEntityType.sharedSpaceToAssetV1:
-      case SyncEntityType.sharedSpaceToAssetBackfillV1:
-        return _syncStreamRepository.updateSharedSpaceToAssetsV1(data.cast());
-      case SyncEntityType.sharedSpaceToAssetDeleteV1:
-        return _syncStreamRepository.deleteSharedSpaceToAssetsV1(data.cast());
-      // --- gallery-fork: library sync dispatch ---
-      case SyncEntityType.libraryV1:
-        return _syncStreamRepository.updateLibrariesV1(data.cast());
-      case SyncEntityType.libraryDeleteV1:
-        // Read the current user id at dispatch time so the repository stays
-        // free of a Store dependency — see comment on deleteLibrariesV1.
-        final currentUserId = Store.tryGet(StoreKey.currentUser)?.id;
-        if (currentUserId == null) {
-          _logger.warning('LibraryDeleteV1 received without a current user id — skipping sweep');
+      // gallery-fork: every fork entity type dispatches through the Gallery handler map. The
+      // batch is still acked afterwards, so a type in neither place loses its data until a full
+      // reset; log it loudly. The exhaustiveness test in sync_stream_service_test.dart keeps
+      // this branch unreachable for every SyncEntityType the generated client knows.
+      default:
+        final handler = _galleryHandlers[type];
+        if (handler == null) {
+          _logger.warning("No sync handler for $type, ${data.length} events skipped");
           return;
         }
-        return _syncStreamRepository.deleteLibrariesV1(data.cast(), currentUserId: currentUserId);
-      case SyncEntityType.libraryAssetCreateV1:
-      case SyncEntityType.libraryAssetBackfillV1:
-        return _syncStreamRepository.updateLibraryAssetsV1(data.cast());
-      case SyncEntityType.libraryAssetDeleteV1:
-        return _syncStreamRepository.deleteLibraryAssetsV1(data.cast());
-      case SyncEntityType.libraryAssetExifCreateV1:
-      case SyncEntityType.libraryAssetExifBackfillV1:
-        return _syncStreamRepository.updateLibraryAssetExifsV1(data.cast());
-      case SyncEntityType.sharedSpaceLibraryV1:
-      case SyncEntityType.sharedSpaceLibraryBackfillV1:
-        return _syncStreamRepository.updateSharedSpaceLibrariesV1(data.cast());
-      case SyncEntityType.sharedSpaceLibraryDeleteV1:
-        return _syncStreamRepository.deleteSharedSpaceLibrariesV1(data.cast());
-      // --- gallery-fork: SharedSpaceAlbum dispatch (Phase 2B) ---
-      case SyncEntityType.sharedSpaceAlbumV1:
-      case SyncEntityType.sharedSpaceAlbumBackfillV1:
-        return _syncStreamRepository.updateSharedSpaceAlbumsV1(data.cast());
-      case SyncEntityType.sharedSpaceAlbumDeleteV1:
-        return _syncStreamRepository.deleteSharedSpaceAlbumsV1(data.cast());
-      case SyncEntityType.sharedSpaceAlbumLinkV1:
-      case SyncEntityType.sharedSpaceAlbumLinkBackfillV1:
-        return _syncStreamRepository.updateSharedSpaceAlbumLinksV1(data.cast());
-      case SyncEntityType.sharedSpaceAlbumLinkDeleteV1:
-        return _syncStreamRepository.deleteSharedSpaceAlbumLinksV1(data.cast());
-      case SyncEntityType.sharedSpaceAlbumToAssetV1:
-      case SyncEntityType.sharedSpaceAlbumToAssetBackfillV1:
-        return _syncStreamRepository.updateSharedSpaceAlbumToAssetsV1(data.cast());
-      case SyncEntityType.sharedSpaceAlbumToAssetDeleteV1:
-        return _syncStreamRepository.deleteSharedSpaceAlbumToAssetsV1(data.cast());
-      case SyncEntityType.sharedSpaceAlbumAssetCreateV1:
-      case SyncEntityType.sharedSpaceAlbumAssetUpdateV1:
-      case SyncEntityType.sharedSpaceAlbumAssetBackfillV1:
-        return _syncStreamRepository.updateSharedSpaceAlbumAssetsV1(data.cast());
-      case SyncEntityType.sharedSpaceAlbumAssetExifCreateV1:
-      case SyncEntityType.sharedSpaceAlbumAssetExifUpdateV1:
-      case SyncEntityType.sharedSpaceAlbumAssetExifBackfillV1:
-        return _syncStreamRepository.updateSharedSpaceAlbumAssetExifsV1(data.cast());
-      // Forward-compat: openapi-generator v7.24 emits SyncEntityType as a real
-      // exhaustive Dart enum, so upstream dropped the `default:` arm here (it is
-      // now unreachable and trips `unreachable_switch_default`). The plan's
-      // Task 18 regression contract — a new server-side SyncEntityType must NOT
-      // throw and must not stall the stream — is still enforced one layer up by
-      // the null-check in sync_api.repository.dart's _kResponseMap lookup, which
-      // logs and skips unknown types at the parsing layer.
+        return handler(data);
     }
   }
 

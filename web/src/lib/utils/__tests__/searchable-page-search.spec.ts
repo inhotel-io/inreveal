@@ -1,12 +1,12 @@
-import { describe, expect, it } from 'vitest';
-import { createFilterState } from '$lib/components/filter-panel/filter-panel';
+import { createFilterState } from '#lib/components/filter-panel/filter-panel.ts';
 import {
   buildSearchablePageUrl,
   clearSearchablePageFilterParams,
   getSearchablePageBasePath,
   getSearchablePageFilterState,
   getSearchablePageState,
-} from '$lib/utils/searchable-page-search';
+} from '#lib/utils/searchable-page-search.ts';
+import { describe, expect, it } from 'vitest';
 
 describe('searchable page URL state', () => {
   it('detects photos as a searchable page', () => {
@@ -18,6 +18,13 @@ describe('searchable page URL state', () => {
       query: 'beach',
       sortOrder: 'relevance',
     });
+  });
+
+  it('a typed search replaces a search by similar photo', () => {
+    const url = new URL('https://gallery.test/photos?similar=asset-1&rating=4');
+
+    expect(getSearchablePageState(url)).toMatchObject({ query: '', similarTo: 'asset-1', sortOrder: 'relevance' });
+    expect(buildSearchablePageUrl(url, 'beach')).toBe('/photos?rating=4&q=beach');
   });
 
   it('detects spaces and space photos as searchable pages', () => {

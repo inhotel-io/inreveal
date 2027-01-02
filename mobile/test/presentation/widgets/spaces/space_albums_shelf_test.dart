@@ -3,11 +3,11 @@ import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/settings_key.dart';
 import 'package:immich_mobile/domain/models/space_album.model.dart';
 import 'package:immich_mobile/domain/services/asset.service.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:immich_mobile/pages/library/spaces/collection_sort.dart';
 import 'package:immich_mobile/presentation/widgets/images/thumbnail.widget.dart';
@@ -34,7 +34,7 @@ RemoteAsset _remoteAsset({required String id}) => RemoteAsset(
 
 /// Finds widgets whose [ValueKey<String>] starts with [prefix].
 Finder findByKeyPrefix(String prefix) => find.byWidgetPredicate(
-  (widget) => widget.key is ValueKey<String> && (widget.key as ValueKey<String>).value.startsWith(prefix),
+  (widget) => widget.key is ValueKey<String> && (widget.key! as ValueKey<String>).value.startsWith(prefix),
 );
 
 // ---------------------------------------------------------------------------
@@ -284,5 +284,68 @@ void main() {
 
     // Default is recentlyLinked desc -> the June link before the January one.
     expect(_tileOrder(tester, ['a1', 'a2']), ['a2', 'a1']);
+  });
+
+  testWidgets('tapping the header title — not just "See all" — opens the albums page', (tester) async {
+    var called = 0;
+
+    await tester.pumpConsumerWidget(
+      SpaceAlbumsShelf(spaceId: spaceId, canEdit: true, onLinkTap: () {}, onAlbumTap: (_) {}, onSeeAll: () => called++),
+      overrides: _overrides(
+        spaceId: spaceId,
+        albums: [_album(id: 'a1', name: 'Hawaii')],
+      ),
+    );
+
+    await tester.tap(find.text('Albums (1)'));
+    await tester.pumpAndSettle();
+
+    expect(called, 1);
+  });
+
+  testWidgets('the header tap target spans the full shelf width', (tester) async {
+    await tester.pumpConsumerWidget(
+      SpaceAlbumsShelf(spaceId: spaceId, canEdit: true, onLinkTap: () {}, onAlbumTap: (_) {}, onSeeAll: () {}),
+      overrides: _overrides(
+        spaceId: spaceId,
+        albums: [_album(id: 'a1', name: 'Hawaii')],
+      ),
+    );
+
+    final inkWell = tester.getSize(find.byKey(const Key('space-albums-shelf-see-all')));
+    final shelf = tester.getSize(find.byKey(const Key('space-albums-shelf')));
+
+    expect(inkWell.width, shelf.width);
+  });
+
+  testWidgets('an editor with zero albums can still reach the albums page', (tester) async {
+    var called = 0;
+
+    await tester.pumpConsumerWidget(
+      SpaceAlbumsShelf(spaceId: spaceId, canEdit: true, onLinkTap: () {}, onAlbumTap: (_) {}, onSeeAll: () => called++),
+      overrides: _overrides(spaceId: spaceId, albums: const []),
+    );
+
+    expect(find.byKey(const Key('space-albums-shelf-see-all')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('space-albums-shelf-see-all')));
+    await tester.pumpAndSettle();
+
+    expect(called, 1, reason: 'a fresh space has no other route to New album / New folder');
+  });
+
+  testWidgets('a null onSeeAll leaves the header inert', (tester) async {
+    await tester.pumpConsumerWidget(
+      SpaceAlbumsShelf(spaceId: spaceId, canEdit: true, onLinkTap: () {}, onAlbumTap: (_) {}),
+      overrides: _overrides(
+        spaceId: spaceId,
+        albums: [_album(id: 'a1', name: 'Hawaii')],
+      ),
+    );
+
+    await tester.tap(find.byKey(const Key('space-albums-shelf-see-all')));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
   });
 }

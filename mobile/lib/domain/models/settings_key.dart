@@ -40,6 +40,7 @@ enum SettingsKey<T> {
 
   // People
   peopleSortBy<PeopleSortBy>(codec: EnumCodec(PeopleSortBy.values)),
+  peopleFilterBy<PeopleFilterBy>(codec: EnumCodec(PeopleFilterBy.values, fallback: PeopleFilterBy.all)),
 
   // Spaces
   spaceAlbumsSortMode<SpaceAlbumSortMode>(
@@ -48,6 +49,9 @@ enum SettingsKey<T> {
   spaceAlbumsIsReverse<bool>(),
   spacesSortMode<SpaceSortMode>(codec: EnumCodec(SpaceSortMode.values, fallback: SpaceSortMode.recentActivity)),
   spacesIsReverse<bool>(),
+
+  // Navigation
+  navShowSpaces<bool>(),
 
   // Backup
   backupEnabled<bool>(),
@@ -61,6 +65,7 @@ enum SettingsKey<T> {
   timelineTilesPerRow<int>(),
   timelineGroupAssetsBy<GroupAssetsBy>(codec: EnumCodec(GroupAssetsBy.values)),
   timelineStorageIndicator<bool>(),
+  timelineSmoothScrubbing<bool>(),
 
   // Log
   logLevel<LogLevel>(codec: EnumCodec(LogLevel.values)),
@@ -89,6 +94,9 @@ enum SettingsKey<T> {
   slideshowDuration<int>(),
   slideshowLook<SlideshowLook>(codec: EnumCodec(SlideshowLook.values)),
   slideshowDirection<SlideshowDirection>(codec: EnumCodec(SlideshowDirection.values)),
+
+  // Server
+  supportedFileExtensions<Set<String>?>(codec: SetCodec(PrimitiveCodec.string)),
 
   // Feature message
   featureMessageSeenRelease<SemVer>(codec: SemVerCodec());

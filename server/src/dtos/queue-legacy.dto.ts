@@ -1,7 +1,7 @@
-import { createZodDto } from 'nestjs-zod';
-import { QueueResponseDto, QueueStatisticsSchema } from 'src/dtos/queue.dto';
-import { QueueName } from 'src/enum';
+import { createZodDto } from '@immich/nestjs-standard-schema/zod';
 import z from 'zod';
+import { QueueResponseDto, QueueStatisticsSchema } from 'src/dtos/queue.dto.js';
+import { QueueName } from 'src/enum.js';
 
 const QueueStatusLegacySchema = z
   .object({
@@ -17,36 +17,37 @@ const QueueResponseLegacySchema = z
   })
   .meta({ id: 'QueueResponseLegacyDto' });
 
-const QueuesResponseLegacySchema = z
-  .object({
-    [QueueName.ThumbnailGeneration]: QueueResponseLegacySchema,
-    [QueueName.MetadataExtraction]: QueueResponseLegacySchema,
-    [QueueName.VideoConversion]: QueueResponseLegacySchema,
-    [QueueName.SmartSearch]: QueueResponseLegacySchema,
-    [QueueName.StorageTemplateMigration]: QueueResponseLegacySchema,
-    [QueueName.Migration]: QueueResponseLegacySchema,
-    [QueueName.BackgroundTask]: QueueResponseLegacySchema,
-    [QueueName.PeopleBackfill]: QueueResponseLegacySchema,
-    [QueueName.Search]: QueueResponseLegacySchema,
-    [QueueName.DuplicateDetection]: QueueResponseLegacySchema,
-    [QueueName.FaceDetection]: QueueResponseLegacySchema,
-    [QueueName.FacialRecognition]: QueueResponseLegacySchema,
-    [QueueName.Sidecar]: QueueResponseLegacySchema,
-    [QueueName.Library]: QueueResponseLegacySchema,
-    [QueueName.Notification]: QueueResponseLegacySchema,
-    [QueueName.BackupDatabase]: QueueResponseLegacySchema,
-    [QueueName.Ocr]: QueueResponseLegacySchema,
-    [QueueName.PetDetection]: QueueResponseLegacySchema,
-    [QueueName.Workflow]: QueueResponseLegacySchema,
-    [QueueName.Editor]: QueueResponseLegacySchema,
-    [QueueName.IntegrityCheck]: QueueResponseLegacySchema,
-    [QueueName.StorageBackendMigration]: QueueResponseLegacySchema,
-    [QueueName.Classification]: QueueResponseLegacySchema,
-  })
-  .meta({ id: 'QueuesResponseLegacyDto' });
-
 export class QueueResponseLegacyDto extends createZodDto(QueueResponseLegacySchema) {}
-export class QueuesResponseLegacyDto extends createZodDto(QueuesResponseLegacySchema) {}
+
+export class QueuesResponseLegacyDto extends createZodDto({
+  [QueueName.ThumbnailGeneration]: QueueResponseLegacySchema,
+  [QueueName.MetadataExtraction]: QueueResponseLegacySchema,
+  [QueueName.VideoConversion]: QueueResponseLegacySchema,
+  [QueueName.SmartSearch]: QueueResponseLegacySchema,
+  [QueueName.StorageTemplateMigration]: QueueResponseLegacySchema,
+  [QueueName.Migration]: QueueResponseLegacySchema,
+  [QueueName.BackgroundTask]: QueueResponseLegacySchema,
+  [QueueName.PeopleBackfill]: QueueResponseLegacySchema,
+  [QueueName.Search]: QueueResponseLegacySchema,
+  [QueueName.DuplicateDetection]: QueueResponseLegacySchema,
+  [QueueName.FaceDetection]: QueueResponseLegacySchema,
+  [QueueName.FacialRecognition]: QueueResponseLegacySchema,
+  [QueueName.Sidecar]: QueueResponseLegacySchema,
+  [QueueName.Library]: QueueResponseLegacySchema,
+  [QueueName.Notification]: QueueResponseLegacySchema,
+  [QueueName.BackupDatabase]: QueueResponseLegacySchema,
+  [QueueName.Ocr]: QueueResponseLegacySchema,
+  [QueueName.PetDetection]: QueueResponseLegacySchema,
+  [QueueName.PetRecognition]: QueueResponseLegacySchema,
+  [QueueName.Workflow]: QueueResponseLegacySchema,
+  [QueueName.Editor]: QueueResponseLegacySchema,
+  [QueueName.IntegrityCheck]: QueueResponseLegacySchema,
+  [QueueName.StorageBackendMigration]: QueueResponseLegacySchema,
+  [QueueName.Classification]: QueueResponseLegacySchema,
+  [QueueName.QualityAnalysis]: QueueResponseLegacySchema,
+  [QueueName.SpatialScene]: QueueResponseLegacySchema,
+  [QueueName.PersonCover]: QueueResponseLegacySchema,
+}) {}
 
 export const mapQueueLegacy = (response: QueueResponseDto): QueueResponseLegacyDto => {
   return {

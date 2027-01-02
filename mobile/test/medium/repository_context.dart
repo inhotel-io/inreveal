@@ -1,34 +1,39 @@
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
+import 'package:immich_mobile/data/db/main/table/local/album.drift.dart';
+import 'package:immich_mobile/data/db/main/table/local/album_asset.drift.dart';
+import 'package:immich_mobile/data/db/main/table/local/asset.drift.dart';
+import 'package:immich_mobile/data/db/main/table/local/trashed_asset.dart';
+import 'package:immich_mobile/data/db/main/table/local/trashed_asset.drift.dart';
+import 'package:immich_mobile/data/db/main/table/memory/asset.drift.dart';
+import 'package:immich_mobile/data/db/main/table/memory/memory.drift.dart';
+import 'package:immich_mobile/data/db/main/table/people/asset_face.drift.dart';
+import 'package:immich_mobile/data/db/main/table/people/person.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/album.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/album_asset.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/album_user.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/asset.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/cloud_id.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/library.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_album.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_album_asset.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_album_folder.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_album_link.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_asset.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_library.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_member.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/stack.drift.dart';
+import 'package:immich_mobile/data/db/main/table/user/auth_user.drift.dart';
+import 'package:immich_mobile/data/db/main/table/user/partner.drift.dart';
+import 'package:immich_mobile/data/db/main/table/user/user.drift.dart';
 import 'package:immich_mobile/domain/models/album/album.model.dart';
 import 'package:immich_mobile/domain/models/album/local_album.model.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/memory.model.dart';
 import 'package:immich_mobile/domain/models/user.model.dart';
-import 'package:immich_mobile/infrastructure/entities/asset_face.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/local_album.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/local_album_asset.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/local_asset.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/memory.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/memory_asset.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/partner.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/person.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/remote_album.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/remote_album_asset.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/remote_album_user.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/remote_asset.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/remote_asset_cloud_id.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/library.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space_album.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space_album_asset.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space_album_link.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space_asset.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space_library.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space_member.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/stack.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/user.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
+import 'package:immich_mobile/utils/datetime_helpers.dart';
 import 'package:immich_mobile/utils/option.dart';
 import 'package:uuid/uuid.dart';
 
@@ -81,6 +86,22 @@ class MediumRepositoryContext {
         );
   }
 
+  /// Seeds a user into `authUserEntity` as the currently authenticated user
+  Future<AuthUserEntityData> newAuthUser({String? id, String? email, bool? isAdmin, AvatarColor? avatarColor}) async {
+    id ??= TestUtils.uuid();
+    return db
+        .into(db.authUserEntity)
+        .insertReturning(
+          AuthUserEntityCompanion(
+            id: .new(id),
+            email: .new(email ?? '$id@test.com'),
+            name: .new('user_$id'),
+            isAdmin: .new(isAdmin ?? false),
+            avatarColor: .new(avatarColor ?? TestUtils.randElement(AvatarColor.values)),
+          ),
+        );
+  }
+
   Future<void> newPartner({required String sharedById, required String sharedWithId, bool? inTimeline}) {
     return db
         .into(db.partnerEntity)
@@ -111,13 +132,13 @@ class MediumRepositoryContext {
     String? stackId,
     String? thumbHash,
     String? libraryId,
-    // Defaults to createdAt.toLocal() (the pre-existing behaviour). Pass
-    // Value(null) explicitly to simulate an asset synced with no
-    // localDateTime — remote_asset.localDateTime is nullable (S13).
-    Value<DateTime?> localDateTime = const Value.absent(),
+    DateTime? localDateTime,
+    // gallery-fork: simulate an asset synced with no localDateTime — remote_asset.localDateTime is nullable (S13).
+    bool withoutLocalDateTime = false,
   }) async {
     id ??= TestUtils.uuid();
     createdAt ??= TestUtils.date();
+    final date = localDateTime ?? createdAt.toLocal();
     return db
         .into(db.remoteAssetEntity)
         .insertReturning(
@@ -138,7 +159,8 @@ class MediumRepositoryContext {
             isEdited: .new(isEdited ?? false),
             livePhotoVideoId: .new(livePhotoVideoId),
             stackId: .new(stackId),
-            localDateTime: localDateTime.present ? localDateTime : Value(createdAt.toLocal()),
+            localDateTime: withoutLocalDateTime ? const Value(null) : .new(date),
+            groupDate: .new(timelineGroupDate(date)),
             thumbHash: .new(TestUtils.uuid(thumbHash)),
             libraryId: .new(TestUtils.uuid(libraryId)),
           ),
@@ -176,6 +198,7 @@ class MediumRepositoryContext {
     DateTime? updatedAt,
     String? description,
     bool? isActivityEnabled,
+    bool? isPinned,
     AlbumAssetOrder? order,
     String? thumbnailAssetId,
   }) async {
@@ -190,6 +213,7 @@ class MediumRepositoryContext {
             updatedAt: .new(TestUtils.date(updatedAt)),
             description: .new(description ?? 'Description for album $id'),
             isActivityEnabled: .new(isActivityEnabled ?? false),
+            isPinned: .new(isPinned ?? false),
             order: .new(order ?? .asc),
             thumbnailAssetId: .new(thumbnailAssetId),
           ),
@@ -261,10 +285,12 @@ class MediumRepositoryContext {
     String? name,
     String? checksum,
     Option<String>? checksumOption,
+    String? previousChecksum,
     DateTime? createdAt,
     AssetType? type,
     bool? isFavorite,
     String? iCloudId,
+    Option<String>? iCloudIdOption,
     DateTime? adjustmentTime,
     Option<DateTime>? adjustmentTimeOption,
     double? latitude,
@@ -274,8 +300,10 @@ class MediumRepositoryContext {
     int? durationMs,
     int? orientation,
     DateTime? updatedAt,
+    bool? unsupported,
   }) async {
     id ??= TestUtils.uuid();
+    createdAt ??= TestUtils.date();
     return db
         .into(db.localAssetEntity)
         .insertReturning(
@@ -288,13 +316,45 @@ class MediumRepositoryContext {
             orientation: .new(orientation ?? 0),
             updatedAt: .new(TestUtils.date(updatedAt)),
             checksum: _resolveUndefined(checksum, checksumOption, const Uuid().v4()),
-            createdAt: .new(TestUtils.date(createdAt)),
+            previousChecksum: .new(previousChecksum),
+            createdAt: .new(createdAt),
+            groupDate: .new(timelineGroupDate(createdAt.toLocal())),
             type: .new(type ?? .image),
             isFavorite: .new(isFavorite ?? false),
-            iCloudId: .new(TestUtils.uuid(iCloudId)),
+            iCloudId: _resolveUndefined(iCloudId, iCloudIdOption, TestUtils.uuid()),
             adjustmentTime: _resolveUndefined(adjustmentTime, adjustmentTimeOption, DateTime.now()),
             latitude: .new(latitude ?? TestUtils.randDouble(-90, 90)),
             longitude: .new(longitude ?? TestUtils.randDouble(-180, 180)),
+            unsupported: .new(unsupported ?? false),
+          ),
+        );
+  }
+
+  /// Seeds a trashed local asset into `trashedLocalAssetEntity`
+  Future<TrashedLocalAssetEntityData> newTrashedLocalAsset({
+    String? id,
+    required String albumId,
+    String? checksum,
+    TrashOrigin? source,
+    AssetType? type,
+    DateTime? createdAt,
+    DateTime? updatedAt,
+    bool? isFavorite,
+  }) async {
+    id ??= TestUtils.uuid();
+    return db
+        .into(db.trashedLocalAssetEntity)
+        .insertReturning(
+          TrashedLocalAssetEntityCompanion(
+            id: .new(id),
+            albumId: .new(albumId),
+            name: .new('trashed_$id.jpg'),
+            type: .new(type ?? .image),
+            checksum: .new(checksum),
+            source: .new(source ?? TrashOrigin.remoteSync),
+            isFavorite: .new(isFavorite ?? false),
+            createdAt: .new(TestUtils.date(createdAt)),
+            updatedAt: .new(TestUtils.date(updatedAt)),
           ),
         );
   }
@@ -331,6 +391,7 @@ class MediumRepositoryContext {
     String? ownerId,
     MemoryTypeEnum? type,
     int? year,
+    String? personName,
     DateTime? memoryAt,
     DateTime? showAt,
     DateTime? hideAt,
@@ -345,7 +406,7 @@ class MediumRepositoryContext {
             id: .new(id),
             ownerId: .new(TestUtils.uuid(ownerId)),
             type: .new(type ?? MemoryTypeEnum.onThisDay),
-            data: .new(MemoryData({'year': year ?? 2020}).toJson()),
+            data: .new(MemoryData({'year': year ?? 2020, 'personName': ?personName}).toJson()),
             isSaved: .new(isSaved ?? false),
             memoryAt: .new(TestUtils.date(memoryAt)),
             showAt: .new(showAt),
@@ -489,6 +550,7 @@ class MediumRepositoryContext {
     required String albumId,
     bool? showInTimeline,
     String? addedById,
+    String? folderId,
     DateTime? createdAt,
   }) {
     return db
@@ -499,8 +561,22 @@ class MediumRepositoryContext {
             albumId: .new(albumId),
             showInTimeline: .new(showInTimeline ?? true),
             addedById: .new(addedById),
+            folderId: .new(folderId),
             createdAt: .new(TestUtils.date(createdAt)),
           ),
+        );
+  }
+
+  Future<void> insertSharedSpaceAlbumFolder({
+    required String spaceId,
+    required String id,
+    String? parentId,
+    String name = 'Folder',
+  }) {
+    return db
+        .into(db.sharedSpaceAlbumFolderEntity)
+        .insert(
+          SharedSpaceAlbumFolderEntityCompanion.insert(id: id, spaceId: spaceId, parentId: Value(parentId), name: name),
         );
   }
 

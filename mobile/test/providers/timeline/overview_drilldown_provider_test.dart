@@ -2,6 +2,7 @@ import 'package:drift/drift.dart' as drift;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/events.model.dart';
 import 'package:immich_mobile/domain/models/settings_key.dart';
 import 'package:immich_mobile/domain/models/timeline.model.dart';
@@ -11,10 +12,10 @@ import 'package:immich_mobile/domain/models/timeline_zoom_anchor.model.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/domain/utils/event_stream.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
+import 'package:immich_mobile/gallery/search/search.providers.dart';
+import 'package:immich_mobile/gallery/search/search_state.model.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
-import 'package:immich_mobile/providers/photos_filter/photos_filter.provider.dart';
 import 'package:immich_mobile/providers/timeline/overview_drilldown.provider.dart';
 import 'package:immich_mobile/providers/timeline/temporal_scope.provider.dart';
 import 'package:immich_mobile/providers/timeline/timeline_grouping.provider.dart';
@@ -28,7 +29,7 @@ void main() {
 
   setUpAll(() async {
     db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
-    await StoreService.init(storeRepository: DriftStoreRepository(db), listenUpdates: false);
+    await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
     await SettingsRepository.ensureInitialized(db);
   });
 
@@ -44,27 +45,30 @@ void main() {
     await db.close();
   });
 
-  test('years activation zooms to months, stores a year anchor, and preserves filters without changing scope', () async {
-    container.read(photosFilterProvider.notifier).setText('paris');
-    container.read(timelineTemporalScopeProvider.notifier).setYear(2024);
-    var scrollEvents = 0;
-    final subscription = EventStream.shared.listen<ScrollToTopEvent>((_) => scrollEvents++);
-    addTearDown(subscription.cancel);
+  test(
+    'years activation zooms to months, stores a year anchor, and preserves filters without changing scope',
+    () async {
+      container.read(searchStateProvider.notifier).submitText('paris');
+      container.read(timelineTemporalScopeProvider.notifier).setYear(2024);
+      var scrollEvents = 0;
+      final subscription = EventStream.shared.listen<ScrollToTopEvent>((_) => scrollEvents++);
+      addTearDown(subscription.cancel);
 
-    await container.read(sharedTimelineOverviewDrilldownProvider)(
-      TimeBucket(date: DateTime(2025), assetCount: 4),
-      TimelineOverviewMode.years,
-    );
+      await container.read(sharedTimelineOverviewDrilldownProvider)(
+        TimeBucket(date: DateTime(2025), assetCount: 4),
+        TimelineOverviewMode.years,
+      );
 
-    expect(container.read(timelineTemporalScopeProvider), const TimelineTemporalScope.year(2024));
-    expect(container.read(timelineZoomAnchorProvider), const TimelineZoomAnchor.year(2025));
-    expect(container.read(timelineOverviewModeProvider), TimelineOverviewMode.months);
-    // Drilldown is view state: the "Group by" setting must not move with it.
-    expect(SettingsRepository.instance.appConfig.timeline.groupAssetsBy, GroupAssetsBy.day);
-    expect(container.read(photosFilterProvider).context, 'paris');
-    await Future<void>.delayed(Duration.zero);
-    expect(scrollEvents, 0);
-  });
+      expect(container.read(timelineTemporalScopeProvider), const TimelineTemporalScope.year(2024));
+      expect(container.read(timelineZoomAnchorProvider), const TimelineZoomAnchor.year(2025));
+      expect(container.read(timelineOverviewModeProvider), TimelineOverviewMode.months);
+      // Drilldown is view state: the "Group by" setting must not move with it.
+      expect(SettingsRepository.instance.appConfig.timeline.groupAssetsBy, GroupAssetsBy.day);
+      expect(container.read(searchStateProvider).query, const SearchQuery.text('paris'));
+      await Future<void>.delayed(Duration.zero);
+      expect(scrollEvents, 0);
+    },
+  );
 
   test('months activation zooms to all, stores a month anchor, and leaves temporal scope unchanged', () async {
     await container.read(timelineOverviewModeProvider.notifier).set(TimelineOverviewMode.months);

@@ -1,18 +1,31 @@
+import 'dart:async';
+
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/person.model.dart';
 import 'package:immich_mobile/providers/api.provider.dart';
+import 'package:immich_mobile/providers/background_sync.provider.dart';
 import 'package:immich_mobile/repositories/api.repository.dart';
 import 'package:immich_mobile/services/api.service.dart';
 import 'package:immich_mobile/utils/people_sort.dart';
-import 'package:immich_mobile/utils/space_permissions.dart';
 import 'package:openapi/api.dart';
 
-final sharedSpaceApiRepositoryProvider = Provider((ref) => SharedSpaceApiRepository(ref.watch(apiServiceProvider)));
+final sharedSpaceApiRepositoryProvider = Provider(
+  (ref) => SharedSpaceApiRepository(
+    ref.watch(apiServiceProvider),
+    // Queued behind a sync already running, which may have read the space before the change.
+    onSpaceChanged: () => unawaited(ref.read(backgroundSyncProvider).syncRemote(enqueue: true)),
+  ),
+);
 
 class SharedSpaceApiRepository extends ApiRepository {
   final ApiService _apiService;
 
-  SharedSpaceApiRepository(this._apiService);
+  /// Called once the server has taken a change to a space's photos or look. The timeline's space marks read the
+  /// local tables, which the change reaches at the next sync, so the provider asks for one now. Here rather than at
+  /// the call sites so that every surface that adds, removes or edits gets it.
+  final void Function()? _onSpaceChanged;
+
+  SharedSpaceApiRepository(this._apiService, {this._onSpaceChanged});
 
   // Resolved lazily on each call. `ApiService.setEndpoint()` reassigns the
   // `*Api` fields to new instances tied to a fresh ApiClient (and basePath);
@@ -58,7 +71,25 @@ class SharedSpaceApiRepository extends ApiRepository {
       description: description == null ? const Optional.absent() : Optional.present(description),
       color: color == null ? const Optional.absent() : Optional.present(color),
     );
-    return await checkNull(_api.updateSpace(id, dto));
+    final space = await checkNull(_api.updateSpace(id, dto));
+    _onSpaceChanged?.call();
+    return space;
+  }
+
+  /// Sets one of the per-space member-management overrides (`editorsCanAddMembers` /
+  /// `editorsCanChangeRoles`). [value] `null` resets it to the server default, so it is sent as an
+  /// explicit JSON null (`Optional.present(null)`), unlike [update] where null means "unchanged".
+  Future<SharedSpaceResponseDto> updateMemberPermission(
+    String spaceId, {
+    required String field,
+    required bool? value,
+  }) async {
+    final dto = switch (field) {
+      'editorsCanAddMembers' => SharedSpaceUpdateDto(editorsCanAddMembers: Optional.present(value)),
+      'editorsCanChangeRoles' => SharedSpaceUpdateDto(editorsCanChangeRoles: Optional.present(value)),
+      _ => throw ArgumentError.value(field, 'field'),
+    };
+    return await checkNull(_api.updateSpace(spaceId, dto));
   }
 
   Future<void> delete(String id) async {
@@ -99,19 +130,21 @@ class SharedSpaceApiRepository extends ApiRepository {
   /// with a 400 rather than being clamped, so the page shows its error state and never loads.
   /// Note this differs from `GET /people`, whose `size` caps at 1000 — the 1000 used by
   /// [PersonApiRepository.getAllPeopleWithSharedSpaces] is NOT a precedent for this endpoint.
-  Future<List<DriftPerson>> getSpacePeople(
+  Future<List<Person>> getSpacePeople(
     String spaceId, {
     required PeopleSortBy sortBy,
+    PeopleFilterBy filterBy = PeopleFilterBy.all,
     int pageSize = 100,
     int maxPages = 100,
   }) async {
     // The endpoint returns a bare array with no hasNextPage envelope, so a short page is the
     // only end-of-list signal. maxPages is a runaway guard against a server that never returns
     // one; hitting it returns what we have rather than throwing.
+    final type = filterBy.toTypeParam();
     final dtos = <SharedSpacePersonResponseDto>[];
     for (var page = 0; page < maxPages; page++) {
       final batch = await checkNull(
-        _api.getSpacePeople(spaceId, limit: pageSize, offset: page * pageSize, withHidden: false),
+        _api.getSpacePeople(spaceId, limit: pageSize, offset: page * pageSize, withHidden: false, type: type),
       );
       dtos.addAll(batch);
       if (batch.length < pageSize) {
@@ -119,50 +152,29 @@ class SharedSpaceApiRepository extends ApiRepository {
       }
     }
 
-    final people = dtos.map(_spacePersonToDriftPerson).toList();
+    final people = dtos.map(_toPerson).toList();
     people.sort((a, b) => comparePeople(a, b, sortBy));
     return people;
   }
 
-  /// Maps a Space-scoped person profile onto [DriftPerson], following the precedent in
-  /// `PersonApiRepository._personToDriftPerson`.
+  /// Maps a Space-scoped person profile onto [Person], following the precedent in
+  /// `PersonApiRepository._toPerson`.
   ///
-  /// `ownerId`, `isFavorite` and `color` have no equivalent on a space-person profile and are
-  /// filled with neutral values; the People surfaces key every edit off the id plus [spaceId].
+  /// A space-person profile has no favorite flag, so [Person.isFavorite] keeps its `false`
+  /// default and the "favorites first" half of [comparePeople] is inert for this list.
+  /// `isHidden` is not mapped because the unified model dropped it — the query above already
+  /// passes `withHidden: false`, so hidden profiles never reach here.
   /// v3 openapi wraps the optional fields in `Optional<...?>` whose `.value` THROWS when
   /// absent — every read here goes through `orElse(null)`.
-  static DriftPerson _spacePersonToDriftPerson(SharedSpacePersonResponseDto dto) {
-    return DriftPerson(
+  static Person _toPerson(SharedSpacePersonResponseDto dto) {
+    return Person(
       id: dto.id,
-      createdAt: DateTime.parse(dto.createdAt),
       updatedAt: DateTime.parse(dto.updatedAt),
-      ownerId: '',
       name: dto.name,
-      isFavorite: false,
-      isHidden: dto.isHidden,
-      color: null,
       birthDate: dto.birthDate.orElse(null),
       spaceId: dto.spaceId,
-      numberOfAssets: dto.assetCount.toInt(),
+      numberOfAssets: dto.assetCount,
     );
-  }
-
-  /// Whether [userId] may edit Space-scoped people in [spaceId] (owner or editor role).
-  /// Mirrors the web resolveSpaceEditable (person.service.ts): the server enforces the role
-  /// on every write, so a membership-lookup failure fails open (returns true) rather than
-  /// hiding a working action. `getMembers` only requires membership, so viewers can call it.
-  Future<bool> isSpaceEditor(String spaceId, String userId) async {
-    try {
-      final members = await getMembers(spaceId);
-      for (final member in members) {
-        if (member.userId == userId) {
-          return roleIsWritable(member.role);
-        }
-      }
-      return false;
-    } catch (_) {
-      return true;
-    }
   }
 
   /// Edits a Space-scoped person via the editor-gated shared-space endpoint. Personal/owned
@@ -208,17 +220,34 @@ class SharedSpaceApiRepository extends ApiRepository {
   Future<void> addAssets(String spaceId, List<String> assetIds) async {
     final dto = SharedSpaceAssetAddDto(assetIds: assetIds);
     await _api.addAssets(spaceId, dto);
+    _onSpaceChanged?.call();
   }
 
-  Future<void> removeAssets(String spaceId, List<String> assetIds) async {
+  /// The server removes only the assets added to the space directly (with their stacks) and returns those.
+  Future<List<String>> removeAssets(String spaceId, List<String> assetIds) async {
     final dto = SharedSpaceAssetRemoveDto(assetIds: assetIds);
-    await _api.removeAssets(spaceId, dto);
+    final removed = await _api.removeAssets(spaceId, dto) ?? const <String>[];
+    _onSpaceChanged?.call();
+    return removed;
+  }
+
+  /// The names of the albums linked to the space that hold [assetIds], once each.
+  Future<List<String>> linkedAlbumNames(String spaceId, List<String> assetIds) async {
+    final albums = await _api.getSharedSpaceAssetLinkedAlbums(spaceId, SharedSpaceAssetRemoveDto(assetIds: assetIds));
+    return [
+      ...{for (final album in albums ?? const <SharedSpaceAssetLinkedAlbumDto>[]) album.albumName},
+    ];
   }
 
   /// Link an album to a shared space (PUT /shared-spaces/{id}/albums/{albumId}).
   /// SDK arg order is (albumId, id) where id = spaceId.
-  Future<void> linkAlbum(String spaceId, String albumId) async {
-    await _api.linkAlbum(albumId, spaceId);
+  ///
+  /// [folderId] places the album inside a space album folder; null links it at the space root.
+  /// The query param is optional-and-not-nullable server-side, so null must be OMITTED rather
+  /// than sent — the generated client already drops null named args, which is what makes
+  /// passing null here mean "root" instead of a 400.
+  Future<void> linkAlbum(String spaceId, String albumId, {String? folderId}) async {
+    await _api.linkAlbum(albumId, spaceId, folderId: folderId);
   }
 
   /// Unlink an album from a shared space (DELETE /shared-spaces/{id}/albums/{albumId}).
@@ -232,4 +261,51 @@ class SharedSpaceApiRepository extends ApiRepository {
   Future<void> updateAlbumLink(String spaceId, String albumId, {required bool showInTimeline}) async {
     await _api.updateSharedSpaceAlbum(albumId, spaceId, SharedSpaceAlbumLinkUpdateDto(showInTimeline: showInTimeline));
   }
+
+  /// Create an album folder in a space (POST /shared-spaces/{id}/album-folders).
+  /// [parentId] null (the default) creates the folder at the space root.
+  Future<void> createAlbumFolder(String spaceId, String name, {String? parentId}) => checkNull(
+    _api.createSharedSpaceAlbumFolder(
+      spaceId,
+      SharedSpaceAlbumFolderCreateDto(
+        name: name,
+        parentId: parentId == null ? const Optional.absent() : Optional.present(parentId),
+      ),
+    ),
+  );
+
+  /// Rename an album folder (PATCH /shared-spaces/{id}/album-folders/{folderId}).
+  Future<void> renameAlbumFolder(String spaceId, String folderId, String name) => _api.updateSharedSpaceAlbumFolder(
+    folderId,
+    spaceId,
+    SharedSpaceAlbumFolderUpdateDto(name: Optional.present(name)),
+  );
+
+  /// Move an album folder to a new parent, or to the space root when [parentId] is null
+  /// (PATCH /shared-spaces/{id}/album-folders/{folderId}).
+  ///
+  /// [parentId] is `Optional.present(...)` UNCONDITIONALLY, including when it is null.
+  ///
+  /// This is the one place where copying the prevailing repo idiom would introduce a bug.
+  /// Elsewhere in this repo (see `update` above) the pattern is
+  /// `x == null ? const Optional.absent() : Optional.present(x)` — but for `parentId`, null MEANS
+  /// "move to the space root" and must be SENT. `toJson` only writes a key when `isPresent`, so
+  /// `absent()` would omit `parentId` entirely and the server would leave the folder where it
+  /// was — a silent no-op. The field is `Optional<String?>`, so `present(null)` is valid and
+  /// serialises `parentId: null`.
+  Future<void> moveAlbumFolder(String spaceId, String folderId, String? parentId) => _api.updateSharedSpaceAlbumFolder(
+    folderId,
+    spaceId,
+    SharedSpaceAlbumFolderUpdateDto(parentId: Optional.present(parentId)),
+  );
+
+  /// Delete an album folder (DELETE /shared-spaces/{id}/album-folders/{folderId}). Direct
+  /// children are promoted one level up server-side; albums are never unlinked.
+  Future<void> deleteAlbumFolder(String spaceId, String folderId) =>
+      _api.deleteSharedSpaceAlbumFolder(folderId, spaceId);
+
+  /// Move a linked album into a folder, or to the space root when [folderId] is null
+  /// (PUT /shared-spaces/{id}/albums/{albumId}/folder).
+  Future<void> setAlbumFolder(String spaceId, String albumId, String? folderId) =>
+      _api.setSharedSpaceAlbumFolder(albumId, spaceId, SharedSpaceAlbumFolderMoveAlbumDto(folderId: folderId));
 }

@@ -1,6 +1,6 @@
-import { SyncEntityType } from 'src/enum';
-import { fromAck, mapJsonLine, serialize, toAck } from 'src/utils/sync';
 import { describe, expect, it } from 'vitest';
+import { SyncEntityType } from 'src/enum.js';
+import { fromAck, mapJsonLine, serialize, toAck } from 'src/utils/sync.js';
 
 describe('fromAck', () => {
   it('should parse an ack string without extraId', () => {

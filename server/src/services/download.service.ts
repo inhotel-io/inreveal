@@ -1,16 +1,22 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
-import { isAbsolute, parse } from 'node:path';
 import { Readable } from 'node:stream';
-import sanitize from 'sanitize-filename';
-import { StorageCore } from 'src/cores/storage.core';
-import { AuthDto } from 'src/dtos/auth.dto';
-import { DownloadArchiveDto, DownloadArchiveInfo, DownloadInfoDto, DownloadResponseDto } from 'src/dtos/download.dto';
-import { Permission } from 'src/enum';
-import { StorageBackend } from 'src/interfaces/storage-backend.interface';
-import { BaseService } from 'src/services/base.service';
-import { StorageService } from 'src/services/storage.service';
-import { HumanReadableSize } from 'src/utils/bytes';
-import { getPreferences } from 'src/utils/preferences';
+import { isDiskPath } from 'src/backends/disk-storage.backend.js';
+import { StorageCore } from 'src/cores/storage.core.js';
+import { isEditedOnly, type AuthDto } from 'src/dtos/auth.dto.js';
+import {
+  DownloadArchiveDto,
+  DownloadArchiveInfo,
+  DownloadInfoDto,
+  DownloadResponseDto,
+} from 'src/dtos/download.dto.js';
+import { Permission } from 'src/enum.js';
+import { StorageBackend } from 'src/interfaces/storage-backend.interface.js';
+import type { ImmichReadStream } from 'src/repositories/storage.repository.js';
+import { BaseService } from 'src/services/base.service.js';
+import { getAlbumSpaceIds } from 'src/utils/album-space-ids.js';
+import { HumanReadableSize } from 'src/utils/bytes.js';
+import { getContentDispositionHeader, getDownloadFile } from 'src/utils/file.js';
+import { getPreferences } from 'src/utils/preferences.js';
 
 class LazyS3Readable extends Readable {
   private source?: Readable;
@@ -78,7 +84,11 @@ export class DownloadService extends BaseService {
     } else if (dto.albumId) {
       const albumId = dto.albumId;
       await this.requireAccess({ auth, permission: Permission.AlbumDownload, ids: [albumId] });
-      assets = this.downloadRepository.downloadAlbumId(albumId);
+      // #1048: a space-linked album shows cross-owner contributions (#764) — in the grid, and
+      // through a link created from the space (#1018). Scope the archive by the SAME space ids the
+      // album browse resolves, or "download all" silently ships only the album owner's own photos.
+      const albumSpaceIds = await getAlbumSpaceIds({ auth, albumId, repository: this.sharedSpaceRepository });
+      assets = this.downloadRepository.downloadAlbumId(albumId, albumSpaceIds);
     } else if (dto.userId) {
       const userId = dto.userId;
       await this.requireAccess({ auth, permission: Permission.TimelineDownload, ids: [userId] });
@@ -100,12 +110,14 @@ export class DownloadService extends BaseService {
 
     const addToArchive = ({ id, size }: { id: string; size: number | null }) => {
       archive.assetIds.push(id);
-      archive.size += Number(size || 0);
+      archive.size += size || 0;
 
-      if (archive.size > targetSize) {
-        archives.push(archive);
-        archive = { size: 0, assetIds: [] };
+      if (archive.size <= targetSize) {
+        return;
       }
+
+      archives.push(archive);
+      archive = { size: 0, assetIds: [] };
     };
 
     for await (const asset of assets) {
@@ -140,11 +152,14 @@ export class DownloadService extends BaseService {
     return { totalSize, archives };
   }
 
-  async downloadArchive(auth: AuthDto, dto: DownloadArchiveDto): Promise<{ stream: Readable; abort: () => void }> {
+  async downloadArchive(auth: AuthDto, dto: DownloadArchiveDto): Promise<ImmichReadStream & { abort: () => void }> {
     await this.requireAccess({ auth, permission: Permission.AssetDownload, ids: dto.assetIds });
 
+    const config = await this.getConfig({ withCache: true });
+
+    const edited = isEditedOnly(auth, dto.edited);
     const zip = this.storageRepository.createZipStream();
-    const assets = await this.assetRepository.getForOriginals(dto.assetIds, dto.edited ?? false);
+    const assets = await this.assetRepository.getForOriginals(dto.assetIds, edited);
     const assetMap = new Map(assets.map((asset) => [asset.id, asset]));
     const paths: Record<string, number> = {};
     const lazies: LazyS3Readable[] = [];
@@ -155,31 +170,30 @@ export class DownloadService extends BaseService {
         continue;
       }
 
-      const { originalPath, editedPath, originalFileName } = asset;
+      const { path, name, extension } = getDownloadFile(asset, config);
+      let filename = name + extension;
 
-      let filename = sanitize(originalFileName) || 'unnamed';
       const count = paths[filename] || 0;
       paths[filename] = count + 1;
       if (count !== 0) {
-        const parsedFilename = parse(filename);
-        filename = `${parsedFilename.name}+${count}${parsedFilename.ext}`;
+        filename = `${name}+${count}${extension}`;
       }
 
-      let filePath = dto.edited && editedPath ? editedPath : originalPath;
+      let filePath = path;
 
-      if (isAbsolute(filePath)) {
+      if (isDiskPath(filePath)) {
         // Disk asset — resolve symlinks and add by path
         try {
           filePath = await this.storageRepository.realpath(filePath);
         } catch {
-          this.logger.warn('Unable to resolve realpath', { originalPath });
+          this.logger.warn('Unable to resolve realpath', { filePath });
         }
         zip.addFile(filePath, filename);
       } else {
         // S3 asset — open socket lazily when archiver starts consuming this entry.
         // All N sockets would open concurrently if we awaited backend.get() here;
         // archiver is sequential (concurrency 1) so only 1 socket is ever needed at once.
-        const backend = StorageService.resolveBackendForKey(filePath);
+        const backend = await this.backendMedia.backendFor(filePath);
         const lazy = new LazyS3Readable(backend, filePath);
         lazies.push(lazy);
         zip.addFile(lazy, filename);
@@ -195,6 +209,10 @@ export class DownloadService extends BaseService {
       }
     };
 
-    return { stream: zip.stream, abort };
+    return {
+      stream: zip.stream,
+      disposition: dto.archiveName && getContentDispositionHeader('attachment', `${dto.archiveName}.zip`),
+      abort,
+    };
   }
 }

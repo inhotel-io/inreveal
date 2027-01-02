@@ -9,15 +9,15 @@
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:immich_mobile/data/server/activity.dart';
+import 'package:immich_mobile/data/server/person.dart';
+import 'package:immich_mobile/data/server/tag.dart';
 import 'package:immich_mobile/infrastructure/repositories/search_api.repository.dart';
-import 'package:immich_mobile/infrastructure/repositories/tags_api.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/user_api.repository.dart';
-import 'package:immich_mobile/repositories/activity_api.repository.dart';
+import 'package:immich_mobile/repositories/album_api_repository.dart';
 import 'package:immich_mobile/repositories/asset_api.repository.dart';
-import 'package:immich_mobile/repositories/drift_album_api_repository.dart';
 import 'package:immich_mobile/repositories/folder_api.repository.dart';
 import 'package:immich_mobile/repositories/partner_api.repository.dart';
-import 'package:immich_mobile/repositories/person_api.repository.dart';
 import 'package:immich_mobile/repositories/sessions_api.repository.dart';
 import 'package:immich_mobile/services/api.service.dart';
 import 'package:mocktail/mocktail.dart';
@@ -49,26 +49,29 @@ void main() {
   late _MockApiService apiService;
 
   setUpAll(() {
-    registerFallbackValue(SessionCreateDto(deviceType: const Optional.present(''), deviceOS: const Optional.present('')));
+    registerFallbackValue(
+      SessionCreateDto(deviceType: const Optional.present(''), deviceOS: const Optional.present('')),
+    );
     registerFallbackValue(UpdateAssetDto());
     registerFallbackValue(BulkIdsDto(ids: []));
     registerFallbackValue(PartnerDirection.sharedBy);
+    registerFallbackValue(PersonUpdateDto());
   });
 
   setUp(() {
     apiService = _MockApiService();
   });
 
-  test('TagsApiRepository resolves tagsApi lazily', () async {
+  test('TagApiRepository resolves tagsApi lazily', () async {
     final oldApi = _MockTagsApi();
     final newApi = _MockTagsApi();
     when(() => apiService.tagsApi).thenReturn(oldApi);
-    final repo = TagsApiRepository(apiService);
+    final repo = TagApiRepository(apiService);
 
     when(() => apiService.tagsApi).thenReturn(newApi);
     when(() => newApi.getAllTags()).thenAnswer((_) async => []);
 
-    await repo.getAllTags();
+    await repo.getAll();
 
     verify(() => newApi.getAllTags()).called(1);
     verifyNever(() => oldApi.getAllTags());
@@ -97,9 +100,7 @@ void main() {
 
     when(() => apiService.sessionsApi).thenReturn(newApi);
     // Throw via thenAnswer so expectLater sees the rejection as a Future.
-    when(
-      () => newApi.createSession(any()),
-    ).thenAnswer((_) => Future.error(Exception('stop')));
+    when(() => newApi.createSession(any())).thenAnswer((_) => Future.error(Exception('stop')));
 
     await expectLater(repo.createSession('phone', 'ios'), throwsException);
 
@@ -114,19 +115,14 @@ void main() {
     final repo = PersonApiRepository(apiService);
 
     when(() => apiService.peopleApi).thenReturn(newApi);
-    when(() => newApi.getAllPeople()).thenAnswer(
-      (_) async => PeopleResponseDto(
-        people: [],
-        hidden: 0,
-        total: 0,
-        hasNextPage: const Optional.present(false),
-      ),
+    when(() => newApi.updatePerson(any(), any())).thenAnswer(
+      (_) async => PersonResponseDto(birthDate: null, id: 'person-1', isHidden: false, name: 'Name', thumbnailPath: ''),
     );
 
-    await repo.getAll();
+    await repo.update('person-1', name: 'Name');
 
-    verify(() => newApi.getAllPeople()).called(1);
-    verifyNever(() => oldApi.getAllPeople());
+    verify(() => newApi.updatePerson('person-1', any())).called(1);
+    verifyNever(() => oldApi.updatePerson(any(), any()));
   });
 
   test('PartnerApiRepository resolves partnersApi lazily', () async {
@@ -136,14 +132,14 @@ void main() {
     final repo = PartnerApiRepository(apiService);
 
     when(() => apiService.partnersApi).thenReturn(newApi);
-    when(
-      () => newApi.getPartners(PartnerDirection.sharedBy),
-    ).thenAnswer((_) async => []);
+    when(() => newApi.removePartner(any())).thenAnswer((_) async {});
 
-    await repo.getAll(Direction.sharedByMe);
+    // immich-31280 removed PartnerApiRepository.getAll; delete() is the surviving
+    // method that touches _api, and the lazy-resolution invariant is the same.
+    await repo.delete('partner-id');
 
-    verify(() => newApi.getPartners(PartnerDirection.sharedBy)).called(1);
-    verifyNever(() => oldApi.getPartners(any()));
+    verify(() => newApi.removePartner('partner-id')).called(1);
+    verifyNever(() => oldApi.removePartner(any()));
   });
 
   test('FolderApiRepository resolves viewApi lazily', () async {
@@ -153,9 +149,7 @@ void main() {
     final repo = FolderApiRepository(apiService);
 
     when(() => apiService.viewApi).thenReturn(newApi);
-    when(
-      () => newApi.getUniqueOriginalPathsWithHttpInfo(),
-    ).thenAnswer((_) async => http.Response('[]', 200));
+    when(() => newApi.getUniqueOriginalPathsWithHttpInfo()).thenAnswer((_) async => http.Response('[]', 200));
 
     await repo.getAllUniquePaths();
 
@@ -163,17 +157,15 @@ void main() {
     verifyNever(() => oldApi.getUniqueOriginalPathsWithHttpInfo());
   });
 
-  test('DriftAlbumApiRepository resolves albumsApi lazily', () async {
+  test('AlbumApiRepository resolves albumsApi lazily', () async {
     final oldApi = _MockAlbumsApi();
     final newApi = _MockAlbumsApi();
     when(() => apiService.albumsApi).thenReturn(oldApi);
-    final repo = DriftAlbumApiRepository(apiService);
+    final repo = AlbumApiRepository(apiService);
 
     when(() => apiService.albumsApi).thenReturn(newApi);
     registerFallbackValue(BulkIdsDto(ids: []));
-    when(
-      () => newApi.removeAssetFromAlbum(any(), any()),
-    ).thenAnswer((_) async => []);
+    when(() => newApi.removeAssetFromAlbum(any(), any())).thenAnswer((_) async => []);
 
     await repo.removeAssets('album-1', ['asset-1']);
 
@@ -185,12 +177,10 @@ void main() {
     final oldApi = _MockAssetsApi();
     final newApi = _MockAssetsApi();
     when(() => apiService.assetsApi).thenReturn(oldApi);
-    final repo = AssetApiRepository(apiService);
+    final repo = AssetApiRepository(apiService, () => null);
 
     when(() => apiService.assetsApi).thenReturn(newApi);
-    when(
-      () => newApi.updateAsset(any(), any()),
-    ).thenAnswer((_) => Future.error(Exception('stop')));
+    when(() => newApi.updateAsset(any(), any())).thenAnswer((_) => Future.error(Exception('stop')));
 
     await expectLater(repo.updateDescription('a1', 'desc'), throwsException);
 

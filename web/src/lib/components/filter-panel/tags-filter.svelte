@@ -1,10 +1,19 @@
 <script lang="ts">
   import { Icon } from '@immich/ui';
   import { mdiMagnify } from '@mdi/js';
-  import { SvelteMap } from 'svelte/reactivity';
   import { t } from 'svelte-i18n';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import type { TagOption } from './filter-panel';
   import TagFilterRow from './tag-filter-row.svelte';
+  import {
+    buildTagTree,
+    hasLevels,
+    pathsAbove,
+    tagLevelName,
+    tagParentPath,
+    visibleTagRows,
+    type TagTreeNode,
+  } from './tag-tree';
 
   interface Props {
     tags: TagOption[];
@@ -16,9 +25,10 @@
   let { tags, selectedIds, selectedNames, onSelectionChange }: Props = $props();
 
   let searchQuery = $state('');
-  let showAll = $state(false);
+  let extraPages = $state(0);
 
   const INITIAL_SHOW_COUNT = 10;
+  const PAGE_SIZE = 50;
 
   // Cache tag names so orphaned tags can display their name even after removal from results
   const tagNameCache = new SvelteMap<string, string>();
@@ -28,17 +38,6 @@
     }
   });
 
-  // Clear search when tags list changes (e.g. temporal filter refetch)
-  let previousTagsLength = 0;
-  $effect(() => {
-    const currentLength = tags.length;
-    if (previousTagsLength > 0 && currentLength !== previousTagsLength) {
-      searchQuery = '';
-      showAll = false;
-    }
-    previousTagsLength = currentLength;
-  });
-
   // Orphaned tags: selected but not in current results
   let orphanedTags = $derived(
     selectedIds
@@ -46,36 +45,94 @@
       .map((id) => ({ id, name: selectedNames?.get(id) ?? tagNameCache.get(id) ?? id })),
   );
 
+  /**
+  Tags with levels show as a tree (#891, specs/2026-12-26-parent-tags-in-filters-design.md): top levels first, a
+  chevron opens a level in place, a closed level says how many tags it holds. A library without levels keeps the flat
+  list, unchanged. In the tree, typing searches each tag's own name at every level and shows its path under it; the
+  flat list still matches whole paths.
+  */
+  let roots = $derived(buildTagTree(tags));
+  let isTree = $derived(hasLevels(roots));
+  let searching = $derived(searchQuery.trim() !== '');
+
+  // A branch holding a selected tag opens by itself, until the reader closes it.
+  const openedPaths = new SvelteSet<string>();
+  const closedPaths = new SvelteSet<string>();
+  let selectedBranches = $derived(pathsAbove(tags, selectedIds));
+  const isOpen = (node: TagTreeNode) =>
+    openedPaths.has(node.path) || (selectedBranches.has(node.path) && !closedPaths.has(node.path));
+  function toggleBranch(node: TagTreeNode) {
+    if (isOpen(node)) {
+      openedPaths.delete(node.path);
+      closedPaths.add(node.path);
+    } else {
+      closedPaths.delete(node.path);
+      openedPaths.add(node.path);
+    }
+  }
+
   let filteredTags = $derived(
-    searchQuery.trim() ? tags.filter((t) => t.name.toLowerCase().includes(searchQuery.trim().toLowerCase())) : tags,
+    searching
+      ? tags.filter((t) =>
+          (isTree ? tagLevelName(t.name) : t.name).toLowerCase().includes(searchQuery.trim().toLowerCase()),
+        )
+      : tags,
   );
 
   /**
-   * When searching, show all results (no truncation); otherwise respect INITIAL_SHOW_COUNT — but
-   * never truncate away a tag that is actually SELECTED.
-   *
-   * A library with thousands of tags will essentially never have the active one in the first ten, so
-   * a tag filter applied from anywhere other than this list (a contextual filter clicked in the
-   * asset viewer, a shared link, typed search) left the panel looking as though nothing was
-   * selected. Selected tags are hoisted rather than scrolled to: it needs no measurement, survives a
-   * re-fetch, and puts them alongside the orphaned tags already pinned above instead of splitting
-   * the selection across two places.
-   */
+  The list is always truncated — to INITIAL_SHOW_COUNT, or to a first page of search matches — and
+  "Show more" adds one PAGE_SIZE at a time. Never render every match at once: each row mounts a
+  tooltip and measures its own layout, and a one-letter search in a library with thousands of tags
+  froze iOS Safari for ~15s doing exactly that (#1125).
+  
+  Truncation never hides a tag that is actually SELECTED. A library with thousands of tags will
+  essentially never have the active one in the first ten, so a tag filter applied from anywhere
+  other than this list (a contextual filter clicked in the asset viewer, a shared link, typed
+  search) left the panel looking as though nothing was selected. Selected tags are hoisted rather
+  than scrolled to: it needs no measurement, survives a re-fetch, and puts them alongside the
+  orphaned tags already pinned above instead of splitting the selection across two places.
+  */
+  let visibleLimit = $derived((searchQuery.trim() ? PAGE_SIZE : INITIAL_SHOW_COUNT) + extraPages * PAGE_SIZE);
+
   let visibleTags = $derived.by(() => {
-    if (searchQuery.trim() || showAll) {
+    if (filteredTags.length <= visibleLimit) {
       return filteredTags;
     }
 
     const selected = filteredTags.filter((tag) => selectedIds.includes(tag.id));
     if (selected.length === 0) {
-      return filteredTags.slice(0, INITIAL_SHOW_COUNT);
+      return filteredTags.slice(0, visibleLimit);
     }
 
     const rest = filteredTags.filter((tag) => !selectedIds.includes(tag.id));
-    return [...selected, ...rest].slice(0, Math.max(INITIAL_SHOW_COUNT, selected.length));
+    return [...selected, ...rest].slice(0, Math.max(visibleLimit, selected.length));
   });
 
-  let remainingCount = $derived(Math.max(0, filteredTags.length - visibleTags.length));
+  // The tree pages its open rows the same way. A selected tag beyond the page is pinned above the tree with its full
+  // path: moving it to the head, as the flat list does, would take it out of its branch.
+  let treeRows = $derived(isTree && !searching ? visibleTagRows(roots, isOpen) : []);
+  let visibleTreeRows = $derived(
+    treeRows.slice(0, visibleLimit).map((row) => ({
+      ...row,
+      branch: (row.first && row.node.children.length > 0 ? (isOpen(row.node) ? 'open' : 'closed') : 'none') as
+        'open' | 'closed' | 'none',
+    })),
+  );
+  let pinnedTags = $derived.by(() => {
+    if (treeRows.length <= visibleLimit) {
+      return [];
+    }
+    const shown = new Set(visibleTreeRows.map((row) => row.id));
+    return tags.filter((tag) => selectedIds.includes(tag.id) && !shown.has(tag.id));
+  });
+
+  let remainingCount = $derived(
+    Math.max(
+      0,
+      isTree && !searching ? treeRows.length - visibleTreeRows.length : filteredTags.length - visibleTags.length,
+    ),
+  );
+  let nextPageCount = $derived(Math.min(PAGE_SIZE, remainingCount));
 
   function toggleTag(id: string) {
     const isSelected = selectedIds.includes(id);
@@ -102,7 +159,7 @@
         placeholder={$t('search_tags')}
         bind:value={searchQuery}
         oninput={() => {
-          showAll = false;
+          extraPages = 0;
         }}
         data-testid="tags-search-input"
       />
@@ -120,20 +177,47 @@
       </p>
     {/if}
 
-    <!-- Tags list -->
-    {#each visibleTags as tag (tag.id)}
-      <TagFilterRow id={tag.id} name={tag.name} checked={selectedIds.includes(tag.id)} onToggle={toggleTag} />
-    {/each}
+    {#if isTree && !searching}
+      <!-- Selected tags the page leaves out, with their full path -->
+      {#each pinnedTags as tag (tag.id)}
+        <TagFilterRow id={tag.id} name={tag.name} checked onToggle={toggleTag} />
+      {/each}
+
+      <!-- Tag tree -->
+      {#each visibleTreeRows as row (row.key)}
+        <TagFilterRow
+          id={row.id}
+          name={row.node.name}
+          checked={selectedIds.includes(row.id)}
+          onToggle={toggleTag}
+          chevron={row.branch}
+          onChevron={() => toggleBranch(row.node)}
+          depth={row.node.depth}
+          inside={row.branch === 'closed' ? row.node.inside : undefined}
+        />
+      {/each}
+    {:else}
+      <!-- Tags list -->
+      {#each visibleTags as tag (tag.id)}
+        <TagFilterRow
+          id={tag.id}
+          name={isTree ? tagLevelName(tag.name) : tag.name}
+          checked={selectedIds.includes(tag.id)}
+          onToggle={toggleTag}
+          detail={isTree ? tagParentPath(tag.name) || undefined : undefined}
+        />
+      {/each}
+    {/if}
 
     <!-- Show more link -->
-    {#if !showAll && remainingCount > 0 && !searchQuery.trim()}
+    {#if remainingCount > 0}
       <button
         type="button"
         class="py-1 text-xs font-medium text-immich-primary dark:text-immich-dark-primary"
-        onclick={() => (showAll = true)}
+        onclick={() => extraPages++}
         data-testid="tags-show-more"
       >
-        {$t('filter_show_more', { values: { count: remainingCount } })}
+        {$t('filter_show_more', { values: { count: nextPageCount } })}
       </button>
     {/if}
   {/if}

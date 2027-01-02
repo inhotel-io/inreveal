@@ -1,20 +1,26 @@
 import {
-  AssetTypeEnum,
-  getFilterSuggestions,
-  getSearchSuggestions,
-  SearchSuggestionType,
-  type FilterSuggestionsPersonDto,
-} from '@immich/sdk';
-import {
   ALL_FILTER_SECTIONS,
   buildFilterContext,
   type FilterPanelConfig,
   type FilterState,
-} from '$lib/components/filter-panel/filter-panel';
-import { createUrl } from '$lib/utils';
-import { getPhotosPersonFilterId, getPhotosPersonFilterThumbnailUrl } from '$lib/utils/photos-filter-options';
+} from '#lib/components/filter-panel/filter-panel.ts';
+import { aspectClassesParam } from '#lib/gallery/filter-panel/aspect-class.ts';
+import { unidentifiedPeopleParam } from '#lib/gallery/filter-panel/unidentified-people.ts';
+import { isSharedFavoritesFilter } from '#lib/gallery/shared-favorites.ts';
+import { getPhotosPersonFilterId, getPhotosPersonFilterThumbnailUrl } from '#lib/utils/photos-filter-options.ts';
+import {
+  AssetTypeEnum,
+  SearchSuggestionType,
+  getFilterSuggestions,
+  getSearchSuggestions,
+  type FilterSuggestionsPersonDto,
+} from '@immich/sdk';
 
-function mapSuggestions(response: Awaited<ReturnType<typeof getFilterSuggestions>>, spaceId?: string) {
+function mapSuggestions(
+  response: Awaited<ReturnType<typeof getFilterSuggestions>>,
+  spaceId?: string,
+  sharedFavorites = false,
+) {
   return {
     countries: response.countries,
     cameraMakes: response.cameraMakes,
@@ -22,20 +28,23 @@ function mapSuggestions(response: Awaited<ReturnType<typeof getFilterSuggestions
     people: response.people.map((p: FilterSuggestionsPersonDto) => ({
       id: spaceId ? p.id : getPhotosPersonFilterId(p),
       name: p.name,
-      thumbnailUrl: spaceId
-        ? createUrl(`/shared-spaces/${spaceId}/people/${p.primaryProfile?.id ?? p.id}/thumbnail`)
-        : getPhotosPersonFilterThumbnailUrl(p),
+      thumbnailUrl: getPhotosPersonFilterThumbnailUrl(p, spaceId),
     })),
     ratings: response.ratings,
     mediaTypes: response.mediaTypes,
     hasUnnamedPeople: response.hasUnnamedPeople,
     hasFavorites: response.hasFavorites,
+    // Only a surface that sends withSharedFavorites offers them (the map does not).
+    hasSharedFavorites: sharedFavorites && response.hasSharedFavorites === true,
     hasAssetsInAlbum: response.hasAssetsInAlbum,
     hasAssetsNotInAlbum: response.hasAssetsNotInAlbum,
+    aspectClasses: response.aspectClasses,
+    hasUnidentifiedPeople: response.hasUnidentifiedPeople,
   };
 }
 
-export function buildMapFilterConfig(spaceId?: string): FilterPanelConfig {
+/** `sharedFavorites`: the Photos and Space timelines, which offer the "Shared favorites" chip (not the map). */
+export function buildMapFilterConfig(spaceId?: string, { sharedFavorites = false } = {}): FilterPanelConfig {
   const suggestionsProvider = async (filters: FilterState) => {
     const context = buildFilterContext(filters);
     const response = await getFilterSuggestions({
@@ -56,13 +65,16 @@ export function buildMapFilterConfig(spaceId?: string): FilterPanelConfig {
             ? AssetTypeEnum.Image
             : AssetTypeEnum.Video,
       isFavorite: filters.isFavorite,
-      isNotInAlbum: filters.isNotInAlbum === true ? true : undefined,
-      isInAlbum: filters.isInAlbum === true ? true : undefined,
+      withSharedFavorites: (sharedFavorites && isSharedFavoritesFilter(filters)) || undefined,
+      isNotInAlbum: filters.isNotInAlbum === true || undefined,
+      isInAlbum: filters.isInAlbum === true || undefined,
+      aspectClasses: aspectClassesParam(filters.aspectClasses),
+      hasUnidentifiedPeople: unidentifiedPeopleParam(filters.hasUnidentifiedPeople),
       takenAfter: context?.takenAfter,
       takenBefore: context?.takenBefore,
       ...(spaceId ? { spaceId } : { withSharedSpaces: true }),
     });
-    return mapSuggestions(response, spaceId);
+    return mapSuggestions(response, spaceId, sharedFavorites);
   };
 
   return {
@@ -70,7 +82,11 @@ export function buildMapFilterConfig(spaceId?: string): FilterPanelConfig {
     suggestionsProvider,
     // #910: the baseline is the same call with the filter arguments dropped, keeping only scope.
     baselineProvider: async () =>
-      mapSuggestions(await getFilterSuggestions({ ...(spaceId ? { spaceId } : { withSharedSpaces: true }) }), spaceId),
+      mapSuggestions(
+        await getFilterSuggestions({ ...(spaceId ? { spaceId } : { withSharedSpaces: true }) }),
+        spaceId,
+        sharedFavorites,
+      ),
     providers: {
       cities: (country: string, context) =>
         getSearchSuggestions({

@@ -1,8 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { Kysely } from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
-import { AssetType, AssetVisibility } from 'src/enum';
-import { DB } from 'src/schema';
+import { AssetType, AssetVisibility } from 'src/enum.js';
+import { DB } from 'src/schema/index.js';
 
 export interface AssetTelemetryByType {
   type: AssetType;
@@ -103,22 +103,22 @@ export class AppMetricsRepository {
     return {
       assetsByType: assetsByType.map((item) => ({
         type: item.type,
-        count: Number(item.count),
-        storageBytes: Number(item.storageBytes),
+        count: item.count,
+        storageBytes: item.storageBytes,
       })),
       usersByType: usersByType.map((item) => ({
         userId: item.userId,
         type: item.type,
-        count: Number(item.count),
-        storageBytes: Number(item.storageBytes),
+        count: item.count,
+        storageBytes: item.storageBytes,
       })),
       search: {
-        eligibleAssets: Number(search.eligibleAssets),
-        embeddedAssets: Number(search.embeddedAssets),
+        eligibleAssets: search.eligibleAssets,
+        embeddedAssets: search.embeddedAssets,
       },
       state: {
-        externalAssets: Number(state.externalAssets),
-        trashAssets: Number(state.trashAssets),
+        externalAssets: state.externalAssets,
+        trashAssets: state.trashAssets,
       },
     };
   }
@@ -130,9 +130,9 @@ export class AppMetricsRepository {
       .select((eb) => [
         eb.fn.countAll<number>().as('faces'),
         eb.fn
-          .count<number>('asset_face.personId')
+          .count<number>('asset_face.personGroupId')
           .distinct()
-          .filterWhere('asset_face.personId', 'is not', null)
+          .filterWhere('asset_face.personGroupId', 'is not', null)
           .as('people'),
       ])
       .where('asset_face.deletedAt', 'is', null)
@@ -142,8 +142,8 @@ export class AppMetricsRepository {
       .executeTakeFirstOrThrow();
 
     return {
-      faces: Number(result.faces),
-      people: Number(result.people),
+      faces: result.faces,
+      people: result.people,
     };
   }
 }

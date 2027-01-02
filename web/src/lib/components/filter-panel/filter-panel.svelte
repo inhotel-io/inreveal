@@ -1,39 +1,39 @@
 <script lang="ts">
+  import AspectFilter from '#lib/gallery/filter-panel/aspect-filter.svelte';
+  import UnidentifiedPeopleFilter from '#lib/gallery/filter-panel/unidentified-people-filter.svelte';
   import { Icon } from '@immich/ui';
-  import { browser } from '$app/environment';
-  import { SvelteSet } from 'svelte/reactivity';
-  import { t } from 'svelte-i18n';
   import { mdiClose, mdiTune } from '@mdi/js';
-  import { untrack } from 'svelte';
-  import type {
-    FilterPanelConfig,
-    FilterSection as FilterSectionType,
-    FilterState,
-    FilterSuggestionsResponse,
-    PersonOption,
-    TagOption,
-  } from './filter-panel';
+  import { untrack, type Snippet } from 'svelte';
+  import { t } from 'svelte-i18n';
+  import { SvelteSet } from 'svelte/reactivity';
+  import { browser } from '$app/env';
+  import AlbumsFilter from './albums-filter.svelte';
+  import CameraFilter from './camera-filter.svelte';
+  import FavoritesFilter from './favorites-filter.svelte';
+  import { getSectionAvailability, type SectionAvailability } from './filter-availability';
   import {
     ALL_FILTER_SECTIONS,
+    PRE_LEDGER_FILTER_SECTIONS,
     buildFilterContext,
     createFilterState,
     getActiveFilterCount,
     loadFilterCollapsed,
-    PRE_LEDGER_FILTER_SECTIONS,
     saveFilterCollapsed,
+    type FilterPanelConfig,
+    type FilterSection as FilterSectionType,
+    type FilterState,
+    type FilterSuggestionsResponse,
+    type PersonOption,
+    type TagOption,
   } from './filter-panel';
-  import { getSectionAvailability, type SectionAvailability } from './filter-availability';
-  import FilterSection from './filter-section.svelte';
   import FilterSectionMenu from './filter-section-menu.svelte';
-  import TemporalPicker from './temporal-picker.svelte';
-  import PeopleFilter from './people-filter.svelte';
+  import FilterSection from './filter-section.svelte';
   import LocationFilter from './location-filter.svelte';
-  import CameraFilter from './camera-filter.svelte';
-  import TagsFilter from './tags-filter.svelte';
-  import RatingFilter from './rating-filter.svelte';
   import MediaTypeFilter from './media-type-filter.svelte';
-  import FavoritesFilter from './favorites-filter.svelte';
-  import AlbumsFilter from './albums-filter.svelte';
+  import PeopleFilter from './people-filter.svelte';
+  import RatingFilter from './rating-filter.svelte';
+  import TagsFilter from './tags-filter.svelte';
+  import TemporalPicker from './temporal-picker.svelte';
   import TextFilter from './text-filter.svelte';
 
   interface Props {
@@ -52,6 +52,8 @@
     // reclaims the horizontal space (used on timeline pages). When false, the built-in collapsed
     // button is shown (default; used e.g. by the map's filter drawer).
     externalToggle?: boolean;
+    /** A surface's own block above the sections (the Photos library view, #1038); not one of the sections. */
+    top?: Snippet;
   }
 
   let {
@@ -66,11 +68,12 @@
     persistCollapsed = true,
     collapsed = $bindable(),
     externalToggle = false,
+    top,
   }: Props = $props();
 
   // Respect persistCollapsed for the initial value when the parent doesn't control `collapsed`.
   if (collapsed === undefined) {
-    collapsed = persistCollapsed ? loadFilterCollapsed() : false;
+    collapsed = persistCollapsed && loadFilterCollapsed();
   }
 
   const providers = config.providers ?? {};
@@ -96,9 +99,12 @@
   // dimensions added for #858 stay out of it — see the #858 design doc §3.3. `state` / `lensModel` /
   // `ownerId` join them for the same reason: they only ever arrive from a contextual filter, typed
   // search or a link, and turning the disable behaviour on for those arrivals is a separate UX call.
-  let filterContext = $derived(
-    buildFilterContext(filters, ['country', 'state', 'city', 'make', 'model', 'lensModel', 'ownerId', 'mediaType']),
-  );
+  const narrowingContext = (state: FilterState) =>
+    buildFilterContext(state, ['country', 'state', 'city', 'make', 'model', 'lensModel', 'ownerId', 'mediaType']);
+  let filterContext = $derived(narrowingContext(filters));
+  // The same question for the filters the lists on screen were fetched with, which lag `filters` during a refetch:
+  // without it, removing a filter opens an emptied section on "nothing found" before the new list arrives.
+  let suggestionsNarrowed = $state(false);
   // country / state / city are ONE filter — `handleLocationChange` replaces all three on any click —
   // so the whole group is self-excluded here and the drill-down parent is passed explicitly instead.
   // A city list narrowed by a state that the very next click clears would be a lie.
@@ -133,8 +139,11 @@
       rating: filters.rating,
       mediaType: filters.mediaType,
       isFavorite: filters.isFavorite,
+      sharedFavorites: filters.sharedFavorites,
       isNotInAlbum: filters.isNotInAlbum,
       isInAlbum: filters.isInAlbum,
+      aspectClasses: filters.aspectClasses,
+      hasUnidentifiedPeople: filters.hasUnidentifiedPeople,
       sortOrder: filters.sortOrder,
       dateAfter: filters.dateAfter,
       dateBefore: filters.dateBefore,
@@ -184,6 +193,7 @@
           // `currentSuggestions` below, never the controls. See spec §2.4.
           hasUnnamedPeople = result.hasUnnamedPeople;
           currentSuggestions = result;
+          suggestionsNarrowed = narrowingContext(currentFilters) !== undefined;
           if (getActiveFilterCount(currentFilters) === 0) {
             // Mounted clean, so this response is already the no-filters baseline — no second request.
             baseline = result;
@@ -387,6 +397,7 @@
     media: $t('media_type'),
     favorites: $t('favorites'),
     albums: $t('albums'),
+    aspect: $t('filter_aspect_ratio'),
     text: $t('filter_text'),
   });
 
@@ -399,12 +410,12 @@
   type StoredSectionSet = string[] | { selected?: string[]; known?: string[] };
 
   /**
-   * The stored record behind a section set. It is scoped to the browser, not to the surface:
-   * album detail and the album asset picker share a storage key but offer different section
-   * lists, so entries this surface does not render are carried through untouched rather than
-   * intersected away — otherwise the shorter surface forgets them and the longer one keeps
-   * treating them as brand new (#797).
-   */
+  The stored record behind a section set. It is scoped to the browser, not to the surface:
+  album detail and the album asset picker share a storage key but offer different section
+  lists, so entries this surface does not render are carried through untouched rather than
+  intersected away — otherwise the shorter surface forgets them and the longer one keeps
+  treating them as brand new (#797).
+  */
   interface SectionLedger {
     selected: FilterSectionType[];
     known: FilterSectionType[];
@@ -659,7 +670,7 @@
   function hasActiveFilter(section: string): boolean {
     switch (section) {
       case 'people': {
-        return filters.personIds.length > 0;
+        return filters.personIds.length > 0 || filters.hasUnidentifiedPeople === true;
       }
       case 'location': {
         // `state` counts: it is part of the same one-filter group, and without it a state-only
@@ -684,6 +695,9 @@
       }
       case 'albums': {
         return filters.isNotInAlbum === true || filters.isInAlbum === true;
+      }
+      case 'aspect': {
+        return (filters.aspectClasses?.length ?? 0) > 0;
       }
       case 'timeline': {
         return (
@@ -796,6 +810,7 @@
         </div>
 
         <div class="pt-4">
+          {@render top?.()}
           {#each renderableSections as section (section)}
             {#if visibleSections.has(section)}
               <!-- The "(0)" / disable gate answers "has a CROSS-SECTION filter narrowed the panel?",
@@ -813,7 +828,8 @@
                 expanded={expandedSections.has(section)}
                 onToggleExpanded={() => toggleSectionExpanded(section)}
                 count={config.suggestionsProvider
-                  ? (section === 'timeline' || filterContext) && availability.get(section) === 'empty'
+                  ? (section === 'timeline' || filterContext || suggestionsNarrowed) &&
+                    availability.get(section) === 'empty'
                     ? 0
                     : undefined
                   : filterContext
@@ -840,6 +856,11 @@
                     onMonthSelect={handleMonthSelect}
                   />
                 {:else if section === 'people'}
+                  <UnidentifiedPeopleFilter
+                    selected={filters.hasUnidentifiedPeople === true}
+                    available={currentSuggestions?.hasUnidentifiedPeople}
+                    onChange={(value) => updateFilters({ ...filters, hasUnidentifiedPeople: value })}
+                  />
                   <PeopleFilter
                     {people}
                     selectedIds={filters.personIds}
@@ -898,8 +919,14 @@
                 {:else if section === 'favorites'}
                   <FavoritesFilter
                     selected={filters.isFavorite}
-                    onToggle={(value) => {
-                      updateFilters({ ...filters, isFavorite: value });
+                    shared={filters.sharedFavorites}
+                    showShared={currentSuggestions?.hasSharedFavorites === true}
+                    onToggle={(value, shared) => {
+                      updateFilters({
+                        ...filters,
+                        isFavorite: value,
+                        sharedFavorites: (value === true && shared) || undefined,
+                      });
                     }}
                   />
                 {:else if section === 'albums'}
@@ -908,10 +935,18 @@
                     onChange={(value) => {
                       updateFilters({
                         ...filters,
-                        isInAlbum: value === 'has' ? true : undefined,
-                        isNotInAlbum: value === 'none' ? true : undefined,
+                        isInAlbum: value === 'has' || undefined,
+                        isNotInAlbum: value === 'none' || undefined,
                       });
                     }}
+                  />
+                {:else if section === 'aspect'}
+                  <AspectFilter
+                    selected={filters.aspectClasses ?? []}
+                    available={config.suggestionsProvider && currentSuggestions
+                      ? (currentSuggestions.aspectClasses ?? [])
+                      : undefined}
+                    onChange={(value) => updateFilters({ ...filters, aspectClasses: value })}
                   />
                 {:else if section === 'text'}
                   <TextFilter

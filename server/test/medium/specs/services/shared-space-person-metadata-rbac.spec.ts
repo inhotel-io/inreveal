@@ -1,31 +1,33 @@
 import { Kysely } from 'kysely';
-import { AssetVisibility, JobStatus, SharedSpaceRole } from 'src/enum';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { ConfigRepository } from 'src/repositories/config.repository';
-import { DatabaseRepository } from 'src/repositories/database.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
-import { DB } from 'src/schema';
-import { SharedSpaceService } from 'src/services/shared-space.service';
-import { asDateString } from 'src/utils/date';
-import { newMediumService } from 'test/medium.factory';
-import { factory, newEmbedding } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
-import { Mocked } from 'vitest';
+import { AssetVisibility, JobStatus, SharedSpaceRole } from 'src/enum.js';
+import { GalleryAssetRepository } from 'src/gallery/repositories/gallery-asset.repository.js';
+import { AssetRepository } from 'src/repositories/asset.repository.js';
+import { ConfigRepository } from 'src/repositories/config.repository.js';
+import { DatabaseRepository } from 'src/repositories/database.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+import { DB } from 'src/schema/index.js';
+import { SharedSpaceService } from 'src/services/shared-space.service.js';
+import { asDateString } from 'src/utils/date.js';
+import { newMediumService, updatePersonForTest } from 'test/medium.factory.js';
+import { factory, newEmbedding } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const setup = (db?: Kysely<DB>) => {
   const { ctx, sut } = newMediumService(SharedSpaceService, {
     database: db || defaultDatabase,
     real: [
       AssetRepository,
+      GalleryAssetRepository,
       // L7: removeMember wraps the membership delete + owned-album unlink in
-      // this.databaseRepository.transaction() — needs a real connection to the test DB.
+      // this.databaseRepository.runInTransaction() — needs a real connection to the test DB.
       DatabaseRepository,
       SharedSpaceRepository,
       FaceIdentityRepository,
@@ -35,7 +37,7 @@ const setup = (db?: Kysely<DB>) => {
     ],
     mock: [LoggingRepository, JobRepository],
   });
-  const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobs = ctx.getMock(JobRepository);
   jobs.queue.mockResolvedValue();
   jobs.queueAll.mockResolvedValue();
   return { ctx, sut, faceIdentityRepository: ctx.get(FaceIdentityRepository) };
@@ -76,10 +78,10 @@ const createRecognizedFace = async (
     });
   }
 
-  const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+  const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
   await ctx.database.insertInto('face_search').values({ faceId, embedding: newEmbedding() }).execute();
 
-  const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+  const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
   await faceIdentityRepository.linkFace({ assetFaceId: faceId, identityId: identity.id, source: 'owner-person' });
 
   if (input.sharePersonMetadata === false && input.spaceId) {
@@ -113,6 +115,15 @@ const getSpacePersonById = async (ctx: ReturnType<typeof setup>['ctx'], personId
     .executeTakeFirstOrThrow();
 };
 
+/** The member who bridges the two spaces typed the source space's name and birthday (#1317). */
+const markTypedBy = async (ctx: ReturnType<typeof setup>['ctx'], spacePersonId: string, userId: string) => {
+  await ctx.database
+    .updateTable('shared_space_person')
+    .set({ nameSource: 'manual', nameSetById: userId, birthDateSource: 'manual', birthDateSetById: userId })
+    .where('id', '=', spacePersonId)
+    .execute();
+};
+
 const createSpaceNameBridge = async (input?: {
   sourceName?: string;
   targetOwnedByOther?: boolean;
@@ -132,6 +143,7 @@ const createSpaceNameBridge = async (input?: {
   });
   await sut.handleSharedSpaceFaceMatch({ spaceId: sourceSpace.id, assetId: face.asset.id });
   const sourceSpacePerson = await getOnlySpacePerson(ctx, sourceSpace.id);
+  await markTypedBy(ctx, sourceSpacePerson.id, member.id);
 
   const { space: targetSpace } = await ctx.newSharedSpace({ createdById: otherOwner.id });
   await ctx.newSharedSpaceMember({ spaceId: targetSpace.id, userId: otherOwner.id, role: SharedSpaceRole.Owner });
@@ -184,6 +196,7 @@ const createLinkedLibrarySpaceNameBridge = async (input?: {
   await ctx.newSharedSpaceLibrary({ spaceId: sourceSpace.id, libraryId: library.id, addedById: source.id });
   await sut.handleSharedSpaceLibraryFaceSync({ spaceId: sourceSpace.id, libraryId: library.id });
   const sourceSpacePerson = await getOnlySpacePerson(ctx, sourceSpace.id);
+  await markTypedBy(ctx, sourceSpacePerson.id, member.id);
 
   const { space: targetSpace } = await ctx.newSharedSpace({ createdById: otherOwner.id });
   await ctx.newSharedSpaceMember({ spaceId: targetSpace.id, userId: otherOwner.id, role: SharedSpaceRole.Owner });
@@ -214,7 +227,10 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
     });
     const { asset: secondAsset } = await ctx.newAsset({ ownerId: user.id });
     await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: secondAsset.id, addedById: user.id });
-    const { result: secondFaceId } = await ctx.newAssetFace({ assetId: secondAsset.id, personId: first.person.id });
+    const { result: secondFaceId } = await ctx.newAssetFace({
+      assetId: secondAsset.id,
+      personGroupId: first.person.personGroupId,
+    });
     await ctx.database.insertInto('face_search').values({ faceId: secondFaceId, embedding: newEmbedding() }).execute();
     await faceIdentityRepository.replaceFaceIdentity({
       assetFaceId: secondFaceId,
@@ -297,7 +313,7 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
     expect(person.birthDateSource).toBe('none');
   });
 
-  it('carries a member-visible inherited space name into a new space created by that member', async () => {
+  it('does not carry a name into a space its author is not a member of (#1317)', async () => {
     const { ctx, sut, faceIdentityRepository } = setup();
     const { user: source } = await ctx.newUser();
     const { user: member } = await ctx.newUser();
@@ -331,10 +347,8 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
       .selectAll()
       .where('spaceId', '=', targetSpace.id)
       .executeTakeFirstOrThrow();
-    expect(targetSpacePerson.name).toBe('John');
-    expect(targetSpacePerson.nameSource).toBe('inherited');
-    expect(targetSpacePerson.nameSourceProfileType).toBe('space-person');
-    expect(targetSpacePerson.nameSourceProfileId).toBe(sourceSpacePerson.id);
+    expect(targetSpacePerson.name).toBe('');
+    expect(targetSpacePerson.nameSource).toBe('none');
   });
 
   it('does not carry a space name from a source space hidden from the member timeline', async () => {
@@ -610,7 +624,11 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
     await sut.handleSharedSpaceLibraryFaceSync({ spaceId: targetSpace.id, libraryId: library.id });
     const targetSpacePerson = await getOnlySpacePerson(ctx, targetSpace.id);
 
-    await sut.updateSpacePerson(authFor(source), sourceSpace.id, sourceSpacePerson.id, { name: 'Johnny' });
+    await ctx.database
+      .updateTable('shared_space_person')
+      .set({ name: 'Johnny' })
+      .where('id', '=', sourceSpacePerson.id)
+      .execute();
     await sut.backfillSpacePersonMetadata({ identityId: face.identity.id, limit: 1000 });
 
     const renamed = await getSpacePersonById(ctx, targetSpacePerson.id);
@@ -632,11 +650,7 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
     await sut.handleSharedSpaceLibraryFaceSync({ spaceId: targetSpace.id, libraryId: library.id });
     const targetSpacePerson = await getOnlySpacePerson(ctx, targetSpace.id);
     const { person: fallback } = await ctx.newPerson({ ownerId: member.id, name: 'Local John' });
-    await ctx.database
-      .updateTable('person')
-      .set({ identityId: face.identity.id })
-      .where('id', '=', fallback.id)
-      .execute();
+    await updatePersonForTest(ctx.database, fallback.personGroupId, { identityId: face.identity.id });
 
     await sut.remove(authFor(source), sourceSpace.id);
     await sut.backfillSpacePersonMetadata({ identityId: face.identity.id, limit: 1000 });
@@ -645,7 +659,7 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
     expect(updated.name).toBe('Local John');
     expect(updated.nameSource).toBe('inherited');
     expect(updated.nameSourceProfileType).toBe('user-person');
-    expect(updated.nameSourceProfileId).toBe(fallback.id);
+    expect(updated.nameSourceProfileId).toBe(fallback.personGroupId);
   });
 
   it('keeps manual linked-library target-space metadata when the inherited source space is deleted', async () => {
@@ -816,7 +830,11 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
   it('updates from a renamed source space person and then clears after that source space is deleted', async () => {
     const { ctx, sut, face, source, sourceSpace, sourceSpacePerson, targetSpacePerson } = await createSpaceNameBridge();
 
-    await sut.updateSpacePerson(authFor(source), sourceSpace.id, sourceSpacePerson.id, { name: 'Johnny' });
+    await ctx.database
+      .updateTable('shared_space_person')
+      .set({ name: 'Johnny' })
+      .where('id', '=', sourceSpacePerson.id)
+      .execute();
     await sut.backfillSpacePersonMetadata({ identityId: face.identity.id, limit: 1000 });
 
     const renamed = await getSpacePersonById(ctx, targetSpacePerson.id);
@@ -835,11 +853,7 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
   it('falls back to a current target member personal name when a source space name disappears', async () => {
     const { ctx, sut, face, source, member, sourceSpace, targetSpacePerson } = await createSpaceNameBridge();
     const { person: fallback } = await ctx.newPerson({ ownerId: member.id, name: 'Local John' });
-    await ctx.database
-      .updateTable('person')
-      .set({ identityId: face.identity.id })
-      .where('id', '=', fallback.id)
-      .execute();
+    await updatePersonForTest(ctx.database, fallback.personGroupId, { identityId: face.identity.id });
 
     await sut.remove(authFor(source), sourceSpace.id);
     await sut.backfillSpacePersonMetadata({ identityId: face.identity.id, limit: 1000 });
@@ -848,7 +862,7 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
     expect(updated.name).toBe('Local John');
     expect(updated.nameSource).toBe('inherited');
     expect(updated.nameSourceProfileType).toBe('user-person');
-    expect(updated.nameSourceProfileId).toBe(fallback.id);
+    expect(updated.nameSourceProfileId).toBe(fallback.personGroupId);
   });
 
   it('keeps a manual target-space name when the inherited source space is deleted', async () => {
@@ -909,7 +923,7 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
     const privateAfterDelete = await ctx.database
       .selectFrom('person')
       .selectAll()
-      .where('id', '=', face.person.id)
+      .where('personGroupId', '=', face.person.personGroupId)
       .executeTakeFirstOrThrow();
     const targetPeople = await ctx.database
       .selectFrom('shared_space_person')
@@ -1143,11 +1157,7 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
       personName: 'Owner Candidate',
     });
     const { person: memberPerson } = await ctx.newPerson({ ownerId: member.id, name: 'Viewer Candidate' });
-    await ctx.database
-      .updateTable('person')
-      .set({ identityId: ownerFace.identity.id })
-      .where('id', '=', memberPerson.id)
-      .execute();
+    await updatePersonForTest(ctx.database, memberPerson.personGroupId, { identityId: ownerFace.identity.id });
 
     await sut.handleSharedSpaceFaceMatch({ spaceId: space.id, assetId: ownerFace.asset.id });
 
@@ -1157,7 +1167,7 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
       .where('spaceId', '=', space.id)
       .executeTakeFirstOrThrow();
     expect(spacePerson.name).toBe('Owner Candidate');
-    expect(spacePerson.nameSourceProfileId).toBe(ownerFace.person.id);
+    expect(spacePerson.nameSourceProfileId).toBe(ownerFace.person.personGroupId);
   });
 
   it('uses the asset adder when same-role contributors conflict', async () => {
@@ -1179,11 +1189,7 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
       ownerId: assetAdder.id,
       name: 'Asset Adder Candidate',
     });
-    await ctx.database
-      .updateTable('person')
-      .set({ identityId: sourceFace.identity.id })
-      .where('id', '=', assetAdderPerson.id)
-      .execute();
+    await updatePersonForTest(ctx.database, assetAdderPerson.personGroupId, { identityId: sourceFace.identity.id });
 
     await sut.handleSharedSpaceFaceMatch({ spaceId: space.id, assetId: sourceFace.asset.id });
 
@@ -1193,7 +1199,7 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
       .where('spaceId', '=', space.id)
       .executeTakeFirstOrThrow();
     expect(spacePerson.name).toBe('Asset Adder Candidate');
-    expect(spacePerson.nameSourceProfileId).toBe(assetAdderPerson.id);
+    expect(spacePerson.nameSourceProfileId).toBe(assetAdderPerson.personGroupId);
   });
 
   it('does not inherit ambiguous same-rank conflicting member names', async () => {
@@ -1210,11 +1216,7 @@ describe('SharedSpaceService shared-space person metadata RBAC', () => {
       personName: 'First Candidate',
     });
     const { person: secondPerson } = await ctx.newPerson({ ownerId: second.id, name: 'Second Candidate' });
-    await ctx.database
-      .updateTable('person')
-      .set({ identityId: firstFace.identity.id })
-      .where('id', '=', secondPerson.id)
-      .execute();
+    await updatePersonForTest(ctx.database, secondPerson.personGroupId, { identityId: firstFace.identity.id });
     const spacePerson = await ctx.database
       .insertInto('shared_space_person')
       .values({ spaceId: space.id, identityId: firstFace.identity.id, name: '', type: 'person' })

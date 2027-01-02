@@ -1,21 +1,27 @@
-import type { FilterState } from '$lib/components/filter-panel/filter-panel';
+import type { FilterState } from '#lib/components/filter-panel/filter-panel.ts';
+import { decodeAspectParam, encodeAspectParam } from '#lib/gallery/filter-panel/aspect-class.ts';
+import {
+  decodeUnidentifiedPeopleParam,
+  encodeUnidentifiedPeopleParam,
+} from '#lib/gallery/filter-panel/unidentified-people.ts';
+import { isSharedFavoritesFilter } from '#lib/gallery/shared-favorites.ts';
 
 /**
- * Bounds the URL length when a long free-text value is used as a filter (E13).
- *
- * Applies to ALL THREE free-text filters — description, filename and OCR — symmetrically on encode
- * and decode. A pasted 10KB value would otherwise go straight into the URL, and reverse proxies
- * commonly cap request headers at ~8KB. `text-filter.svelte` mirrors it as the inputs' `maxlength`.
- */
+Bounds the URL length when a long free-text value is used as a filter (E13).
+
+Applies to ALL THREE free-text filters — description, filename and OCR — symmetrically on encode
+and decode. A pasted 10KB value would otherwise go straight into the URL, and reverse proxies
+commonly cap request headers at ~8KB. `text-filter.svelte` mirrors it as the inputs' `maxlength`.
+*/
 export const TEXT_FILTER_PARAM_MAX_LENGTH = 200;
 
 /**
- * Clamp a free-text filter value to TEXT_FILTER_PARAM_MAX_LENGTH **code points**.
- *
- * NOT `.slice(0, n)`: that cuts UTF-16 code units, so an emoji (or any astral character) straddling
- * the boundary is split into a lone surrogate — which is not serializable, so URLSearchParams emits
- * U+FFFD in its place. That is a silent, irreversible corruption of the user's last character.
- */
+Clamp a free-text filter value to TEXT_FILTER_PARAM_MAX_LENGTH **code points**.
+
+NOT `.slice(0, n)`: that cuts UTF-16 code units, so an emoji (or any astral character) straddling
+the boundary is split into a lone surrogate — which is not serializable, so URLSearchParams emits
+U+FFFD in its place. That is a silent, irreversible corruption of the user's last character.
+*/
 function clampTextFilterParam(value: string | undefined): string | undefined {
   if (value === undefined) {
     return undefined;
@@ -44,6 +50,8 @@ export const FILTER_URL_PARAMS = [
   'album',
   'albumId',
   'owner',
+  'aspect',
+  'unidentified',
   'rating',
   'from',
   'to',
@@ -69,8 +77,11 @@ export type DecodedFilterState = Partial<
     | 'ocr'
     | 'mediaType'
     | 'isFavorite'
+    | 'sharedFavorites'
     | 'isNotInAlbum'
     | 'isInAlbum'
+    | 'aspectClasses'
+    | 'hasUnidentifiedPeople'
     | 'rating'
     | 'dateAfter'
     | 'dateBefore'
@@ -114,11 +125,11 @@ export function encodeFilterParams(params: URLSearchParams, filters: FilterState
     params.set('type', filters.mediaType);
   }
   if (filters.isFavorite !== undefined) {
-    params.set('favorite', String(filters.isFavorite));
+    params.set('favorite', isSharedFavoritesFilter(filters) ? 'shared' : String(filters.isFavorite));
   }
 
   // albumId takes precedence over the has/none album filter, mirroring the server
-  // (asset.repository.ts guards isInAlbum/isNotInAlbum with `&& !options.albumId`). Emitting
+  // (gallery/utils/time-bucket-filter.ts guards isInAlbum/isNotInAlbum with `&& !options.albumId`). Emitting
   // both would be a contradiction the server silently resolves in albumId's favour anyway.
   const albumId = filters.albumId?.trim();
   if (albumId) {
@@ -128,6 +139,9 @@ export function encodeFilterParams(params: URLSearchParams, filters: FilterState
   } else if (filters.isInAlbum === true) {
     params.set('album', 'has');
   }
+
+  encodeAspectParam(params, filters.aspectClasses);
+  encodeUnidentifiedPeopleParam(params, filters.hasUnidentifiedPeople);
 
   if (filters.rating !== undefined) {
     params.set('rating', String(filters.rating));
@@ -184,9 +198,13 @@ export function decodeFilterParams(url: URL): DecodedFilterState {
   if (mediaType) {
     result.mediaType = mediaType;
   }
-  const favorite = parseFavorite(url.searchParams.get('favorite'));
+  const favoriteParam = url.searchParams.get('favorite');
+  const favorite = parseFavorite(favoriteParam);
   if (favorite !== undefined) {
     result.isFavorite = favorite;
+  }
+  if (favoriteParam === 'shared') {
+    result.sharedFavorites = true;
   }
 
   // Mirror the encoder + the server: albumId wins, so never surface a has/none flag beside it.
@@ -198,6 +216,9 @@ export function decodeFilterParams(url: URL): DecodedFilterState {
       result.isInAlbum = true;
     }
   }
+
+  result.aspectClasses = decodeAspectParam(url.searchParams.get('aspect'));
+  result.hasUnidentifiedPeople = decodeUnidentifiedPeopleParam(url);
 
   const rating = parseRating(url.searchParams.get('rating'));
   if (rating !== undefined) {
@@ -258,10 +279,10 @@ function parseRating(value: string | null): number | undefined {
 }
 
 /**
- * A 4-digit calendar year. Bounded rather than "any integer" so a hand-typed or fuzzed `?year=0` /
- * `?year=99999` can't reach `new Date(Date.UTC(year, …))` in buildFilterContext and produce a
- * nonsense takenAfter/takenBefore that quietly matches nothing.
- */
+A 4-digit calendar year. Bounded rather than "any integer" so a hand-typed or fuzzed `?year=0` /
+`?year=99999` can't reach `new Date(Date.UTC(year, …))` in buildFilterContext and produce a
+nonsense takenAfter/takenBefore that quietly matches nothing.
+*/
 function parseYearParam(value: string | null): number | undefined {
   return parseBoundedInteger(value, 1000, 9999);
 }
@@ -285,7 +306,8 @@ function parseMediaType(value: string | null): 'image' | 'video' | undefined {
 }
 
 function parseFavorite(value: string | null): boolean | undefined {
-  if (value === 'true') {
+  // `shared` is the Favorites filter's third value: my favorites plus the ones members share with a space.
+  if (value === 'true' || value === 'shared') {
     return true;
   }
   if (value === 'false') {

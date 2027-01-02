@@ -10,7 +10,7 @@ import type {
 } from '../types';
 
 export type ConfidenceSurface =
-  'branding' | 'docker' | 'ml' | 'mobile' | 'ownership' | 'release';
+  'branding' | 'docker' | 'ml' | 'ownership' | 'release';
 
 export type ConfidenceSurfaceMatch = {
   surface: ConfidenceSurface;
@@ -81,13 +81,10 @@ const surfaceGlobs: Record<ConfidenceSurface, string[]> = {
     'server/src/dtos/system-config.dto.ts',
     'server/src/config.ts',
   ],
-  mobile: ['mobile/**'],
   ownership: ['docs/fork/ownership.yml'],
   release: [
     '.github/workflows/gallery-rc-build.yml',
     '.github/workflows/gallery-release-server-only.yml',
-    '.github/workflows/gallery-release-mobile.yml',
-    '.github/workflows/gallery-build-mobile.yml',
   ],
 };
 
@@ -108,44 +105,6 @@ const workflowAssertions: Record<string, WorkflowAssertionOptions> = {
     brandingBeforeMarkers: ['docker/build-push-action'],
     requireServerImage: true,
     requireMlImage: true,
-  },
-  '.github/workflows/gallery-release-mobile.yml': {
-    requireDispatch: true,
-    requiredDispatchInputs: ['version'],
-    requiredWorkflowReferences: ['gallery-build-mobile.yml'],
-  },
-  '.github/workflows/gallery-build-mobile.yml': {
-    requireDispatch: true,
-    requiredDispatchInputs: ['environment', 'version', 'build_target'],
-    requireBranding: true,
-    brandingBeforeMarkers: ['Build signed Android App Bundle', 'flutter build'],
-  },
-  '.github/workflows/gallery-mobile-smoke.yml': {
-    requireDispatch: true,
-    requiredDispatchInputs: ['ref'],
-    requireBranding: true,
-    brandingBeforeMarkers: [
-      'mise //mobile:codegen:translation',
-      'mise //mobile:codegen:dart',
-      'mise //mobile:codegen:pigeon',
-      'mise //mobile:analyze',
-      'mise //mobile:test',
-      'flutter build apk --debug',
-    ],
-    requiredWorkflowReferences: [
-      'immich-app/devtools/actions/use-mise',
-      'flutter pub get',
-      'mise //mobile:codegen:translation',
-      'mise //mobile:codegen:dart',
-      'mise //mobile:codegen:pigeon',
-      'tj-actions/verify-changed-files',
-      'mobile/**/*.g.dart',
-      'mobile/**/*.gr.dart',
-      'mobile/**/*.drift.dart',
-      'mise //mobile:analyze',
-      'mise //mobile:test',
-      'flutter build apk --debug',
-    ],
   },
   '.github/workflows/gallery-ml-smoke.yml': {
     requireDispatch: true,
@@ -222,20 +181,6 @@ export function renderRequiredConfidenceChecks(
           name: 'gallery-ml-smoke',
           slice: 5,
           reason: reasonFor('docker', 'ml'),
-        },
-        availability,
-      ),
-    );
-  }
-  if (bySurface.has('mobile') || bySurface.has('branding')) {
-    details.push(
-      renderPlannedCheck(
-        {
-          kind: 'workflow',
-          name: 'gallery-mobile-smoke.yml',
-          slice: 4,
-          reason: reasonFor('mobile', 'branding'),
-          command: `gh workflow run gallery-mobile-smoke.yml --ref rebase/upstream-batch-${batch}`,
         },
         availability,
       ),
@@ -320,9 +265,7 @@ export function validateGalleryWorkflowText(
     for (const marker of options.brandingBeforeMarkers ?? []) {
       const markerIndex = text.indexOf(marker);
       if (markerIndex === -1) {
-        details.push(
-          `${workflowPath} is missing mobile build marker ${marker}`,
-        );
+        details.push(`${workflowPath} is missing build marker ${marker}`);
         continue;
       }
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getAdminFaceThumbnailUrl } from '$lib/utils/people-utils';
+  import { getAdminFaceThumbnailUrl } from '#lib/utils/people-utils.ts';
   import {
     createFaceRepairOwnerPerson,
     getFaceRepairOwnerPeople,
@@ -13,7 +13,7 @@
 
   // Owner-scoped move-to-chosen-person picker (Slice 4). Reads the mockup
   // (specs/mockups/2026-07-10-face-cleanup-resolution-mockup.html #modalBg) as the visual source of truth:
-  // title "Move N faces to…", subtitle, a search box, owner-scoped rows (named people + unnamed clusters),
+  // title "Move N faces to...", subtitle, a search box, owner-scoped rows (named people + unnamed clusters),
   // a "Create new person" row once a query is typed, and a "No matches" empty state.
   export interface PersonPickerDestination {
     personId: string;
@@ -55,7 +55,7 @@
   // `lockOnMove` stays at its unreachable-toggle default (true) when the toggle is hidden — a caller that
   // opens the picker with showLock:false has no way to honour a lock either way, so the resolved destination
   // must say so truthfully rather than echoing a checkbox state the admin never saw or touched.
-  const effectiveLock = $derived(showLock ? lockOnMove : false);
+  const effectiveLock = $derived(showLock && lockOnMove);
 
   const unnamedLabel = () => $t('admin.face_cleanup_review_unnamed');
   const displayName = (name: string) => (name.trim() ? name : unnamedLabel());
@@ -174,8 +174,8 @@
 
       <div class="max-h-72 overflow-y-auto">
         {#each people as person (person.id)}
-          {@const suggested = person.id === suggestedPersonId}
-          {@const unnamed = !person.name.trim()}
+          {const suggested = $derived(person.id === suggestedPersonId)}
+          {const unnamed = $derived(!person.name.trim())}
           <button
             type="button"
             class="flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left hover:bg-gray-100 dark:hover:bg-gray-800"

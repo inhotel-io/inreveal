@@ -1,5 +1,5 @@
+import type { TimelineDate, TimelineDateTime, TimelineYearMonth } from '#lib/utils/timeline-util.ts';
 import type { AssetStackResponseDto, AssetVisibility } from '@immich/sdk';
-import type { TimelineDate, TimelineDateTime, TimelineYearMonth } from '$lib/utils/timeline-util';
 
 export type ViewportTopMonth = TimelineYearMonth | undefined | 'lead-in' | 'lead-out';
 
@@ -8,7 +8,8 @@ export type AssetApiGetTimeBucketRequest = Parameters<typeof import('@immich/sdk
 
 export type TimelineGrouping = 'year' | 'month' | 'day';
 export const DEFAULT_TIMELINE_GROUPING: TimelineGrouping = 'day';
-export type TimelineTemporalAnchor = { year: number; month?: number };
+/** `assetId` narrows it to one photo; `mark` points the month out once it is in view. */
+export type TimelineTemporalAnchor = { year: number; month?: number; assetId?: string; mark?: boolean };
 
 export type TimelineManagerOptions = Omit<AssetApiGetTimeBucketsRequest, 'bucketSize' | 'size'> & {
   grouping?: TimelineGrouping;
@@ -56,27 +57,22 @@ export interface Viewport {
   height: number;
 }
 
-export type ViewportXY = Viewport & {
-  x: number;
-  y: number;
-};
-
-export interface AddAsset {
+interface AddAsset {
   type: 'add';
   values: TimelineAsset[];
 }
 
-export interface UpdateAsset {
+interface UpdateAsset {
   type: 'update';
   values: TimelineAsset[];
 }
 
-export interface DeleteAsset {
+interface DeleteAsset {
   type: 'delete';
   values: string[];
 }
 
-export interface TrashAssets {
+interface TrashAssets {
   type: 'trash';
   values: string[];
 }
@@ -89,12 +85,6 @@ export type ScrubberMonth = {
   year: number;
   month: number;
   title: string;
-};
-
-export type TimelineManagerLayoutOptions = {
-  rowHeight?: number;
-  headerHeight?: number;
-  gap?: number;
 };
 
 export interface UpdateGeometryOptions {

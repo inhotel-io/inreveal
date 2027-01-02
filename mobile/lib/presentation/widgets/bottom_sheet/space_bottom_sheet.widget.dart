@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/constants/enums.dart';
-import 'package:immich_mobile/presentation/widgets/action_buttons/download_action_button.widget.dart';
-import 'package:immich_mobile/presentation/widgets/action_buttons/favorite_action_button.widget.dart';
-import 'package:immich_mobile/presentation/widgets/action_buttons/remove_from_space_action_button.widget.dart';
-import 'package:immich_mobile/presentation/widgets/action_buttons/share_action_button.widget.dart';
-import 'package:immich_mobile/presentation/widgets/action_buttons/share_link_action_button.widget.dart';
+import 'package:immich_mobile/presentation/actions/action.widget.dart';
+import 'package:immich_mobile/presentation/actions/asset_debug.action.dart';
+import 'package:immich_mobile/presentation/actions/download.action.dart';
+import 'package:immich_mobile/presentation/actions/favorite.action.dart';
+import 'package:immich_mobile/presentation/actions/remove_from_space.action.dart';
+import 'package:immich_mobile/presentation/actions/share.action.dart';
+import 'package:immich_mobile/presentation/actions/share_link.action.dart';
 import 'package:immich_mobile/presentation/widgets/bottom_sheet/base_bottom_sheet.widget.dart';
 import 'package:immich_mobile/presentation/widgets/collection/collection_picker.widget.dart';
 import 'package:immich_mobile/providers/timeline/multiselect.provider.dart';
@@ -53,19 +55,31 @@ class _SpaceBottomSheetState extends ConsumerState<SpaceBottomSheet> {
       maxChildSize: 0.85,
       shouldCloseOnMinExtent: false,
       actions: [
-        const ShareActionButton(source: ActionSource.timeline),
+        // ActionColumnButton throughout, matching every other BaseBottomSheet. ActionMenuItem is a
+        // left-aligned vertical MENU row built for the asset-viewer kebab menu; placed in this
+        // horizontal action Row it renders inconsistently next to the column tiles below. It is also
+        // the one ActionWidget subclass that never wires onSecondaryAction, and ShareAction is the
+        // only action that defines one — so using it here silently killed the long-press
+        // share-quality prompt.
+        const ActionColumnButton(action: AssetDebugAction(source: ActionSource.timeline)),
+        const ActionColumnButton(action: ShareAction(source: ActionSource.timeline)),
         if (multiselect.hasRemote) ...[
-          const DownloadActionButton(source: ActionSource.timeline),
-          const FavoriteActionButton(source: ActionSource.timeline),
+          const ActionColumnButton(action: DownloadAction(source: ActionSource.timeline)),
+          const ActionColumnButton(action: FavoriteAction(source: ActionSource.timeline)),
           // #1018: a link covering what the SPACE shows, contributions included. Same gate as
           // remove-from-space — the server authorizes a space-scoped link against Owner/Editor, so
           // offering it to a Viewer would only ever produce a rejected request.
-          if (_canEdit) ShareLinkActionButton(source: ActionSource.timeline, spaceId: widget.spaceId),
           if (_canEdit)
-            RemoveFromSpaceActionButton(
-              source: ActionSource.timeline,
-              spaceId: widget.spaceId,
-              onComplete: widget.onAssetsRemoved,
+            ActionColumnButton(
+              action: ShareLinkAction(source: ActionSource.timeline, spaceId: widget.spaceId),
+            ),
+          if (_canEdit)
+            ActionColumnButton(
+              action: RemoveFromSpaceAction(
+                source: ActionSource.timeline,
+                spaceId: widget.spaceId,
+                onComplete: widget.onAssetsRemoved,
+              ),
             ),
         ],
       ],

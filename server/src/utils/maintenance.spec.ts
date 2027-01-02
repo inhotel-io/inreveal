@@ -1,14 +1,14 @@
 import { jwtVerify } from 'jose';
-import { StorageCore } from 'src/cores/storage.core';
-import { StorageFolder } from 'src/enum';
-import { StorageRepository } from 'src/repositories/storage.repository';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { StorageCore } from 'src/cores/storage.core.js';
+import { StorageFolder } from 'src/enum.js';
+import { StorageRepository } from 'src/repositories/storage.repository.js';
 import {
   createMaintenanceLoginUrl,
   detectPriorInstall,
   generateMaintenanceSecret,
   signMaintenanceJwt,
-} from 'src/utils/maintenance';
-import { beforeAll, describe, expect, it, vi } from 'vitest';
+} from 'src/utils/maintenance.js';
 
 describe('generateMaintenanceSecret', () => {
   it('should return a hex string', () => {

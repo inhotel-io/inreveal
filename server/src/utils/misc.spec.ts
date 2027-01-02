@@ -1,27 +1,27 @@
-import { defaults, SystemConfig } from 'src/config';
-import { LoggingRepository } from 'src/repositories/logging.repository';
+import { describe, expect, it, vi } from 'vitest';
+import { defaults, type SystemConfig } from 'src/dtos/config.dto.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
 import {
+  ImmichStartupError,
   clamp,
   getCLIPModelInfo,
   getExternalDomain,
   getKeyByValue,
   getKeysDeep,
   getMethodNames,
-  globToSqlPattern,
   handlePromiseError,
-  ImmichStartupError,
-  isConnectionAborted,
   isDuplicateDetectionEnabled,
   isFaceImportEnabled,
   isFaceSuggestionEnabled,
   isFacialRecognitionEnabled,
   isOcrEnabled,
+  isPetRecognitionEnabled,
+  isRecognizablePetSpecies,
   isSmartSearchEnabled,
   isStartUpError,
   routeToErrorMessage,
   unsetDeep,
-} from 'src/utils/misc';
-import { describe, expect, it, vi } from 'vitest';
+} from 'src/utils/misc.js';
 
 describe('getKeysDeep', () => {
   it('should handle an empty object', () => {
@@ -73,15 +73,14 @@ describe('getKeysDeep', () => {
   });
 
   it('should treat image.presets and memories.types as the only empty-object defaults in the config tree', () => {
-    // `emptyObjectsAsLeaves` exists for sparse maps whose keys are data rather than schema:
-    // `memories.types` (per-type overrides) and `image.presets` (admin-named derived image presets).
-    // Both must round-trip through src/utils/config.ts as known keys with an empty default, so if a
-    // third one appears, make sure the key-diffing there still treats it the same way.
+    // `emptyObjectsAsLeaves` exists for sparse maps whose keys are data rather than schema: `memories.types` and
+    // inReveal's `image.presets`. If another default joins them, the config key-diffing call sites in
+    // src/utils/config.ts need to be revisited.
     const withoutOption = getKeysDeep(defaults);
     const withOption = getKeysDeep(defaults, [], { emptyObjectsAsLeaves: true });
 
-    expect(defaults.memories.types).toEqual({});
     expect(defaults.image.presets).toEqual({});
+    expect(defaults.memories.types).toEqual({});
     expect(withOption.filter((key) => !withoutOption.includes(key))).toEqual(['image.presets', 'memories.types']);
   });
 
@@ -113,22 +112,6 @@ describe('unsetDeep', () => {
 
   it('should clean up an empty property', () => {
     expect(unsetDeep({ foo: 'bar', nested: { enabled: true } }, 'nested.enabled')).toEqual({ foo: 'bar' });
-  });
-});
-
-describe('globToSqlPattern', () => {
-  const testCases = [
-    ['**/Raw/**', '%/Raw/%'],
-    ['**/abc/*.tif', '%/abc/%.tif'],
-    ['**/*.tif', '%/%.tif'],
-    ['**/*.jp?', '%/%.jp_'],
-    ['**/@eaDir/**', '%/@eaDir/%'],
-    ['**/._*', `%/._%`],
-    ['/absolute/path/**', `/absolute/path/%`],
-  ];
-
-  it.each(testCases)('should convert %s to %s', (input, expected) => {
-    expect(globToSqlPattern(input)).toEqual(expected);
   });
 });
 
@@ -262,6 +245,7 @@ const createMlConfig = (overrides: Partial<SystemConfig['machineLearning']> = {}
     clip: { enabled: true },
     facialRecognition: { enabled: true },
     ocr: { enabled: true },
+    petRecognition: { enabled: true },
     duplicateDetection: { enabled: true },
     ...overrides,
   }) as SystemConfig['machineLearning'];
@@ -306,6 +290,30 @@ describe('machine learning feature flags', () => {
 
     it('should return false when facial recognition is disabled', () => {
       expect(isFacialRecognitionEnabled(createMlConfig({ facialRecognition: { enabled: false } } as any))).toBe(false);
+    });
+  });
+
+  describe('isPetRecognitionEnabled', () => {
+    it('should return true when ML and pet recognition are both enabled', () => {
+      expect(isPetRecognitionEnabled(createMlConfig())).toBe(true);
+    });
+
+    it('should return false when ML is disabled', () => {
+      expect(isPetRecognitionEnabled(createMlConfig({ enabled: false }))).toBe(false);
+    });
+
+    it('should return false when pet recognition is disabled', () => {
+      expect(isPetRecognitionEnabled(createMlConfig({ petRecognition: { enabled: false } } as any))).toBe(false);
+    });
+  });
+
+  describe('isRecognizablePetSpecies', () => {
+    it.each(['dog', 'cat', 'Dog', 'CAT'])('pin: %s is recognizable', (species) => {
+      expect(isRecognizablePetSpecies(species)).toBe(true);
+    });
+
+    it.each(['bird', ''])('pin: %s is not recognizable', (species) => {
+      expect(isRecognizablePetSpecies(species)).toBe(false);
     });
   });
 
@@ -361,23 +369,6 @@ describe('handlePromiseError', () => {
     const promise = Promise.resolve('ok');
 
     expect(() => handlePromiseError(promise, logger)).not.toThrow();
-  });
-});
-
-describe('isConnectionAborted', () => {
-  it('should return true for ECONNABORTED error code', () => {
-    const error = { code: 'ECONNABORTED' };
-    expect(isConnectionAborted(error)).toBe(true);
-  });
-
-  it('should return false for other error codes', () => {
-    const error = { code: 'ECONNRESET' };
-    expect(isConnectionAborted(error)).toBe(false);
-  });
-
-  it('should return false for errors without a code', () => {
-    const error = new Error('test');
-    expect(isConnectionAborted(error)).toBe(false);
   });
 });
 

@@ -1,9 +1,9 @@
 import { Kysely, sql } from 'kysely';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { DB } from 'src/schema';
-import { getKyselyConfig } from 'src/utils/database';
 import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { DB } from 'src/schema/index.js';
+import { getKyselyConfig } from 'src/utils/database.js';
 
 // Hagen's production database is the legacy Immich pgvecto.rs image. Its `vector` type has NO
 // `avg` aggregate (VectorChord's does — which is why the vchord-based medium harness never caught
@@ -26,13 +26,16 @@ let internals: Internals;
 
 // Deterministic, valid UUIDs (version 4, variant 8) keyed by a small integer.
 const uuid = (n: number) => `00000000-0000-4000-8000-${n.toString().padStart(12, '0')}`;
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const vec = (x: number, y: number, z: number) => `[${x},${y},${z}]`;
 
 const insertFace = (faceId: string, embedding: string) =>
   sql`INSERT INTO face_search ("faceId", embedding) VALUES (${faceId}::uuid, ${embedding}::vector)`.execute(db);
 
-const insertAssetFace = (id: string, personId: string) =>
-  sql`INSERT INTO asset_face (id, "personId", "isVisible") VALUES (${id}::uuid, ${personId}::uuid, true)`.execute(db);
+const insertAssetFace = (id: string, personGroupId: string) =>
+  sql`INSERT INTO asset_face (id, "personGroupId", "isVisible") VALUES (${id}::uuid, ${personGroupId}::uuid, true)`.execute(
+    db,
+  );
 
 const linkIdentityFace = (assetFaceId: string, identityId: string) =>
   sql`INSERT INTO face_identity_face ("assetFaceId", "identityId") VALUES (${assetFaceId}::uuid, ${identityId}::uuid)`.execute(
@@ -52,7 +55,7 @@ beforeAll(async () => {
     .withStartupTimeout(120_000)
     .start();
 
-  const url = `postgres://postgres:postgres@localhost:${container.getMappedPort(5432)}/test`;
+  const url = `postgres://postgres:postgres@${container.getHost()}:${container.getMappedPort(5432)}/test`;
   db = new Kysely<DB>(getKyselyConfig({ connectionType: 'url', url }));
 
   for (let attempt = 0; ; attempt++) {
@@ -72,7 +75,7 @@ beforeAll(async () => {
   await sql`CREATE TABLE face_search ("faceId" uuid PRIMARY KEY, embedding vector(3))`.execute(db);
   await sql`CREATE TABLE asset_face (
     id uuid PRIMARY KEY,
-    "personId" uuid,
+    "personGroupId" uuid,
     "deletedAt" timestamptz,
     "isVisible" boolean NOT NULL DEFAULT true
   )`.execute(db);

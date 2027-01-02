@@ -128,12 +128,43 @@ swap_author_name() { # <locale-file>
   mv "$tmp" "$1"
 }
 
+# Make the Hungarian around the swapped name fit it. The article depends on the next sound ("az Immich", but
+# "a Noodle Gallery"), and so do some endings ("Immich-et", "Immich-en", "Immich-csel", but "Noodle Galleryt",
+# "Noodle Galleryn", "Noodle Galleryvel"). "Immich" takes its endings with a hyphen, "Gallery" without one; compounds
+# such as "Noodle Gallery-szerver" keep theirs.
+#
+# The rules are about this name: it starts with a consonant and ends in a vowel. Another name needs its own.
+fix_hungarian_grammar() { # <locale-file, already carrying the new name>
+  local tmp
+  tmp=$(mktemp)
+  jq --arg name "$NAME" '
+    ("\\Q" + $name + "\\E") as $quoted
+    | walk(if type == "string" and contains($name)
+           then gsub("(?<![[:alpha:]])(?<a>[Aa])z (?=" + $quoted + ")"; .a + " ")
+                | gsub($quoted + "-(?<ending>et|en|csel)(?![[:alpha:]])"; $name + { et: "t", en: "n", csel: "vel" }[.ending])
+                | gsub($quoted + "-(?<ending>be|ben|ből|hez|ig|nek|nél|re|ről|től|ért|ként)(?![[:alpha:]])"; $name + .ending)
+           else . end)
+  ' "$1" > "$tmp"
+  chmod 644 "$tmp"
+  mv "$tmp" "$1"
+}
+
 patch_i18n() {
   echo "--- Patching i18n strings ---"
   local i18n_dir="$REPO_ROOT/i18n"
   local en_overrides="$BRANDING_DIR/i18n/overrides-en.json"
   local en_target="$i18n_dir/en.json"
   local tmp
+
+  # 0. Fold the Gallery overlay (i18n/gallery/, see merge.mjs there) into the upstream locale files,
+  #    so the steps below and verify-branding.sh brand the bundle that actually ships. The overlay is
+  #    then removed: a later merge (web build, mobile codegen) would otherwise re-apply its unbranded
+  #    values over the branded ones.
+  if [[ -f "$i18n_dir/gallery/merge.mjs" ]]; then
+    node "$i18n_dir/gallery/merge.mjs" --out "$i18n_dir"
+    rm -f "$i18n_dir"/gallery/*.json "$i18n_dir/gallery/overrides.txt"
+    echo "  Folded the Gallery i18n overlay into the upstream locale files"
+  fi
 
   # 1. Merge English overrides into en.json — the canonical branded fallback
   #    every other locale resolves to for any key it doesn't define.
@@ -233,6 +264,11 @@ patch_i18n() {
     ' "$locale_file" > "$tmp"
     chmod 644 "$tmp"
     mv "$tmp" "$locale_file"
+
+    # 4. Hungarian grammar depends on the sound of the name.
+    if [[ "$lang" == "hu" ]]; then
+      fix_hungarian_grammar "$locale_file"
+    fi
   done
   echo "  Rebranded upstream-name leaks in non-English locales (translations preserved)"
 }
@@ -322,8 +358,10 @@ patch_web() {
       "$openapi" > "$tmp"
     chmod 644 "$tmp"
     mv "$tmp" "$openapi"
-    # Replace remaining user-facing "Immich" in API descriptions
-    sed -i "s/Immich/${NAME}/g" "$openapi"
+    # Replace remaining user-facing "Immich" in API descriptions. Whole words only:
+    # schema names and operationIds such as ImmichStateDto must keep the source text,
+    # or the Dart generator rejects the spec (a space is not allowed in a schema name).
+    sed -i "s/\bImmich\b/${NAME}/g" "$openapi"
     echo "  Patched OpenAPI spec"
   fi
 }
@@ -341,17 +379,33 @@ patch_app_download_modal() {
   [[ -f "$modal" ]] || return 0
 
   # Repoint the Play Store + App Store badges to the Noodle Gallery apps.
+  #
+  # Upstream #30527 moved these hrefs off literal URLs onto `Constants.Get.*`
+  # expressions imported from @immich/ui, so the URLs now live inside the npm
+  # package where a source rewrite cannot reach them. Handle the Constants form
+  # first, and keep the literal-URL rewrites so the patch still works if
+  # upstream ever moves back — matching neither form is a silent no-op that
+  # ships Immich store links, which is what test-app-download-branding.sh guards.
+  sed -i "s|{Constants\.Get\.Android}|\"${PLAY_STORE_URL}\"|g" "$modal"
+  sed -i "s|{Constants\.Get\.iOS}|\"${APP_STORE_URL}\"|g" "$modal"
   sed -i "s|https://play\.google\.com/store/apps/details?id=app\.alextran\.immich|${PLAY_STORE_URL}|g" "$modal"
   sed -i "s|https://apps\.apple\.com/us/app/immich/id1613945652|${APP_STORE_URL}|g" "$modal"
 
   # Replace the F-Droid badge (no Noodle F-Droid app) with a GitHub releases
-  # link. Mirrors patch_help_modal's awk block-rewrite: swap the <a id="fdroid-link">
-  # ...</a> anchor for a text link styled like the adjacent Obtainium link.
+  # link. Mirrors patch_help_modal's awk block-rewrite: swap the element carrying
+  # id="fdroid-link" for a text link styled like the adjacent Obtainium link.
+  #
+  # The terminator must cover every element upstream has used for this link, not
+  # just the one in the tree today. Upstream flip-flops: #30527 shipped an <a>
+  # badge, immich-31219 replaced it with a <Button>. Matching only </a> meant the
+  # block ran on past the Button to the NEXT </a> -- the Play Store anchor's --
+  # and swallowed that badge, shipping a branded modal with no Play Store link.
+  # The assertion at the end of this function is the backstop if it drifts again.
   local tmp
   tmp=$(mktemp)
   awk -v url="$REPO_RELEASES_URL" '
     /id="fdroid-link"/ { skip = 1 }
-    skip && /<\/a>/ {
+    skip && (/<\/a>/ || /<\/Button>/) {
       skip = 0
       print "    <a"
       print "      href=\"" url "\""
@@ -370,11 +424,107 @@ patch_app_download_modal() {
   chmod 644 "$tmp"
   mv "$tmp" "$modal"
 
-  # fdroidBadge import is now unused — drop it to keep the build lint-clean
-  # regardless of where it sits in the destructured import list.
-  sed -i "s/, fdroidBadge//g; s/fdroidBadge, //g" "$modal"
+  # Drop the imports the rewrites above just made dead, so the branded build stays
+  # lint-clean under its zero-warning policy. Each is guarded on the symbol no
+  # longer being REFERENCED IN THE MARKUP (everything after </script>) rather than
+  # absent from the file, so an upstream change that starts using one for
+  # something else keeps its import.
+  local body
+  body=$(sed -n '/<\/script>/,$p' "$modal")
+
+  # fdroidBadge: the badge <img> it fed is gone.
+  grep -q 'fdroidBadge' <<<"$body" || sed -i "s/, fdroidBadge//g; s/fdroidBadge, //g" "$modal"
+
+  # Button + mdiOpenInNew: immich-31219's <Button> form of the F-Droid link. The
+  # rewrite above replaces it with a plain <a>, so both go dead together.
+  grep -q '<Button' <<<"$body" || sed -i "s/, Button//g; s/Button, //g" "$modal"
+  if ! grep -q 'mdiOpenInNew' <<<"$body"; then
+    sed -i "s/, mdiOpenInNew//g; s/mdiOpenInNew, //g" "$modal"
+    sed -i "\|^[[:space:]]*import { mdiOpenInNew } from '@mdi/js';[[:space:]]*$|d" "$modal"
+  fi
+
+  # Constants, once every href above became a literal.
+  grep -q "Constants\." <<<"$body" || sed -i "s/, Constants//g; s/Constants, //g" "$modal"
+
+  # Fail the branding pass rather than ship a half-rewritten modal. Every rewrite
+  # above matches markup UPSTREAM owns, so any of them can quietly become a no-op
+  # (or, for the block rewrite, over-consume) when upstream restructures this
+  # file. Asserting the three links survive turns that from a silently wrong
+  # branded image into a build failure.
+  local missing=""
+  [[ -n "$PLAY_STORE_URL" ]] && grep -qF "$PLAY_STORE_URL" "$modal" || missing="$missing play-store"
+  [[ -n "$APP_STORE_URL" ]] && grep -qF "$APP_STORE_URL" "$modal" || missing="$missing app-store"
+  [[ -n "$REPO_RELEASES_URL" ]] && grep -qF "$REPO_RELEASES_URL" "$modal" || missing="$missing github-releases"
+  if [[ -n "$missing" ]]; then
+    echo "  ERROR: AppDownloadModal.svelte is missing link(s):$missing" >&2
+    echo "  patch_app_download_modal no longer matches this file's markup — upstream restructured it." >&2
+    return 1
+  fi
 
   echo "  Patched AppDownloadModal.svelte"
+}
+
+#
+# --- Loading spinner ---
+#
+# Source keeps upstream's `import { LoadingSpinner } from '@immich/ui'` so these files stay
+# byte-identical to upstream on that line; the branded build swaps it for the Gallery spinner
+# (`/gallery-loader.svg`). Fork-only files import the branded spinner directly and are not listed.
+# A listed file that no longer has the import fails the build: upstream moved or rewrote it.
+BRANDED_SPINNER_FILES=(
+  'lib/components/asset-viewer/ActivityViewer.svelte'
+  'lib/components/asset-viewer/DetailPanel.svelte'
+  'lib/components/asset-viewer/ImagePanoramaViewer.svelte'
+  'lib/components/asset-viewer/VideoNativeViewer.svelte'
+  'lib/components/asset-viewer/VideoPanoramaViewer.svelte'
+  'lib/components/asset-viewer/VideoRemoteViewer.svelte'
+  'lib/components/assets/thumbnail/VideoThumbnail.svelte'
+  'lib/components/faces-page/AssignFaceSidePanel.svelte'
+  'lib/components/faces-page/PersonSidePanel.svelte'
+  'lib/elements/SearchBar.svelte'
+  'lib/modals/AddUsersModal.svelte'
+  'lib/modals/MapModal.svelte'
+  'lib/modals/PartnerSelectionModal.svelte'
+  'lib/gallery/asset-viewer/PeoplePickerModal.svelte'
+  'routes/(user)/map/[[photos=photos]]/[[assetId=id]]/+page.svelte'
+  'routes/(user)/memories/+page.svelte'
+  'routes/(user)/search/[[photos=photos]]/[[assetId=id]]/+page.svelte'
+  'routes/(user)/user-settings/OAuthSettings.svelte'
+  'routes/(user)/utilities/geolocation/+page.svelte'
+  'routes/admin/queues/[name]/QueueGraph.svelte'
+)
+
+patch_loading_spinner() {
+  echo "--- Patching loading spinner ---"
+  local ui_import="^[[:space:]]*import \{[^}]*[{ ,]LoadingSpinner[ ,}][^}]*\} from '@immich/ui';$"
+  local branded="import LoadingSpinner from '#lib/components/shared-components/LoadingSpinner.svelte';"
+  local rel file
+  for rel in "${BRANDED_SPINNER_FILES[@]}"; do
+    file="$REPO_ROOT/web/src/$rel"
+    # Already swapped by an earlier run: nothing to do.
+    if [[ -f "$file" ]] && ! grep -qE "$ui_import" "$file" && grep -qF "$branded" "$file"; then
+      continue
+    fi
+    if [[ ! -f "$file" ]] || ! grep -qE "$ui_import" "$file"; then
+      echo "  ERROR: web/src/$rel no longer imports LoadingSpinner from @immich/ui." >&2
+      echo "  Upstream moved or rewrote it: update BRANDED_SPINNER_FILES in apply-branding.sh." >&2
+      return 1
+    fi
+    # `{ LoadingSpinner }` alone becomes the branded import; otherwise drop the name and add the import below.
+    # `|` delimits: the branded import contains `#`.
+    sed -i -E "\|$ui_import|{
+      s|^([[:space:]]*)import \{ LoadingSpinner \} from '@immich/ui';\$|\1$branded|
+      t
+      s|([{ ])LoadingSpinner, |\1|
+      s|, LoadingSpinner \}| }|
+      a\\  $branded
+    }" "$file"
+    if grep -qE "$ui_import" "$file"; then
+      echo "  ERROR: could not rewrite the LoadingSpinner import in web/src/$rel" >&2
+      return 1
+    fi
+  done
+  echo "  Swapped LoadingSpinner in ${#BRANDED_SPINNER_FILES[@]} files"
 }
 
 #
@@ -445,14 +595,17 @@ patch_emails() {
 patch_help_modal() {
   echo "--- Patching help modal URLs ---"
   local help_modal="$REPO_ROOT/web/src/lib/modals/HelpAndFeedbackModal.svelte"
+  local route_file="$REPO_ROOT/web/src/lib/route.ts"
 
-  # Replace docs URL (backtick template literal → plain string)
-  # Matching literal ${info.version} in Svelte template, not a shell variable
-  # shellcheck disable=SC2016
-  sed -i 's|`https://docs\.\${info\.version}\.archive\.immich\.app/overview/introduction`|'"'${REPO_DOCS_URL}'"'|g' "$help_modal"
+  # Docs URL: since immich-32976 the modal renders ExternalRoute.docs() from route.ts, not a literal.
+  sed -i "s|'https://docs\.immich\.app/overview/quick-start'|'${REPO_DOCS_URL}'|g" "$route_file"
 
   # Replace bugs/issues URL (only appears once, outside upstream section)
   sed -i "s|https://github\.com/immich-app/immich/issues/new/choose|${REPO_ISSUES_URL}|g" "$help_modal"
+
+  # "Latest version" link (immich-32976). Must run before the source-URL rewrite below, whose
+  # pattern is a prefix of this URL.
+  sed -i "s|https://github\.com/immich-app/immich/releases|${REPO_RELEASES_URL}|g" "$help_modal"
 
   # Replace primary source URL (with trailing slash — upstream section has no trailing slash)
   sed -i "s|https://github\.com/immich-app/immich/|${REPO_URL}|" "$help_modal"
@@ -736,6 +889,13 @@ patch_android() {
   sed -i "s/applicationId \"app\.alextran\.immich\"/applicationId \"${BUNDLE_ID}\"/g" "$build_gradle"
   sed -i "s/namespace \"app\.alextran\.immich\"/namespace \"${BUNDLE_ID}\"/g" "$build_gradle"
 
+  # build.gradle — app_name resValue (drives the Android app label; there is no
+  # strings.xml entry for it). Two forms: the default build and the PR-numbered debug
+  # variant, which interpolates ${prNumber} as a literal Groovy GString — escape the $
+  # so bash doesn't try to expand it.
+  sed -i "s/resValue \"string\", \"app_name\", \"Immich\"/resValue \"string\", \"app_name\", \"${NAME}\"/g" "$build_gradle"
+  sed -i "s/resValue \"string\", \"app_name\", \"Immich PR \${prNumber}\"/resValue \"string\", \"app_name\", \"${NAME} PR \${prNumber}\"/g" "$build_gradle"
+
   # AndroidManifest.xml — app label
   sed -i "s/android:label=\"Immich\"/android:label=\"${NAME}\"/g" "$manifest"
 
@@ -798,15 +958,29 @@ patch_ios() {
   # Info.plist — bundle name
   sed -i "s|<string>immich_mobile</string>|<string>${NAME_SLUG}</string>|g" "$info_plist"
 
-  # Info.plist — register branded URL scheme alongside immich:// (additive, idempotent)
-  # The CFBundleURLSchemes <string>immich</string> entry sits at 4-tab indent inside
-  # CFBundleURLTypes; CFBundleName (also <string>${NAME_SLUG}</string>) is at 1-tab indent,
-  # so we anchor the idempotency check to the 4-tab prefix to avoid a false-positive when
-  # NAME_SLUG happens to equal DEEP_LINK_SCHEME. Use $'\t' ANSI-C quoting for literal
-  # tabs — BSD grep (macOS) lacks -P.
-  local indent=$'\t\t\t\t'
-  if ! grep -q "^${indent}<string>${DEEP_LINK_SCHEME}</string>" "$info_plist"; then
-    sed -i $'/\t\t\t\t<string>immich<\\/string>/a\\\n\t\t\t\t<string>'"${DEEP_LINK_SCHEME}"$'<\\/string>' "$info_plist"
+  # Info.plist stays byte-identical to upstream in source. Every edit below matches on content,
+  # never on indentation, so upstream re-serializing the file (tabs or spaces) cannot break it.
+
+  # Info.plist — register branded URL scheme alongside immich:// (additive, idempotent).
+  # Inserted on the line after the CFBundleURLSchemes <string>immich</string>, with its indent,
+  # unless that next line already is the branded scheme. Checking the neighbour rather than
+  # "the scheme appears anywhere" matters: CFBundleName becomes <string>${NAME_SLUG}</string>,
+  # which equals the scheme when NAME_SLUG == DEEP_LINK_SCHEME.
+  sed -i -E "/^[[:space:]]*<string>immich<\/string>\$/{N;/\n[[:space:]]*<string>${DEEP_LINK_SCHEME}<\/string>\$/!s|^([[:space:]]*)<string>immich</string>\n|&\1<string>${DEEP_LINK_SCHEME}</string>\n|}" "$info_plist"
+
+  # Info.plist — permission prompts (config.json mobile.ios_usage_descriptions). Replaces the
+  # <string> after each <key>; upstream wraps some over several lines, which the N loop joins
+  # (GNU sed's `.` spans the joined newlines).
+  local usage_key usage_text
+  while IFS=$'\t' read -r usage_key usage_text; do
+    usage_text=$(printf '%s' "$usage_text" | sed 's/[\\&|]/\\&/g')
+    sed -i "/<key>${usage_key}<\/key>/{n;:a;/<\/string>/!{N;ba};s|<string>.*</string>|<string>${usage_text}</string>|}" "$info_plist"
+  done < <(jq -r '.mobile.ios_usage_descriptions | to_entries[] | "\(.key)\t\(.value)"' "$CONFIG")
+
+  # Info.plist — version. Upstream hardcodes its own; the release lanes restamp it via fastlane.
+  if [[ -n "${FORK_VERSION:-}" ]]; then
+    sed -i "/<key>CFBundleShortVersionString<\/key>/{n;s|<string>[^<]*</string>|<string>${FORK_VERSION}</string>|}" "$info_plist"
+    sed -i "/<key>CFBundleVersion<\/key>/{n;s|<string>[^<]*</string>|<string>${BUILD_NUMBER:-1}</string>|}" "$info_plist"
   fi
 
   # Info.plist — background task identifiers
@@ -849,6 +1023,8 @@ patch_docker() {
       # Replace upstream image references
       sed -i "s|ghcr\.io/immich-app/immich-server|${DOCKER_REGISTRY}/${DOCKER_SERVER_IMAGE}|g" "$f"
       sed -i "s|ghcr\.io/immich-app/immich-machine-learning|${DOCKER_REGISTRY}/${DOCKER_ML_IMAGE}|g" "$f"
+      # Package page first: the generic repo rewrite below would keep the upstream package name.
+      sed -i "s|immich-app/immich/pkgs/container/immich-server|${REPO_NAME}/pkgs/container/${DOCKER_SERVER_IMAGE}|g" "$f"
       # Replace upstream repo references in environment variables
       sed -i "s|immich-app/immich|${REPO_NAME}|g" "$f"
       echo "  Patched $(basename "$f")"
@@ -912,6 +1088,9 @@ patch_dockerfiles() {
   for dockerfile in "$REPO_ROOT/server/Dockerfile" "$REPO_ROOT/machine-learning/Dockerfile"; do
     if [[ -f "$dockerfile" ]]; then
       sed -i "s|immich-app/immich/actions/runs|${REPO_NAME}/actions/runs|g" "$dockerfile"
+      # Package pages first: the generic repo rewrite below would keep the upstream package names.
+      sed -i "s|immich-app/immich/pkgs/container/immich-server|${REPO_NAME}/pkgs/container/${DOCKER_SERVER_IMAGE}|g" "$dockerfile"
+      sed -i "s|immich-app/immich/pkgs/container/immich-machine-learning|${REPO_NAME}/pkgs/container/${DOCKER_ML_IMAGE}|g" "$dockerfile"
       sed -i "s|immich-app/immich/pkgs/container|${REPO_NAME}/pkgs/container|g" "$dockerfile"
       sed -i "s|ENV IMMICH_REPOSITORY=immich-app/immich|ENV IMMICH_REPOSITORY=${REPO_NAME}|g" "$dockerfile"
       sed -i "s|ENV IMMICH_REPOSITORY_URL=https://github.com/immich-app/immich|ENV IMMICH_REPOSITORY_URL=${REPO_URL}|g" "$dockerfile"
@@ -943,7 +1122,9 @@ patch_versions() {
     if [[ -f "$pkg" ]]; then
       local tmp
       tmp=$(mktemp)
-      jq --arg v "$FORK_VERSION" '.version = $v' "$pkg" > "$tmp"
+      # Keep the upstream base (the source version) as immichVersion: the server reports it to stock
+      # Immich clients (server/src/gallery/utils/client-version.ts). `//=` keeps a second run idempotent.
+      jq --arg v "$FORK_VERSION" '.immichVersion //= .version | .version = $v' "$pkg" > "$tmp"
       chmod 644 "$tmp"
       mv "$tmp" "$pkg"
       echo "  Patched $(realpath --relative-to="$REPO_ROOT" "$pkg")"
@@ -975,6 +1156,7 @@ main() {
   patch_i18n
   patch_web
   patch_app_download_modal
+  patch_loading_spinner
   patch_emails
   patch_help_modal
   patch_assets

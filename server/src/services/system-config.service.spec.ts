@@ -1,27 +1,32 @@
 import { BadRequestException } from '@nestjs/common';
-import { defaults, SystemConfig } from 'src/config';
-import { ReleaseChannel, SystemConfigSchema } from 'src/dtos/system-config.dto';
+import { get, snakeCase } from 'lodash-es';
+import { AdminConfigDto, SystemConfig, configFields, defaults } from 'src/dtos/config.dto.js';
 import {
   AudioCodec,
-  Colorspace,
   CQMode,
+  Colorspace,
+  ConfigSource,
   HlsVideoResolution,
+  ImageEffort,
   ImageFormat,
   LogLevel,
   OAuthTokenEndpointAuthMethod,
   QueueName,
+  ReleaseChannel,
   SystemMetadataKey,
   ToneMapping,
   TranscodeHardwareAcceleration,
   TranscodePolicy,
   VideoCodec,
   VideoContainer,
-} from 'src/enum';
-import { MEMORY_TYPE_KEYS } from 'src/services/memory-rules/memory-type.metadata';
-import { SystemConfigService } from 'src/services/system-config.service';
-import { DeepPartial } from 'src/types';
-import { mockEnvData } from 'test/repositories/config.repository.mock';
-import { newTestService, ServiceMocks } from 'test/utils';
+} from 'src/enum.js';
+import { MEMORY_TYPE_KEYS } from 'src/gallery/services/memory-rules/memory-type.metadata.js';
+import { Resource } from 'src/resource-paths.js';
+import { SystemConfigService } from 'src/services/system-config.service.js';
+import type { DeepPartial } from 'src/types.js';
+import { mockEnvData } from 'test/repositories/config.repository.mock.js';
+import { mockAdmins } from 'test/repositories/user.repository.mock.js';
+import { ServiceMocks, expectResourceEvents, newTestService } from 'test/utils.js';
 
 const partialConfig = {
   ffmpeg: { crf: 30 },
@@ -32,17 +37,17 @@ const partialConfig = {
 } satisfies DeepPartial<SystemConfig>;
 
 /**
- * Every registry memory type, with alternating values. `memories.types` is a `z.record` whose keys
- * are data rather than schema, so an override map that gets truncated, key-filtered, or collapsed to
- * a single boolean must not be able to satisfy a deep-equality assertion against this.
- */
+Every registry memory type, with alternating values. `memories.types` is a `z.record` whose keys
+are data rather than schema, so an override map that gets truncated, key-filtered, or collapsed to
+a single boolean must not be able to satisfy a deep-equality assertion against this.
+*/
 const buildAlternatingMemoryTypes = (): Record<string, boolean> =>
   Object.fromEntries(MEMORY_TYPE_KEYS.map((key, index) => [key, index % 2 === 0]));
 
 /**
- * Wires the system-metadata mock as a real read/write store, so a round-trip assertion reads back
- * whatever `updateConfig` actually persisted instead of a value the mock was primed to return.
- */
+Wires the system-metadata mock as a real read/write store, so a round-trip assertion reads back
+whatever `updateConfig` actually persisted instead of a value the mock was primed to return.
+*/
 const useMetadataStore = (mocks: ServiceMocks) => {
   const store: { partial: DeepPartial<SystemConfig> } = { partial: {} };
 
@@ -79,13 +84,24 @@ const updatedConfig = Object.freeze<SystemConfig>({
     [QueueName.IntegrityCheck]: { concurrency: 1 },
     [QueueName.Editor]: { concurrency: 2 },
     [QueueName.Classification]: { concurrency: 1 },
+    [QueueName.QualityAnalysis]: { concurrency: 2 },
+    [QueueName.SpatialScene]: { concurrency: 1 },
+    [QueueName.PersonCover]: { concurrency: 1 },
   },
   backup: {
     database: {
       enabled: true,
       cronExpression: '0 02 * * *',
       keepLastAmount: 14,
+      s3: { enabled: false },
     },
+  },
+  upload: {
+    maxSize: null,
+    minSize: 1,
+    maxAppendSize: null,
+    minAppendSize: null,
+    maxAge: 259_200,
   },
   ffmpeg: {
     crf: 30,
@@ -114,6 +130,7 @@ const updatedConfig = Object.freeze<SystemConfig>({
       videoCodecs: [VideoCodec.H264, VideoCodec.Hevc],
       resolutions: [HlsVideoResolution.p480, HlsVideoResolution.p720, HlsVideoResolution.p1080],
     },
+    dataSaver: { enabled: false, targetVideoCodec: VideoCodec.Hevc, targetResolution: '720', maxBitrate: '1500k' },
   },
   integrityChecks: {
     untrackedFiles: {
@@ -150,7 +167,7 @@ const updatedConfig = Object.freeze<SystemConfig>({
     },
     clip: {
       enabled: true,
-      modelName: 'ViT-B-32__openai',
+      modelName: 'ViT-B-16-SigLIP2__webli',
       maxDistance: 0,
     },
     duplicateDetection: {
@@ -164,6 +181,19 @@ const updatedConfig = Object.freeze<SystemConfig>({
       maxDistance: 0.5,
       minFaces: 3,
       suggestions: { enabled: true, maxDistance: 0.7 },
+      video: {
+        enabled: false,
+        sampleInterval: 2,
+        sceneDetection: true,
+        maxFrames: 1800,
+        tiledDetection: false,
+        maxDistance: 0.5,
+        minFaceSize: 20,
+        minSightings: 1,
+        createPeople: true,
+        minRecognitionScore: 0.75,
+      },
+      covers: { enabled: true },
     },
     ocr: {
       enabled: true,
@@ -174,8 +204,32 @@ const updatedConfig = Object.freeze<SystemConfig>({
     },
     petDetection: {
       enabled: false,
-      modelName: 'yolo11s',
-      minScore: 0.6,
+      modelName: 'rfdetr-nano',
+      minScore: 0.3,
+      video: {
+        enabled: false,
+        sampleInterval: 2,
+        sceneDetection: true,
+        maxFrames: 900,
+        maxDistance: 0.55,
+        minSightings: 2,
+      },
+    },
+    petRecognition: {
+      enabled: false,
+      modelName: 'pet-recognition-base',
+      maxDistance: 0.55,
+      minFaces: 1,
+    },
+    spatialScene: {
+      enabled: false,
+      modelName: 'depth-anything-v2-small',
+      offer: 'suitable',
+      minBoundarySharpness: 0.03,
+      minEdgeDensity: 0.02,
+      minForegroundRatio: 0.01,
+      maxForegroundRatio: 0.75,
+      minFaceHeight: 0.03,
     },
   },
   map: {
@@ -187,9 +241,11 @@ const updatedConfig = Object.freeze<SystemConfig>({
     startTime: '00:00',
     databaseCleanup: true,
     clusterNewFaces: true,
+    clusterNewPets: true,
     missingThumbnails: true,
     generateMemories: true,
     syncQuotaUsage: true,
+    removeStaleUploads: true,
   },
   memories: {
     retentionDays: 0,
@@ -203,6 +259,7 @@ const updatedConfig = Object.freeze<SystemConfig>({
     enabled: true,
   },
   oauth: {
+    accountManagementUrl: '',
     autoLaunch: true,
     autoRegister: true,
     buttonText: 'Login with OAuth',
@@ -225,6 +282,11 @@ const updatedConfig = Object.freeze<SystemConfig>({
     storageQuotaClaim: 'immich_quota',
     roleClaim: 'immich_role',
   },
+  passkey: {
+    enabled: true,
+    domain: null,
+    additionalDomains: [],
+  },
   passwordLogin: {
     enabled: true,
   },
@@ -233,6 +295,8 @@ const updatedConfig = Object.freeze<SystemConfig>({
     loginPageMessage: '',
     publicUsers: true,
     mergePeopleAcrossOwners: false,
+    spaceEditorsCanAddMembers: false,
+    spaceEditorsCanChangeRoles: false,
   },
   storageTemplate: {
     enabled: false,
@@ -244,21 +308,23 @@ const updatedConfig = Object.freeze<SystemConfig>({
   },
   image: {
     thumbnail: {
-      size: 250,
+      size: 360,
       format: ImageFormat.Webp,
       quality: 80,
       progressive: false,
+      effort: ImageEffort.Medium,
     },
     preview: {
       size: 1440,
       format: ImageFormat.Jpeg,
       quality: 80,
       progressive: false,
+      effort: ImageEffort.Medium,
     },
-    fullsize: { enabled: false, format: ImageFormat.Jpeg, quality: 80, progressive: false },
+    fullsize: { enabled: false, format: ImageFormat.Jpeg, quality: 80, progressive: false, effort: ImageEffort.Medium },
     colorspace: Colorspace.P3,
     extractEmbedded: false,
-    presets: {},
+    presets: {}, // inReveal: derived image presets
   },
   newVersionCheck: {
     enabled: true,
@@ -297,6 +363,14 @@ const updatedConfig = Object.freeze<SystemConfig>({
         ignoreCert: false,
       },
     },
+    apprise: {
+      enabled: false,
+      url: '',
+      configId: '',
+      username: '',
+      password: '',
+      timeout: 20,
+    },
   },
   templates: {
     email: {
@@ -317,6 +391,7 @@ describe(SystemConfigService.name, () => {
 
   beforeEach(() => {
     ({ sut, mocks } = newTestService(SystemConfigService));
+    mocks.user.getAdminIds.mockResolvedValue([]);
   });
 
   it('should work', () => {
@@ -327,7 +402,7 @@ describe(SystemConfigService.name, () => {
     it('should return the default config', () => {
       mocks.systemMetadata.get.mockResolvedValue(partialConfig);
 
-      expect(sut.getDefaults()).toEqual(defaults);
+      expect(sut.getAdminConfigDefaults()).toEqual(defaults);
       expect(mocks.systemMetadata.get).not.toHaveBeenCalled();
     });
   });
@@ -336,7 +411,7 @@ describe(SystemConfigService.name, () => {
     it('should return the default config', async () => {
       mocks.systemMetadata.get.mockResolvedValue({});
 
-      await expect(sut.getSystemConfig()).resolves.toEqual(defaults);
+      await expect(sut.getAdminConfig()).resolves.toEqual(defaults);
     });
 
     it('should merge the overrides', async () => {
@@ -348,7 +423,193 @@ describe(SystemConfigService.name, () => {
         user: { deleteDelay: 15 },
       });
 
-      await expect(sut.getSystemConfig()).resolves.toEqual(updatedConfig);
+      await expect(sut.getAdminConfig()).resolves.toEqual(updatedConfig);
+    });
+
+    it('should layer the config file over the database', async () => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
+      mocks.systemMetadata.get.mockResolvedValue({ ffmpeg: { crf: 25 }, trash: { days: 10 } });
+      mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ ffmpeg: { crf: 30 } }));
+
+      const config = await sut.getAdminConfig();
+
+      expect(config.ffmpeg.crf).toBe(30);
+      expect(config.trash.days).toBe(10);
+    });
+
+    it('applies an environment variable override', async () => {
+      mocks.config.getEnv.mockReturnValue(
+        mockEnvData({ configOverrides: { IMMICH_CONFIG_FFMPEG_CRF: '30', IMMICH_CONFIG_TRASH_ENABLED: 'false' } }),
+      );
+
+      const config = await sut.getAdminConfig();
+
+      expect(config.ffmpeg.crf).toBe(30);
+      expect(config.trash.enabled).toBe(false);
+    });
+
+    it('lets an environment variable win over the config file and the database', async () => {
+      mocks.config.getEnv.mockReturnValue(
+        mockEnvData({ configFile: 'immich-config.json', configOverrides: { IMMICH_CONFIG_FFMPEG_CRF: '35' } }),
+      );
+      mocks.systemMetadata.get.mockResolvedValue({ ffmpeg: { crf: 25 } });
+      mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ ffmpeg: { crf: 30 } }));
+
+      const config = await sut.getAdminConfig();
+
+      expect(config.ffmpeg.crf).toBe(35);
+    });
+
+    it('sets every property from its environment variable', async () => {
+      const configOverrides = Object.fromEntries(
+        configFields.map(({ key }) => {
+          const value = get(defaults, key);
+          const serialized = typeof value === 'object' ? JSON.stringify(value) : String(value);
+          return [`IMMICH_CONFIG_${snakeCase(key).toUpperCase()}`, serialized];
+        }),
+      );
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configOverrides }));
+      mocks.systemMetadata.get.mockResolvedValue(partialConfig);
+
+      const config = await sut.getAdminConfig();
+
+      expect(Object.keys(configOverrides)).toHaveLength(configFields.length);
+      expect(config).toEqual(defaults);
+      expect(mocks.logger.warn).not.toHaveBeenCalled();
+    });
+
+    const codecs = { variable: 'IMMICH_CONFIG_FFMPEG_ACCEPTED_VIDEO_CODECS', path: 'ffmpeg.acceptedVideoCodecs' };
+    const urls = { variable: 'IMMICH_CONFIG_MACHINE_LEARNING_URLS', path: 'machineLearning.urls' };
+    it.each([
+      { ...codecs, value: 'h264, hevc,', expected: ['h264', 'hevc'] },
+      { ...codecs, value: '["h264","hevc"]', expected: ['h264', 'hevc'] },
+      { ...urls, value: 'http://ml:3003', expected: ['http://ml:3003'] },
+    ])('decodes $variable=$value as an array', async ({ variable, path, value, expected }) => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configOverrides: { [variable]: value } }));
+
+      const config = await sut.getAdminConfig();
+
+      expect(get(config, path)).toEqual(expected);
+    });
+
+    it.each(['123', '"123"'])('keeps %s as is for a string property', async (value) => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configOverrides: { IMMICH_CONFIG_OAUTH_CLIENT_ID: value } }));
+
+      const config = await sut.getAdminConfig();
+
+      expect(config.oauth.clientId).toBe(value);
+    });
+
+    it.each([
+      { variable: 'IMMICH_CONFIG_USER_DELETE_DELAY', value: '0', reason: 'Too small: expected number to be >=1' },
+      { variable: 'IMMICH_CONFIG_FFMPEG_CRF', value: '99', reason: 'Too big: expected number to be <=51' },
+      { variable: 'IMMICH_CONFIG_FFMPEG_CRF', value: 'abc', reason: 'Invalid input: expected number, received NaN' },
+      {
+        variable: 'IMMICH_CONFIG_FFMPEG_ACCEPTED_VIDEO_CODECS',
+        value: 'h264,nope',
+        reason: '[1] Invalid option: expected one of "h264"|"hevc"|"vp9"|"av1"',
+      },
+      {
+        variable: 'IMMICH_CONFIG_TRASH_ENABLED',
+        value: 'yes',
+        reason: 'Invalid input: expected boolean, received string',
+      },
+    ])('throws for an invalid $variable=$value', async ({ variable, value, reason }) => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configOverrides: { [variable]: value } }));
+
+      await expect(sut.getAdminConfig()).rejects.toThrow(
+        new Error(`Invalid config environment variables:\n  ${variable}=${value}: ${reason}`),
+      );
+    });
+
+    it('decodes environment variables when a database value is invalid', async () => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configOverrides: { IMMICH_CONFIG_TRASH_ENABLED: 'false' } }));
+      mocks.systemMetadata.get.mockResolvedValue({ user: { deleteDelay: 0 } });
+
+      const config = await sut.getAdminConfig();
+
+      expect(config.trash.enabled).toBe(false);
+    });
+
+    it('warns for an unknown environment variable', async () => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configOverrides: { IMMICH_CONFIG_NOPE: '1' } }));
+
+      await sut.getAdminConfig();
+
+      expect(mocks.logger.warn).toHaveBeenCalledWith('Unknown configuration environment variable: IMMICH_CONFIG_NOPE');
+    });
+
+    it('should drop and log an invalid database value', async () => {
+      mocks.systemMetadata.get.mockResolvedValue({ user: { deleteDelay: 0 }, trash: { days: 10 } });
+
+      const config = await sut.getAdminConfig();
+
+      expect(config.user.deleteDelay).toBe(7);
+      expect(config.trash.days).toBe(10);
+      expect(mocks.logger.warn).toHaveBeenCalledWith(
+        'Ignoring invalid database config:\n  user.deleteDelay=0: Too small: expected number to be >=1',
+      );
+      expect(mocks.logger.error).not.toHaveBeenCalled();
+    });
+
+    it('should drop an invalid database value with a config file', async () => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
+      mocks.systemMetadata.get.mockResolvedValue({ user: { deleteDelay: 0 } });
+      mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ trash: { days: 10 } }));
+
+      const config = await sut.getAdminConfig();
+
+      expect(config.user.deleteDelay).toBe(7);
+      expect(config.trash.days).toBe(10);
+    });
+
+    it('should throw for an invalid config file value', async () => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
+      mocks.systemMetadata.get.mockResolvedValue({ user: { deleteDelay: 15 } });
+      mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ ffmpeg: { crf: 99 } }));
+
+      await expect(sut.getAdminConfig()).rejects.toThrow(
+        new Error('Invalid config file immich-config.json:\n  ffmpeg.crf=99: Too big: expected number to be <=51'),
+      );
+    });
+
+    it('masks a secret in a config file error', async () => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
+      mocks.systemMetadata.readFile.mockResolvedValue(
+        JSON.stringify({ notifications: { smtp: { transport: { password: 5 } } } }),
+      );
+
+      await expect(sut.getAdminConfig()).rejects.toThrow(
+        new Error(
+          'Invalid config file immich-config.json:\n  notifications.smtp.transport.password=****: Invalid input: expected string, received number',
+        ),
+      );
+    });
+
+    it('truncates a long value in a config file error', async () => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
+      mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ ffmpeg: { crf: 'x'.repeat(200) } }));
+
+      await expect(sut.getAdminConfig()).rejects.toThrow(
+        new Error(
+          `Invalid config file immich-config.json:\n  ffmpeg.crf="${'x'.repeat(99)}…: Invalid input: expected number, received NaN`,
+        ),
+      );
+    });
+
+    it('throws for an invalid combination of config file values', async () => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
+      mocks.systemMetadata.readFile.mockResolvedValue(
+        JSON.stringify({
+          passkey: { domain: 'https://immich.example', additionalDomains: ['https://immich.example'] },
+        }),
+      );
+
+      await expect(sut.getAdminConfig()).rejects.toThrow(
+        new Error(
+          'Invalid config:\n  passkey: The passkey domain is always allowed and must not be listed as an additional domain',
+        ),
+      );
     });
 
     it('should keep defaults when a partial supplies an empty object for a populated section', async () => {
@@ -357,14 +618,14 @@ describe(SystemConfigService.name, () => {
       // default section, and must not be reported as an unknown key.
       mocks.systemMetadata.get.mockResolvedValue({ machineLearning: {} });
 
-      const result = await sut.getSystemConfig();
+      const result = await sut.getAdminConfig();
 
       expect(result.machineLearning).toEqual(defaults.machineLearning);
       expect(mocks.logger.warn).not.toHaveBeenCalled();
     });
 
     it('should default missing classification faceExclusion to off', () => {
-      const result = SystemConfigSchema.parse({
+      const result = AdminConfigDto.schema.parse({
         ...defaults,
         classification: {
           enabled: true,
@@ -384,7 +645,7 @@ describe(SystemConfigService.name, () => {
     });
 
     it('should accept low classification similarity thresholds', () => {
-      const result = SystemConfigSchema.parse({
+      const result = AdminConfigDto.schema.parse({
         ...defaults,
         classification: {
           enabled: true,
@@ -404,7 +665,7 @@ describe(SystemConfigService.name, () => {
     });
 
     it('should accept all classification faceExclusion modes', () => {
-      const result = SystemConfigSchema.parse({
+      const result = AdminConfigDto.schema.parse({
         ...defaults,
         classification: {
           enabled: true,
@@ -448,7 +709,7 @@ describe(SystemConfigService.name, () => {
       mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
       mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify(partialConfig));
 
-      await expect(sut.getSystemConfig()).resolves.toEqual(updatedConfig);
+      await expect(sut.getAdminConfig()).resolves.toEqual(updatedConfig);
 
       expect(mocks.systemMetadata.readFile).toHaveBeenCalledWith('immich-config.json');
     });
@@ -457,7 +718,7 @@ describe(SystemConfigService.name, () => {
       mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
       mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ ffmpeg: { twoPass: 'false' } }));
 
-      await expect(sut.getSystemConfig()).resolves.toMatchObject({
+      await expect(sut.getAdminConfig()).resolves.toMatchObject({
         ffmpeg: expect.objectContaining({ twoPass: false }),
       });
     });
@@ -466,9 +727,31 @@ describe(SystemConfigService.name, () => {
       mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
       mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ ffmpeg: { threads: '42' } }));
 
-      await expect(sut.getSystemConfig()).resolves.toMatchObject({
+      await expect(sut.getAdminConfig()).resolves.toMatchObject({
         ffmpeg: expect.objectContaining({ threads: 42 }),
       });
+    });
+
+    it('should accept the Data Saver video settings from a config file, keeping defaults for the rest', async () => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
+      mocks.systemMetadata.readFile.mockResolvedValue(
+        JSON.stringify({ ffmpeg: { dataSaver: { enabled: true, maxBitrate: '800k' } } }),
+      );
+
+      await expect(sut.getAdminConfig()).resolves.toMatchObject({
+        ffmpeg: expect.objectContaining({
+          dataSaver: { enabled: true, targetVideoCodec: 'hevc', targetResolution: '720', maxBitrate: '800k' },
+        }),
+      });
+    });
+
+    it('should refuse a config file with an invalid Data Saver bitrate cap', async () => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
+      mocks.systemMetadata.readFile.mockResolvedValue(
+        JSON.stringify({ ffmpeg: { dataSaver: { enabled: true, maxBitrate: '1.5 Mbit/s' } } }),
+      );
+
+      await expect(sut.getAdminConfig()).rejects.toThrow('ffmpeg.dataSaver.maxBitrate');
     });
 
     it('should accept storageUsage from a config file', async () => {
@@ -483,7 +766,7 @@ describe(SystemConfigService.name, () => {
     it('should default generated memory settings', async () => {
       mocks.systemMetadata.get.mockResolvedValue({});
 
-      await expect(sut.getSystemConfig()).resolves.toMatchObject({
+      await expect(sut.getAdminConfig()).resolves.toMatchObject({
         memories: { retentionDays: 365, birthday: true, recentTrips: true },
       });
     });
@@ -491,81 +774,15 @@ describe(SystemConfigService.name, () => {
     it('should default the per-type memory availability map to empty', async () => {
       mocks.systemMetadata.get.mockResolvedValue({});
 
-      await expect(sut.getSystemConfig()).resolves.toMatchObject({
+      await expect(sut.getAdminConfig()).resolves.toMatchObject({
         memories: { types: {} },
       });
-    });
-
-    // Gallery-fork: derived image presets. See specs/2026-09-22-derived-image-presets-design.md.
-    it('should default image.presets to empty so a stock install renders nothing extra', async () => {
-      mocks.systemMetadata.get.mockResolvedValue({});
-
-      await expect(sut.getSystemConfig()).resolves.toMatchObject({ image: { presets: {} } });
-    });
-
-    it('should accept a derived image preset and fill in position, format and quality', async () => {
-      mocks.systemMetadata.get.mockResolvedValue({
-        image: { presets: { landscape: { aspectRatio: '16:9', widths: [1600, 1280, 960, 640, 320] } } },
-      });
-
-      const result = await sut.getSystemConfig();
-
-      expect(result.image.presets).toEqual({
-        landscape: {
-          aspectRatio: '16:9',
-          widths: [1600, 1280, 960, 640, 320],
-          position: 'center',
-          format: 'webp',
-          quality: 80,
-        },
-      });
-    });
-
-    it('should reject a derived image preset with a malformed aspect ratio', async () => {
-      mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
-      mocks.systemMetadata.readFile.mockResolvedValue(
-        JSON.stringify({ image: { presets: { hero: { aspectRatio: '16x9', widths: [1600] } } } }),
-      );
-
-      await expect(sut.getSystemConfig()).rejects.toThrow('[image.presets.hero.aspectRatio] Aspect ratio must be W:H');
-    });
-
-    it('should reject a derived image preset with a zero side, duplicate widths or an empty width list', async () => {
-      mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
-
-      mocks.systemMetadata.readFile.mockResolvedValue(
-        JSON.stringify({ image: { presets: { hero: { aspectRatio: '0:9', widths: [1600] } } } }),
-      );
-      await expect(sut.getSystemConfig()).rejects.toThrow(
-        '[image.presets.hero.aspectRatio] Aspect ratio sides must be positive',
-      );
-
-      mocks.systemMetadata.readFile.mockResolvedValue(
-        JSON.stringify({ image: { presets: { hero: { aspectRatio: '16:9', widths: [1600, 1600] } } } }),
-      );
-      await expect(sut.getSystemConfig()).rejects.toThrow('[image.presets.hero.widths] Widths must be unique');
-
-      mocks.systemMetadata.readFile.mockResolvedValue(
-        JSON.stringify({ image: { presets: { hero: { aspectRatio: '16:9', widths: [] } } } }),
-      );
-      await expect(sut.getSystemConfig()).rejects.toThrow('[image.presets.hero.widths]');
-    });
-
-    it('should reject a derived image preset whose name is not a URL-safe slug', async () => {
-      mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
-      mocks.systemMetadata.readFile.mockResolvedValue(
-        JSON.stringify({ image: { presets: { 'Blog Hero': { aspectRatio: '16:9', widths: [1600] } } } }),
-      );
-
-      await expect(sut.getSystemConfig()).rejects.toThrow(
-        '[image.presets] Preset name "Blog Hero" must be a lowercase slug (a-z, 0-9, -), max 32 characters',
-      );
     });
 
     it('should default themeMaxDistance to 0.75', async () => {
       mocks.systemMetadata.get.mockResolvedValue({});
 
-      await expect(sut.getSystemConfig()).resolves.toMatchObject({
+      await expect(sut.getAdminConfig()).resolves.toMatchObject({
         memories: { themeMaxDistance: 0.75 },
       });
     });
@@ -573,7 +790,7 @@ describe(SystemConfigService.name, () => {
     it('should default personThrowbackDormancyMonths to 6', async () => {
       mocks.systemMetadata.get.mockResolvedValue({});
 
-      await expect(sut.getSystemConfig()).resolves.toMatchObject({
+      await expect(sut.getAdminConfig()).resolves.toMatchObject({
         memories: { personThrowbackDormancyMonths: 6 },
       });
     });
@@ -581,7 +798,7 @@ describe(SystemConfigService.name, () => {
     it('should accept a per-type memory availability override', async () => {
       mocks.systemMetadata.get.mockResolvedValue({ memories: { types: { recent_trip: false } } });
 
-      const result = await sut.getSystemConfig();
+      const result = await sut.getAdminConfig();
 
       expect(result.memories.types).toEqual({ recent_trip: false });
     });
@@ -589,7 +806,7 @@ describe(SystemConfigService.name, () => {
     it('should not warn about unknown keys for the default per-type memory availability map', async () => {
       mocks.systemMetadata.get.mockResolvedValue({});
 
-      await sut.getSystemConfig();
+      await sut.getAdminConfig();
 
       expect(mocks.logger.warn).not.toHaveBeenCalled();
     });
@@ -598,7 +815,7 @@ describe(SystemConfigService.name, () => {
       const types = buildAlternatingMemoryTypes();
       mocks.systemMetadata.get.mockResolvedValue({ memories: { types } });
 
-      const result = await sut.getSystemConfig();
+      const result = await sut.getAdminConfig();
 
       expect(result.memories.types).toEqual(types);
     });
@@ -609,7 +826,7 @@ describe(SystemConfigService.name, () => {
       // pruning in buildConfig and get reported as unknown configuration.
       mocks.systemMetadata.get.mockResolvedValue({ memories: { types: { on_this_day: false, themed: true } } });
 
-      await sut.getSystemConfig();
+      await sut.getAdminConfig();
 
       expect(mocks.logger.warn).not.toHaveBeenCalled();
     });
@@ -620,7 +837,7 @@ describe(SystemConfigService.name, () => {
         memories: { types: { on_this_day: false }, notARealSetting: true },
       } as unknown as DeepPartial<SystemConfig>);
 
-      await sut.getSystemConfig();
+      await sut.getAdminConfig();
 
       expect(mocks.logger.warn).toHaveBeenCalledWith(expect.stringContaining('"notARealSetting"'));
       expect(mocks.logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('"on_this_day"'));
@@ -630,7 +847,7 @@ describe(SystemConfigService.name, () => {
       mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
       mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ memories: { retentionDays: 0 } }));
 
-      await expect(sut.getSystemConfig()).resolves.toMatchObject({
+      await expect(sut.getAdminConfig()).resolves.toMatchObject({
         memories: { retentionDays: 0 },
       });
     });
@@ -641,7 +858,7 @@ describe(SystemConfigService.name, () => {
         JSON.stringify({ memories: { birthday: false, recentTrips: false } }),
       );
 
-      await expect(sut.getSystemConfig()).resolves.toMatchObject({
+      await expect(sut.getAdminConfig()).resolves.toMatchObject({
         memories: { birthday: false, recentTrips: false },
       });
     });
@@ -652,7 +869,7 @@ describe(SystemConfigService.name, () => {
         JSON.stringify({ library: { scan: { cronExpression: '0 0 */3 * *' } } }),
       );
 
-      await expect(sut.getSystemConfig()).resolves.toMatchObject({
+      await expect(sut.getAdminConfig()).resolves.toMatchObject({
         library: {
           scan: {
             enabled: true,
@@ -668,7 +885,7 @@ describe(SystemConfigService.name, () => {
         JSON.stringify({ library: { scan: { cronExpression: '0 */6 * * *' } } }),
       );
 
-      await expect(sut.getSystemConfig()).resolves.toMatchObject({
+      await expect(sut.getAdminConfig()).resolves.toMatchObject({
         library: {
           scan: {
             enabled: true,
@@ -682,8 +899,8 @@ describe(SystemConfigService.name, () => {
       mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
       mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ oauth: { issuerUrl: 'accounts.google.com' } }));
 
-      await expect(sut.getSystemConfig()).rejects.toThrow(
-        '[oauth.issuerUrl] Issuer URL must be an empty string or a valid URL',
+      await expect(sut.getAdminConfig()).rejects.toThrow(
+        'oauth.issuerUrl="accounts.google.com": Issuer URL must be an empty string or a valid URL',
       );
     });
 
@@ -691,7 +908,7 @@ describe(SystemConfigService.name, () => {
       mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
       mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ library: { scan: { cronExpression: 'foo' } } }));
 
-      await expect(sut.getSystemConfig()).rejects.toThrow('[library.scan.cronExpression] Invalid cron expression');
+      await expect(sut.getAdminConfig()).rejects.toThrow('library.scan.cronExpression="foo": Invalid cron expression');
     });
 
     it('should log errors with the config file', async () => {
@@ -699,13 +916,13 @@ describe(SystemConfigService.name, () => {
 
       mocks.systemMetadata.readFile.mockResolvedValue(`{ "ffmpeg2": true, "ffmpeg2": true }`);
 
-      await expect(sut.getSystemConfig()).rejects.toBeInstanceOf(Error);
+      await expect(sut.getAdminConfig()).rejects.toBeInstanceOf(Error);
 
       expect(mocks.systemMetadata.readFile).toHaveBeenCalledWith('immich-config.json');
       expect(mocks.logger.error).toHaveBeenCalledTimes(2);
       expect(mocks.logger.error.mock.calls[0][0]).toEqual('Unable to load configuration file: immich-config.json');
       expect(mocks.logger.error.mock.calls[1][0].toString()).toEqual(
-        expect.stringContaining('YAMLException: duplicated mapping key (1:20)'),
+        expect.stringContaining('YAMLException: duplicated mapping key (1:21)'),
       );
     });
 
@@ -725,7 +942,7 @@ describe(SystemConfigService.name, () => {
       `;
       mocks.systemMetadata.readFile.mockResolvedValue(partialConfig);
 
-      await expect(sut.getSystemConfig()).resolves.toEqual(updatedConfig);
+      await expect(sut.getAdminConfig()).resolves.toEqual(updatedConfig);
 
       expect(mocks.systemMetadata.readFile).toHaveBeenCalledWith('immich-config.yaml');
     });
@@ -734,7 +951,7 @@ describe(SystemConfigService.name, () => {
       mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
       mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({}));
 
-      await expect(sut.getSystemConfig()).resolves.toEqual(defaults);
+      await expect(sut.getAdminConfig()).resolves.toEqual(defaults);
 
       expect(mocks.systemMetadata.readFile).toHaveBeenCalledWith('immich-config.json');
     });
@@ -750,7 +967,7 @@ describe(SystemConfigService.name, () => {
         }),
       );
 
-      const config = await sut.getSystemConfig();
+      const config = await sut.getAdminConfig();
       expect(config.ffmpeg.acceptedAudioCodecs).toContain(AudioCodec.Aac);
     });
 
@@ -759,7 +976,7 @@ describe(SystemConfigService.name, () => {
       const partialConfig = { machineLearning: { urls: ['immich_machine_learning'] } };
       mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify(partialConfig));
 
-      const config = await sut.getSystemConfig();
+      const config = await sut.getAdminConfig();
       expect(config.machineLearning.urls).toEqual(['immich_machine_learning']);
     });
 
@@ -774,14 +991,14 @@ describe(SystemConfigService.name, () => {
       },
     ];
 
-    for (const { should, externalDomain, result } of externalDomainTests) {
+    for (const { should, externalDomain, result = 'https://demo.immich.app' } of externalDomainTests) {
       it(`should normalize an external domain ${should}`, async () => {
         mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
         const partialConfig = { server: { externalDomain } };
         mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify(partialConfig));
 
-        const config = await sut.getSystemConfig();
-        expect(config.server.externalDomain).toEqual(result ?? 'https://demo.immich.app');
+        const config = await sut.getAdminConfig();
+        expect(config.server.externalDomain).toEqual(result);
       });
     }
 
@@ -792,35 +1009,44 @@ describe(SystemConfigService.name, () => {
       `;
       mocks.systemMetadata.readFile.mockResolvedValue(partialConfig);
 
-      await sut.getSystemConfig();
-      expect(mocks.logger.warn).toHaveBeenCalled();
+      await sut.getAdminConfig();
+      expect(mocks.logger.warn).toHaveBeenCalledWith(expect.stringContaining('Unknown keys found in file config: '));
+    });
+
+    it('should warn for unknown options in the database', async () => {
+      mocks.systemMetadata.get.mockResolvedValue({ unknownOption: true } as never);
+
+      await sut.getAdminConfig();
+      expect(mocks.logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining('Unknown keys found in database config: '),
+      );
     });
 
     const tests = [
       {
         should: 'validate numbers',
         config: { ffmpeg: { crf: 'not-a-number' } },
-        throws: '[ffmpeg.crf] Invalid input: expected number, received NaN',
+        throws: 'ffmpeg.crf="not-a-number": Invalid input: expected number, received NaN',
       },
       {
         should: 'validate booleans',
         config: { oauth: { enabled: 'invalid' } },
-        throws: '[oauth.enabled] Invalid input: expected boolean, received string',
+        throws: 'oauth.enabled="invalid": Invalid input: expected boolean, received string',
       },
       {
         should: 'validate enums',
         config: { ffmpeg: { transcode: 'unknown' } },
-        throws: '[ffmpeg.transcode] Invalid option: expected one of',
+        throws: 'ffmpeg.transcode="unknown": Invalid option: expected one of',
       },
       {
         should: 'validate generated memory retention',
         config: { memories: { retentionDays: -1 } },
-        throws: '[memories.retentionDays] Too small: expected number to be >=0',
+        throws: 'memories.retentionDays=-1: Too small: expected number to be >=0',
       },
       {
         should: 'validate generated memory rule flags',
         config: { memories: { birthday: 'invalid' } },
-        throws: '[memories.birthday] Invalid input: expected boolean, received string',
+        throws: 'memories.birthday="invalid": Invalid input: expected boolean, received string',
       },
       {
         should: 'validate required oauth fields',
@@ -837,12 +1063,14 @@ describe(SystemConfigService.name, () => {
         mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify(test.config));
 
         if (test.throws) {
-          await expect(sut.getSystemConfig()).rejects.toThrow(test.throws);
+          await expect(sut.getAdminConfig()).rejects.toThrow(test.throws);
         } else if (test.warn) {
-          await sut.getSystemConfig();
-          expect(mocks.logger.warn).toHaveBeenCalled();
+          await sut.getAdminConfig();
+          expect(mocks.logger.warn).toHaveBeenCalledWith(
+            expect.stringContaining('Unknown keys found in file config: '),
+          );
         } else {
-          const config = await sut.getSystemConfig();
+          const config = await sut.getAdminConfig();
           test.check!(config);
         }
       });
@@ -852,7 +1080,7 @@ describe(SystemConfigService.name, () => {
   describe('updateConfig', () => {
     it('should update the config and emit an event', async () => {
       mocks.systemMetadata.get.mockResolvedValue(partialConfig);
-      await expect(sut.updateSystemConfig(updatedConfig)).resolves.toEqual(updatedConfig);
+      await expect(sut.updateAdminConfig(updatedConfig)).resolves.toEqual(updatedConfig);
       expect(mocks.event.emit).toHaveBeenCalledWith(
         'ConfigUpdate',
         expect.objectContaining({ oldConfig: expect.any(Object), newConfig: updatedConfig }),
@@ -860,34 +1088,26 @@ describe(SystemConfigService.name, () => {
     });
 
     it('should persist disabled generated memory rules', async () => {
+      const store = useMetadataStore(mocks);
       const config = structuredClone(defaults);
       config.memories.birthday = false;
       config.memories.recentTrips = false;
-      mocks.systemMetadata.get
-        .mockResolvedValueOnce({})
-        .mockResolvedValueOnce({ memories: { birthday: false, recentTrips: false } });
 
-      await expect(sut.updateSystemConfig(config)).resolves.toMatchObject({
+      await expect(sut.updateAdminConfig(config)).resolves.toMatchObject({
         memories: { birthday: false, recentTrips: false },
       });
-      expect(mocks.systemMetadata.set).toHaveBeenCalledWith(SystemMetadataKey.SystemConfig, {
-        memories: { birthday: false, recentTrips: false },
-      });
+      expect(store.partial).toEqual({ memories: { birthday: false, recentTrips: false } });
     });
 
     it('should persist per-type memory availability overrides', async () => {
+      const store = useMetadataStore(mocks);
       const config = structuredClone(defaults);
       config.memories.types = { recent_trip: false };
-      mocks.systemMetadata.get
-        .mockResolvedValueOnce({})
-        .mockResolvedValueOnce({ memories: { types: { recent_trip: false } } });
 
-      await expect(sut.updateSystemConfig(config)).resolves.toMatchObject({
+      await expect(sut.updateAdminConfig(config)).resolves.toMatchObject({
         memories: { types: { recent_trip: false } },
       });
-      expect(mocks.systemMetadata.set).toHaveBeenCalledWith(SystemMetadataKey.SystemConfig, {
-        memories: { types: { recent_trip: false } },
-      });
+      expect(store.partial).toEqual({ memories: { types: { recent_trip: false } } });
     });
 
     it('should persist every per-type memory availability override and read them all back', async () => {
@@ -896,12 +1116,12 @@ describe(SystemConfigService.name, () => {
       const config = structuredClone(defaults);
       config.memories.types = types;
 
-      const result = await sut.updateSystemConfig(config);
+      const result = await sut.updateAdminConfig(config);
 
       expect(store.partial).toEqual({ memories: { types } });
       expect(result.memories.types).toEqual(types);
 
-      const reloaded = await sut.getSystemConfig();
+      const reloaded = await sut.getAdminConfig();
       expect(reloaded.memories.types).toEqual(types);
     });
 
@@ -912,7 +1132,7 @@ describe(SystemConfigService.name, () => {
       config.memories.themeMaxDistance = 0.4;
       config.memories.personThrowbackDormancyMonths = 18;
 
-      await sut.updateSystemConfig(config);
+      await sut.updateAdminConfig(config);
 
       expect(store.partial).toEqual({
         memories: {
@@ -929,7 +1149,7 @@ describe(SystemConfigService.name, () => {
       config.memories.themeMaxDistance = 0.4;
       config.memories.personThrowbackDormancyMonths = 18;
 
-      await sut.updateSystemConfig(config);
+      await sut.updateAdminConfig(config);
 
       expect(store.partial).toEqual({
         memories: { themeMaxDistance: 0.4, personThrowbackDormancyMonths: 18 },
@@ -941,15 +1161,15 @@ describe(SystemConfigService.name, () => {
 
       const first = structuredClone(defaults);
       first.memories.types = { themed: false };
-      await sut.updateSystemConfig(first);
+      await sut.updateAdminConfig(first);
 
       // the admin UI re-reads the config and PUTs it back with one more type toggled
-      const loaded = await sut.getSystemConfig();
+      const loaded = await sut.getAdminConfig();
       expect(loaded.memories.types).toEqual({ themed: false });
 
       const second = structuredClone(defaults);
       second.memories.types = { ...loaded.memories.types, person_throwback: false };
-      const result = await sut.updateSystemConfig(second);
+      const result = await sut.updateAdminConfig(second);
 
       expect(store.partial).toEqual({ memories: { types: { themed: false, person_throwback: false } } });
       expect(result.memories.types).toEqual({ themed: false, person_throwback: false });
@@ -960,19 +1180,139 @@ describe(SystemConfigService.name, () => {
 
       const overridden = structuredClone(defaults);
       overridden.memories.types = { themed: false };
-      await sut.updateSystemConfig(overridden);
+      await sut.updateAdminConfig(overridden);
       expect(store.partial).toEqual({ memories: { types: { themed: false } } });
 
-      await sut.updateSystemConfig(structuredClone(defaults));
+      await sut.updateAdminConfig(structuredClone(defaults));
 
       expect(store.partial).toEqual({});
     });
 
-    it('should throw an error if a config file is in use', async () => {
+    it('should tell every admin', async () => {
+      const adminIds = mockAdmins(mocks.user);
+      mocks.systemMetadata.get.mockResolvedValue(partialConfig);
+
+      await sut.updateAdminConfig(updatedConfig);
+
+      expectResourceEvents(mocks, { userIds: adminIds, changed: [Resource.adminConfig()] });
+    });
+
+    it('rejects a change to a property set by the config file', async () => {
       mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
-      mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({}));
-      await expect(sut.updateSystemConfig(defaults)).rejects.toBeInstanceOf(BadRequestException);
+      mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ ffmpeg: { crf: 30 } }));
+
+      const promise = sut.updateAdminConfig(defaults);
+
+      await expect(promise).rejects.toBeInstanceOf(BadRequestException);
+      await expect(promise).rejects.toThrow('ffmpeg.crf');
       expect(mocks.systemMetadata.set).not.toHaveBeenCalled();
+      expect(mocks.resource.send).not.toHaveBeenCalled();
+    });
+
+    it('names every locked property that changed', async () => {
+      mocks.config.getEnv.mockReturnValue(
+        mockEnvData({ configFile: 'immich-config.json', configOverrides: { IMMICH_CONFIG_TRASH_DAYS: '10' } }),
+      );
+      mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ ffmpeg: { crf: 30 } }));
+
+      await expect(sut.updateAdminConfig(defaults)).rejects.toThrow(
+        'Cannot update properties set by the config file or an environment variable: ffmpeg.crf, trash.days',
+      );
+    });
+
+    it('rejects a logging change while IMMICH_CONFIG_LOGGING_LEVEL is set', async () => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configOverrides: { IMMICH_CONFIG_LOGGING_LEVEL: 'verbose' } }));
+      const config = await sut.getAdminConfig();
+
+      const promise = sut.updateAdminConfig({ ...config, logging: { ...config.logging, level: LogLevel.Debug } });
+
+      await expect(promise).rejects.toBeInstanceOf(BadRequestException);
+      await expect(promise).rejects.toThrow('logging.level');
+      expect(mocks.systemMetadata.set).not.toHaveBeenCalled();
+    });
+
+    it('saves other properties while a config file is in use', async () => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
+      mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ ffmpeg: { crf: 30 } }));
+      const config = await sut.getAdminConfig();
+
+      await sut.updateAdminConfig({ ...config, trash: { ...config.trash, days: 10 } });
+
+      expect(mocks.systemMetadata.set).toHaveBeenCalledWith(SystemMetadataKey.SystemConfig, { trash: { days: 10 } });
+    });
+
+    it.each([
+      { source: 'the config file', env: { configFile: 'immich-config.json' } },
+      { source: 'an environment variable', env: { configOverrides: { IMMICH_CONFIG_FFMPEG_CRF: '30' } } },
+    ])('keeps a database value shadowed by $source', async ({ env }) => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData(env));
+      mocks.systemMetadata.get.mockResolvedValue({ ffmpeg: { crf: 25 } });
+      mocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ ffmpeg: { crf: 30 } }));
+      const config = await sut.getAdminConfig();
+
+      await sut.updateAdminConfig({ ...config, trash: { ...config.trash, days: 10 } });
+
+      expect(mocks.systemMetadata.set).toHaveBeenCalledWith(SystemMetadataKey.SystemConfig, {
+        ffmpeg: { crf: 25 },
+        trash: { days: 10 },
+      });
+    });
+  });
+
+  describe('getAdminConfigFields', () => {
+    it('reports a property set by an environment variable as locked', async () => {
+      mocks.config.getEnv.mockReturnValue(mockEnvData({ configOverrides: { IMMICH_CONFIG_FFMPEG_CRF: '35' } }));
+      mocks.systemMetadata.get.mockResolvedValue({ ffmpeg: { crf: 25 } });
+
+      const fields = await sut.getAdminConfigFields();
+
+      expect(fields.find(({ key }) => key === 'ffmpeg.crf')).toEqual({
+        key: 'ffmpeg.crf',
+        envName: 'IMMICH_CONFIG_FFMPEG_CRF',
+        value: 35,
+        sources: [
+          { source: ConfigSource.Default, value: 23 },
+          { source: ConfigSource.Database, value: 25 },
+          { source: ConfigSource.Env, value: 35 },
+        ],
+        isEditable: false,
+      });
+    });
+
+    it('reports an untouched property as editable', async () => {
+      mocks.systemMetadata.get.mockResolvedValue({});
+
+      const fields = await sut.getAdminConfigFields();
+
+      expect(fields.find(({ key }) => key === 'trash.days')).toEqual({
+        key: 'trash.days',
+        envName: 'IMMICH_CONFIG_TRASH_DAYS',
+        value: 30,
+        sources: [{ source: ConfigSource.Default, value: 30 }],
+        isEditable: true,
+      });
+    });
+  });
+
+  describe('onBootstrap', () => {
+    it('warns about a deprecated environment variable', async () => {
+      mocks.config.getEnv.mockReturnValue(
+        mockEnvData({
+          deprecatedConfigVariables: [{ name: 'IMMICH_LOG_LEVEL', replacement: 'IMMICH_CONFIG_LOGGING_LEVEL' }],
+        }),
+      );
+
+      await sut.onBootstrap();
+
+      expect(mocks.logger.warn).toHaveBeenCalledWith(
+        'IMMICH_LOG_LEVEL is deprecated, use IMMICH_CONFIG_LOGGING_LEVEL instead',
+      );
+    });
+
+    it('does not warn without deprecated environment variables', async () => {
+      await sut.onBootstrap();
+
+      expect(mocks.logger.warn).not.toHaveBeenCalled();
     });
   });
 
@@ -1010,19 +1350,6 @@ describe(SystemConfigService.name, () => {
       });
 
       expect(mocks.logger.setLogLevel).toHaveBeenCalledWith(LogLevel.Debug);
-    });
-
-    it('should use env log level when set', () => {
-      mocks.config.getEnv.mockReturnValue(mockEnvData({ logLevel: LogLevel.Verbose }));
-
-      sut.onConfigInit({
-        newConfig: {
-          ...defaults,
-          logging: { enabled: true, level: LogLevel.Debug },
-        },
-      });
-
-      expect(mocks.logger.setLogLevel).toHaveBeenCalledWith(LogLevel.Verbose);
     });
 
     it('should set log level to false when logging is disabled', () => {
@@ -1063,41 +1390,6 @@ describe(SystemConfigService.name, () => {
     });
   });
 
-  describe('onConfigValidate', () => {
-    it('should not throw when logging config changes and no env log level is set', () => {
-      mocks.config.getEnv.mockReturnValue(mockEnvData({}));
-
-      expect(() =>
-        sut.onConfigValidate({
-          newConfig: { ...defaults, logging: { enabled: true, level: LogLevel.Debug } },
-          oldConfig: defaults,
-        }),
-      ).not.toThrow();
-    });
-
-    it('should throw when logging config changes while IMMICH_LOG_LEVEL env var is set', () => {
-      mocks.config.getEnv.mockReturnValue(mockEnvData({ logLevel: LogLevel.Verbose }));
-
-      expect(() =>
-        sut.onConfigValidate({
-          newConfig: { ...defaults, logging: { enabled: true, level: LogLevel.Debug } },
-          oldConfig: defaults,
-        }),
-      ).toThrow('Logging cannot be changed while the environment variable IMMICH_LOG_LEVEL is set.');
-    });
-
-    it('should not throw when logging config has not changed even with env var set', () => {
-      mocks.config.getEnv.mockReturnValue(mockEnvData({ logLevel: LogLevel.Verbose }));
-
-      expect(() =>
-        sut.onConfigValidate({
-          newConfig: defaults,
-          oldConfig: defaults,
-        }),
-      ).not.toThrow();
-    });
-  });
-
   describe('updateConfig', () => {
     it('should throw a BadRequestException when validation fails', async () => {
       mocks.systemMetadata.get.mockResolvedValue({});
@@ -1108,7 +1400,7 @@ describe(SystemConfigService.name, () => {
         return undefined as any;
       }) as any);
 
-      await expect(sut.updateSystemConfig(defaults)).rejects.toThrow(BadRequestException);
+      await expect(sut.updateAdminConfig(defaults)).rejects.toThrow(BadRequestException);
       expect(mocks.logger.warn).toHaveBeenCalled();
     });
 
@@ -1121,7 +1413,7 @@ describe(SystemConfigService.name, () => {
         return undefined as any;
       }) as any);
 
-      await expect(sut.updateSystemConfig(defaults)).rejects.toThrow(BadRequestException);
+      await expect(sut.updateAdminConfig(defaults)).rejects.toThrow(BadRequestException);
     });
   });
 

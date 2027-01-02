@@ -2,12 +2,12 @@ import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/models/user.model.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/domain/services/user.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
 import 'package:immich_mobile/models/auth/login_response.model.dart';
@@ -44,14 +44,15 @@ void main() {
 
   setUpAll(() async {
     db = Drift(DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
-    await StoreService.init(storeRepository: DriftStoreRepository(db));
+    await StoreService.init(storeRepository: StoreRepository(db));
     await SettingsRepository.ensureInitialized(db);
   });
 
   setUp(() async {
     await Store.clear();
     await Store.put(StoreKey.serverEndpoint, 'https://demo.opennoodle.de/api');
-    await Store.put(StoreKey.deviceId, 'device-id');
+    // The store cache is rebuilt from each watch event, so let the one for the clear above arrive first.
+    await pumpEventQueue();
 
     authService = MockAuthService();
     apiService = MockApiService();
@@ -97,7 +98,6 @@ void main() {
 
     expect(result, response);
     expect(Store.get(StoreKey.accessToken), 'demo-token');
-    expect(Store.get(StoreKey.deviceId), 'device-id');
     expect(sut.state.isAuthenticated, isTrue);
     expect(sut.state.userId, 'demo-user-id');
     expect(sut.state.userEmail, 'demo@gallery.app');

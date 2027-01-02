@@ -1,20 +1,21 @@
 import { Kysely } from 'kysely';
-import { JobName, SharedSpaceActivityType, SharedSpaceRole } from 'src/enum';
-import { DatabaseRepository } from 'src/repositories/database.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { DB } from 'src/schema';
-import { FaceIdentityFaceSource } from 'src/schema/tables/face-identity-face.table';
-import { BaseService } from 'src/services/base.service';
-import { IdentityMergePropagationService, MergeAuthorizer } from 'src/services/identity-merge-propagation.service';
-import { asDateString } from 'src/utils/date';
-import { newMediumService } from 'test/medium.factory';
-import { factory } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
-import { Mocked } from 'vitest';
+import { JobName, SharedSpaceActivityType, SharedSpaceRole } from 'src/enum.js';
+import { GalleryPersonRepository } from 'src/gallery/repositories/gallery-person.repository.js';
+import { personIdentityId } from 'src/gallery/utils/person-sidecar.js';
+import { DatabaseRepository } from 'src/repositories/database.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { DB } from 'src/schema/index.js';
+import { FaceIdentityFaceSource } from 'src/schema/tables/face-identity-face.table.js';
+import { BaseService } from 'src/services/base.service.js';
+import { IdentityMergePropagationService, MergeAuthorizer } from 'src/services/identity-merge-propagation.service.js';
+import { asDateString } from 'src/utils/date.js';
+import { newMediumService, updatePersonForTest } from 'test/medium.factory.js';
+import { factory } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
@@ -24,15 +25,16 @@ const setup = (db: Kysely<DB> = defaultDatabase) => {
     real: [DatabaseRepository, FaceIdentityRepository, PersonRepository, SharedSpaceRepository],
     mock: [JobRepository, LoggingRepository],
   });
-  const jobRepository = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobRepository = ctx.getMock(JobRepository);
   jobRepository.queue.mockResolvedValue();
 
   const sut = new IdentityMergePropagationService({
     databaseRepository: ctx.get(DatabaseRepository),
     faceIdentityRepository: ctx.get(FaceIdentityRepository),
     jobRepository,
-    logger: ctx.getMock<LoggingRepository, Mocked<LoggingRepository>>(LoggingRepository),
+    logger: ctx.getMock(LoggingRepository),
     personRepository: ctx.get(PersonRepository),
+    galleryPersonRepository: ctx.get(GalleryPersonRepository),
     sharedSpaceRepository: ctx.get(SharedSpaceRepository),
   });
 
@@ -51,11 +53,7 @@ const setPersonIdentity = async (
   db: Kysely<DB>,
   input: { personId: string; identityId: string | null; faceAssetId?: string | null },
 ) => {
-  await db
-    .updateTable('person')
-    .set({ identityId: input.identityId, faceAssetId: input.faceAssetId })
-    .where('id', '=', input.personId)
-    .execute();
+  await updatePersonForTest(db, input.personId, { identityId: input.identityId, faceAssetId: input.faceAssetId });
 };
 
 const createPersonProfile = async (
@@ -77,7 +75,7 @@ const createPersonProfile = async (
     ...(input.isFavorite !== undefined && { isFavorite: input.isFavorite }),
   });
   if (input.identityId !== undefined) {
-    await setPersonIdentity(ctx.database, { personId: person.id, identityId: input.identityId });
+    await setPersonIdentity(ctx.database, { personId: person.personGroupId, identityId: input.identityId });
   }
   return person;
 };
@@ -103,7 +101,7 @@ const createIdentityLinkedFace = async (
   input: { ownerId: string; identityId: string; personId?: string | null; source?: FaceIdentityFaceSource },
 ) => {
   const { asset } = await ctx.newAsset({ ownerId: input.ownerId });
-  const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: input.personId ?? null });
+  const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: input.personId ?? null });
   await ctx.database
     .insertInto('face_identity_face')
     .values({ assetFaceId: assetFace.id, identityId: input.identityId, source: input.source ?? 'manual' })
@@ -112,7 +110,12 @@ const createIdentityLinkedFace = async (
 };
 
 const getPeople = (db: Kysely<DB>, ids: string[]) => {
-  return db.selectFrom('person').select(['id', 'identityId']).where('id', 'in', ids).orderBy('id').execute();
+  return db
+    .selectFrom('person')
+    .select(['personGroupId', personIdentityId().as('identityId')])
+    .where('personGroupId', 'in', ids)
+    .orderBy('personGroupId')
+    .execute();
 };
 
 const getSpacePeople = (db: Kysely<DB>, ids: string[]) => {
@@ -163,7 +166,7 @@ describe('IdentityMergePropagationService medium tests', () => {
 
     await expect(
       sut.mergeScopedProfiles(factory.auth({ user: actor }), {
-        target: { type: 'person', id: myPerson.id },
+        target: { type: 'person', id: myPerson.personGroupId },
         sources: [{ type: 'space-person', id: spaceTheirs.id, spaceId: space.id }],
       }),
     ).resolves.toBeUndefined();
@@ -173,11 +176,11 @@ describe('IdentityMergePropagationService medium tests', () => {
     expect(spacePeople).toEqual([{ id: spaceMine.id, identityId: targetIdentity.id }]);
 
     // The other owner's person survives intact — only its identity moves (a re-point, not a collapse).
-    const people = await getPeople(ctx.database, [myPerson.id, theirPerson.id]);
+    const people = await getPeople(ctx.database, [myPerson.personGroupId, theirPerson.personGroupId]);
     expect(people).toEqual(
       expect.arrayContaining([
-        { id: myPerson.id, identityId: targetIdentity.id },
-        { id: theirPerson.id, identityId: targetIdentity.id },
+        { personGroupId: myPerson.personGroupId, identityId: targetIdentity.id },
+        { personGroupId: theirPerson.personGroupId, identityId: targetIdentity.id },
       ]),
     );
   });
@@ -199,13 +202,13 @@ describe('IdentityMergePropagationService medium tests', () => {
 
     await expect(
       sut.mergeScopedProfiles(factory.auth({ user: actor }), {
-        target: { type: 'person', id: myPerson.id },
+        target: { type: 'person', id: myPerson.personGroupId },
         sources: [{ type: 'space-person', id: theirSpacePerson.id, spaceId: space.id }],
       }),
     ).rejects.toThrow('One or more people were not found or are not accessible');
 
-    const people = await getPeople(ctx.database, [myPerson.id]);
-    expect(people).toEqual([{ id: myPerson.id, identityId: targetIdentity.id }]);
+    const people = await getPeople(ctx.database, [myPerson.personGroupId]);
+    expect(people).toEqual([{ personGroupId: myPerson.personGroupId, identityId: targetIdentity.id }]);
     await expect(getIdentityIds(ctx.database, [sourceIdentity.id])).resolves.toEqual([{ id: sourceIdentity.id }]);
   });
 
@@ -217,38 +220,43 @@ describe('IdentityMergePropagationService medium tests', () => {
 
     await expect(
       sut.mergeScopedProfiles(factory.auth({ user: actor }), {
-        target: { type: 'person', id: target.id },
-        sources: [{ type: 'person', id: source.id }],
+        target: { type: 'person', id: target.personGroupId },
+        sources: [{ type: 'person', id: source.personGroupId }],
       }),
     ).resolves.toBeUndefined();
 
-    const people = await getPeople(ctx.database, [target.id, source.id]);
+    const people = await getPeople(ctx.database, [target.personGroupId, source.personGroupId]);
     expect(people).toHaveLength(1);
-    expect(people[0].id).toBe(target.id);
+    expect(people[0].personGroupId).toBe(target.personGroupId);
     expect(people[0].identityId).not.toBeNull();
   });
 
   it('rolls back all profile and identity changes when one profile merge fails', async () => {
     const { ctx, sut } = setup();
-    const personRepository = ctx.get(PersonRepository);
+    const galleryPersonRepository = ctx.get(GalleryPersonRepository);
     const { user } = await ctx.newUser();
     const target = await createPersonProfile(ctx, { ownerId: user.id, name: 'Target' });
     const sourceA = await createPersonProfile(ctx, { ownerId: user.id, name: 'Source A' });
     const sourceB = await createPersonProfile(ctx, { ownerId: user.id, name: 'Source B' });
-    const originalMerge = personRepository.mergePersonProfile.bind(personRepository);
-    vi.spyOn(personRepository, 'mergePersonProfile')
+    const originalMerge = galleryPersonRepository.mergePersonProfile.bind(galleryPersonRepository);
+    vi.spyOn(galleryPersonRepository, 'mergePersonProfile')
       .mockImplementationOnce((input, db) => originalMerge(input, db))
       .mockRejectedValueOnce(new Error('profile merge failed'));
 
-    await expect(sut.mergePersonalPeople(factory.auth({ user }), target.id, [sourceA.id, sourceB.id])).rejects.toThrow(
-      'profile merge failed',
-    );
+    await expect(
+      sut.mergePersonalPeople(factory.auth({ user }), target.personGroupId, [
+        sourceA.personGroupId,
+        sourceB.personGroupId,
+      ]),
+    ).rejects.toThrow('profile merge failed');
 
-    await expect(getPeople(ctx.database, [target.id, sourceA.id, sourceB.id])).resolves.toEqual(
+    await expect(
+      getPeople(ctx.database, [target.personGroupId, sourceA.personGroupId, sourceB.personGroupId]),
+    ).resolves.toEqual(
       expect.arrayContaining([
-        { id: target.id, identityId: null },
-        { id: sourceA.id, identityId: null },
-        { id: sourceB.id, identityId: null },
+        { personGroupId: target.personGroupId, identityId: null },
+        { personGroupId: sourceA.personGroupId, identityId: null },
+        { personGroupId: sourceB.personGroupId, identityId: null },
       ]),
     );
   });
@@ -261,12 +269,12 @@ describe('IdentityMergePropagationService medium tests', () => {
     const target = await createPersonProfile(ctx, { ownerId: user.id, identityId: targetIdentity.id, name: 'Target' });
     const source = await createPersonProfile(ctx, { ownerId: user.id, identityId: sourceIdentity.id, name: 'Source' });
 
-    await expect(sut.mergePersonalPeople(factory.auth({ user }), target.id, [source.id])).resolves.toEqual([
-      { id: source.id, success: true },
-    ]);
+    await expect(
+      sut.mergePersonalPeople(factory.auth({ user }), target.personGroupId, [source.personGroupId]),
+    ).resolves.toEqual([{ id: source.personGroupId, success: true }]);
 
-    const people = await getPeople(ctx.database, [target.id, source.id]);
-    expect(people).toEqual([{ id: target.id, identityId: targetIdentity.id }]);
+    const people = await getPeople(ctx.database, [target.personGroupId, source.personGroupId]);
+    expect(people).toEqual([{ personGroupId: target.personGroupId, identityId: targetIdentity.id }]);
   });
 
   it('does not violate space identity uniqueness while collapsing shared-space duplicates', async () => {
@@ -299,7 +307,7 @@ describe('IdentityMergePropagationService medium tests', () => {
     const source = await createPersonProfile(ctx, { ownerId: user.id, identityId: sourceIdentity.id, name: 'Source' });
     const orphanedSourceFace = await createIdentityLinkedFace(ctx, { ownerId: user.id, identityId: sourceIdentity.id });
 
-    await sut.mergePersonalPeople(factory.auth({ user }), target.id, [source.id]);
+    await sut.mergePersonalPeople(factory.auth({ user }), target.personGroupId, [source.personGroupId]);
 
     const faceLink = await ctx.database
       .selectFrom('face_identity_face')
@@ -329,13 +337,13 @@ describe('IdentityMergePropagationService medium tests', () => {
     const mlFace = await createIdentityLinkedFace(ctx, {
       ownerId: user.id,
       identityId: sourceIdentity.id,
-      personId: source.id,
+      personId: source.personGroupId,
       source: 'ml',
     });
     const manualFace = await createIdentityLinkedFace(ctx, {
       ownerId: user.id,
       identityId: sourceIdentity.id,
-      personId: source.id,
+      personId: source.personGroupId,
       source: 'manual',
     });
     // Not assigned to any person (identity-only evidence): only reachable via
@@ -347,7 +355,7 @@ describe('IdentityMergePropagationService medium tests', () => {
       source: 'owner-person',
     });
 
-    await sut.mergePersonalPeople(factory.auth({ user }), target.id, [source.id]);
+    await sut.mergePersonalPeople(factory.auth({ user }), target.personGroupId, [source.personGroupId]);
 
     const faceLinks = await ctx.database
       .selectFrom('face_identity_face')
@@ -368,7 +376,7 @@ describe('IdentityMergePropagationService medium tests', () => {
 
   it('propagates a personal merge across other owners and all affected spaces', async () => {
     const { ctx, sut } = setup();
-    const jobRepository = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+    const jobRepository = ctx.getMock(JobRepository);
     const { user: actor } = await ctx.newUser();
     const { user: otherOwner } = await ctx.newUser();
     const { space: duplicateSpaceA } = await ctx.newSharedSpace({ createdById: actor.id });
@@ -423,16 +431,26 @@ describe('IdentityMergePropagationService medium tests', () => {
     });
 
     await expect(
-      sut.mergePersonalPeople(factory.auth({ user: actor }), actorTarget.id, [actorSource.id], ALLOW_MERGE),
-    ).resolves.toEqual([{ id: actorSource.id, success: true }]);
+      sut.mergePersonalPeople(
+        factory.auth({ user: actor }),
+        actorTarget.personGroupId,
+        [actorSource.personGroupId],
+        ALLOW_MERGE,
+      ),
+    ).resolves.toEqual([{ id: actorSource.personGroupId, success: true }]);
 
     await expect(
-      getPeople(ctx.database, [actorTarget.id, actorSource.id, otherTarget.id, otherSource.id]),
+      getPeople(ctx.database, [
+        actorTarget.personGroupId,
+        actorSource.personGroupId,
+        otherTarget.personGroupId,
+        otherSource.personGroupId,
+      ]),
     ).resolves.toEqual(
       [
-        { id: actorTarget.id, identityId: targetIdentity.id },
-        { id: otherTarget.id, identityId: targetIdentity.id },
-      ].toSorted((a, b) => a.id.localeCompare(b.id)),
+        { personGroupId: actorTarget.personGroupId, identityId: targetIdentity.id },
+        { personGroupId: otherTarget.personGroupId, identityId: targetIdentity.id },
+      ].toSorted((a, b) => a.personGroupId.localeCompare(b.personGroupId)),
     );
     await expect(
       getSpacePeople(ctx.database, [
@@ -472,7 +490,7 @@ describe('IdentityMergePropagationService medium tests', () => {
 
   it('propagates a space merge across other spaces and personal people for different owners', async () => {
     const { ctx, sut } = setup();
-    const jobRepository = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+    const jobRepository = ctx.getMock(JobRepository);
     const { user: actor } = await ctx.newUser();
     const { user: otherOwner } = await ctx.newUser();
     const { user: singletonOwner } = await ctx.newUser();
@@ -548,12 +566,16 @@ describe('IdentityMergePropagationService medium tests', () => {
       ].toSorted((a, b) => a.id.localeCompare(b.id)),
     );
     await expect(
-      getPeople(ctx.database, [otherOwnerTarget.id, otherOwnerSource.id, singletonOwnerSource.id]),
+      getPeople(ctx.database, [
+        otherOwnerTarget.personGroupId,
+        otherOwnerSource.personGroupId,
+        singletonOwnerSource.personGroupId,
+      ]),
     ).resolves.toEqual(
       [
-        { id: otherOwnerTarget.id, identityId: targetIdentity.id },
-        { id: singletonOwnerSource.id, identityId: targetIdentity.id },
-      ].toSorted((a, b) => a.id.localeCompare(b.id)),
+        { personGroupId: otherOwnerTarget.personGroupId, identityId: targetIdentity.id },
+        { personGroupId: singletonOwnerSource.personGroupId, identityId: targetIdentity.id },
+      ].toSorted((a, b) => a.personGroupId.localeCompare(b.personGroupId)),
     );
     await expect(getIdentityIds(ctx.database, [targetIdentity.id, sourceIdentity.id])).resolves.toEqual([
       { id: targetIdentity.id },
@@ -594,21 +616,21 @@ describe('IdentityMergePropagationService medium tests', () => {
         name: 'Source',
       });
       const results = await Promise.allSettled([
-        sut.mergePersonalPeople(factory.auth({ user }), target.id, [source.id]),
-        sut.mergePersonalPeople(factory.auth({ user }), target.id, [source.id]),
+        sut.mergePersonalPeople(factory.auth({ user }), target.personGroupId, [source.personGroupId]),
+        sut.mergePersonalPeople(factory.auth({ user }), target.personGroupId, [source.personGroupId]),
       ]);
 
       const fulfilled = results.filter((result) => result.status === 'fulfilled');
       const rejected = results.filter((result) => result.status === 'rejected');
       expect(fulfilled).toHaveLength(1);
       expect(rejected).toHaveLength(1);
-      expect(fulfilled[0]).toEqual({ status: 'fulfilled', value: [{ id: source.id, success: true }] });
+      expect(fulfilled[0]).toEqual({ status: 'fulfilled', value: [{ id: source.personGroupId, success: true }] });
       expect(rejected[0]).toMatchObject({
         status: 'rejected',
         reason: expect.any(Error),
       });
-      await expect(getPeople(ctx.database, [target.id, source.id])).resolves.toEqual([
-        { id: target.id, identityId: targetIdentity.id },
+      await expect(getPeople(ctx.database, [target.personGroupId, source.personGroupId])).resolves.toEqual([
+        { personGroupId: target.personGroupId, identityId: targetIdentity.id },
       ]);
     } finally {
       await db.destroy();
@@ -619,7 +641,7 @@ describe('IdentityMergePropagationService medium tests', () => {
     const db = await getKyselyDB();
     try {
       const { ctx, sut } = setup(db);
-      const personRepository = ctx.get(PersonRepository);
+      const galleryPersonRepository = ctx.get(GalleryPersonRepository);
       const { user } = await ctx.newUser();
       const identityA = await createIdentity(ctx.database);
       const identityB = await createIdentity(ctx.database);
@@ -627,22 +649,24 @@ describe('IdentityMergePropagationService medium tests', () => {
       const personA = await createPersonProfile(ctx, { ownerId: user.id, identityId: identityA.id, name: 'A' });
       const personB = await createPersonProfile(ctx, { ownerId: user.id, identityId: identityB.id, name: 'B' });
       const personC = await createPersonProfile(ctx, { ownerId: user.id, identityId: identityC.id, name: 'C' });
-      const originalLock = personRepository.lockPeopleForMerge.bind(personRepository);
+      const originalLock = galleryPersonRepository.lockPeopleForMerge.bind(galleryPersonRepository);
       const { promise: firstCanFinish, resolve: releaseFirst } = Promise.withResolvers<void>();
       const { promise: firstLockReached, resolve: firstLocked } = Promise.withResolvers<void>();
       let heldFirst = false;
-      vi.spyOn(personRepository, 'lockPeopleForMerge').mockImplementation(async (personIds, transaction) => {
+      vi.spyOn(galleryPersonRepository, 'lockPeopleForMerge').mockImplementation(async (personIds, transaction) => {
         await originalLock(personIds, transaction);
-        if (!heldFirst && personIds.includes(personA.id) && personIds.includes(personB.id)) {
-          heldFirst = true;
-          firstLocked();
-          await firstCanFinish;
+        if (!(!heldFirst && personIds.includes(personA.personGroupId) && personIds.includes(personB.personGroupId))) {
+          return;
         }
+
+        heldFirst = true;
+        firstLocked();
+        await firstCanFinish;
       });
 
-      const first = sut.mergePersonalPeople(factory.auth({ user }), personA.id, [personB.id]);
+      const first = sut.mergePersonalPeople(factory.auth({ user }), personA.personGroupId, [personB.personGroupId]);
       await firstLockReached;
-      const second = sut.mergePersonalPeople(factory.auth({ user }), personB.id, [personC.id]);
+      const second = sut.mergePersonalPeople(factory.auth({ user }), personB.personGroupId, [personC.personGroupId]);
       await new Promise((resolve) => setTimeout(resolve, 25));
       releaseFirst();
 
@@ -650,10 +674,12 @@ describe('IdentityMergePropagationService medium tests', () => {
 
       expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
       expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
-      await expect(getPeople(ctx.database, [personA.id, personB.id, personC.id])).resolves.toEqual(
+      await expect(
+        getPeople(ctx.database, [personA.personGroupId, personB.personGroupId, personC.personGroupId]),
+      ).resolves.toEqual(
         expect.arrayContaining([
-          { id: personA.id, identityId: identityA.id },
-          { id: personC.id, identityId: identityC.id },
+          { personGroupId: personA.personGroupId, identityId: identityA.id },
+          { personGroupId: personC.personGroupId, identityId: identityC.id },
         ]),
       );
     } finally {
@@ -665,26 +691,28 @@ describe('IdentityMergePropagationService medium tests', () => {
     const db = await getKyselyDB();
     try {
       const { ctx, sut } = setup(db);
-      const personRepository = ctx.get(PersonRepository);
+      const galleryPersonRepository = ctx.get(GalleryPersonRepository);
       const { user } = await ctx.newUser();
       const personA = await createPersonProfile(ctx, { ownerId: user.id, identityId: null, name: 'A' });
       const personB = await createPersonProfile(ctx, { ownerId: user.id, identityId: null, name: 'B' });
-      const originalLock = personRepository.lockPeopleForMerge.bind(personRepository);
+      const originalLock = galleryPersonRepository.lockPeopleForMerge.bind(galleryPersonRepository);
       const { promise: firstCanFinish, resolve: releaseFirst } = Promise.withResolvers<void>();
       const { promise: firstLockReached, resolve: firstLocked } = Promise.withResolvers<void>();
       let heldFirst = false;
-      vi.spyOn(personRepository, 'lockPeopleForMerge').mockImplementation(async (personIds, transaction) => {
+      vi.spyOn(galleryPersonRepository, 'lockPeopleForMerge').mockImplementation(async (personIds, transaction) => {
         await originalLock(personIds, transaction);
-        if (!heldFirst && personIds.includes(personA.id) && personIds.includes(personB.id)) {
-          heldFirst = true;
-          firstLocked();
-          await firstCanFinish;
+        if (!(!heldFirst && personIds.includes(personA.personGroupId) && personIds.includes(personB.personGroupId))) {
+          return;
         }
+
+        heldFirst = true;
+        firstLocked();
+        await firstCanFinish;
       });
 
-      const first = sut.mergePersonalPeople(factory.auth({ user }), personA.id, [personB.id]);
+      const first = sut.mergePersonalPeople(factory.auth({ user }), personA.personGroupId, [personB.personGroupId]);
       await firstLockReached;
-      const second = sut.mergePersonalPeople(factory.auth({ user }), personB.id, [personA.id]);
+      const second = sut.mergePersonalPeople(factory.auth({ user }), personB.personGroupId, [personA.personGroupId]);
       await new Promise((resolve) => setTimeout(resolve, 25));
       releaseFirst();
 
@@ -692,7 +720,7 @@ describe('IdentityMergePropagationService medium tests', () => {
 
       expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
       expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
-      const people = await getPeople(ctx.database, [personA.id, personB.id]);
+      const people = await getPeople(ctx.database, [personA.personGroupId, personB.personGroupId]);
       expect(people).toHaveLength(1);
       expect(people[0]?.identityId).toBeTruthy();
     } finally {
@@ -758,11 +786,13 @@ describe('IdentityMergePropagationService medium tests', () => {
       let heldFirst = false;
       vi.spyOn(sharedSpaceRepository, 'lockSpacePeopleForMerge').mockImplementation(async (personIds, transaction) => {
         await originalLock(personIds, transaction);
-        if (!heldFirst && personIds.includes(personA.id) && personIds.includes(personB.id)) {
-          heldFirst = true;
-          firstLocked();
-          await firstCanFinish;
+        if (!(!heldFirst && personIds.includes(personA.id) && personIds.includes(personB.id))) {
+          return;
         }
+
+        heldFirst = true;
+        firstLocked();
+        await firstCanFinish;
       });
 
       const first = sut.mergeSpacePeople(factory.auth({ user }), space.id, personA.id, [personB.id], ALLOW_MERGE);
@@ -801,11 +831,13 @@ describe('IdentityMergePropagationService medium tests', () => {
       let heldFirst = false;
       vi.spyOn(sharedSpaceRepository, 'lockSpacePeopleForMerge').mockImplementation(async (personIds, transaction) => {
         await originalLock(personIds, transaction);
-        if (!heldFirst && personIds.includes(personA.id) && personIds.includes(personB.id)) {
-          heldFirst = true;
-          firstLocked();
-          await firstCanFinish;
+        if (!(!heldFirst && personIds.includes(personA.id) && personIds.includes(personB.id))) {
+          return;
         }
+
+        heldFirst = true;
+        firstLocked();
+        await firstCanFinish;
       });
 
       const first = sut.mergeSpacePeople(factory.auth({ user }), space.id, personA.id, [personB.id], ALLOW_MERGE);
@@ -839,14 +871,14 @@ describe('IdentityMergePropagationService medium tests', () => {
     const spaceSource = await createSpacePerson(ctx.database, { spaceId: space.id, identityId: sourceIdentity.id });
     vi.spyOn(sharedSpaceRepository, 'logActivity').mockRejectedValueOnce(new Error('activity failed'));
 
-    await expect(sut.mergePersonalPeople(factory.auth({ user }), target.id, [source.id], ALLOW_MERGE)).rejects.toThrow(
-      'activity failed',
-    );
+    await expect(
+      sut.mergePersonalPeople(factory.auth({ user }), target.personGroupId, [source.personGroupId], ALLOW_MERGE),
+    ).rejects.toThrow('activity failed');
 
-    await expect(getPeople(ctx.database, [target.id, source.id])).resolves.toEqual(
+    await expect(getPeople(ctx.database, [target.personGroupId, source.personGroupId])).resolves.toEqual(
       expect.arrayContaining([
-        { id: target.id, identityId: targetIdentity.id },
-        { id: source.id, identityId: sourceIdentity.id },
+        { personGroupId: target.personGroupId, identityId: targetIdentity.id },
+        { personGroupId: source.personGroupId, identityId: sourceIdentity.id },
       ]),
     );
     await expect(
@@ -898,12 +930,12 @@ describe('IdentityMergePropagationService medium tests', () => {
       birthDate: '1990-01-01',
     });
 
-    await sut.mergePersonalPeople(factory.auth({ user }), blankTarget.id, [namedSource.id]);
+    await sut.mergePersonalPeople(factory.auth({ user }), blankTarget.personGroupId, [namedSource.personGroupId]);
 
     const filled = await ctx.database
       .selectFrom('person')
       .select(['name', 'birthDate'])
-      .where('id', '=', blankTarget.id)
+      .where('personGroupId', '=', blankTarget.personGroupId)
       .executeTakeFirstOrThrow();
     expect(filled.name).toBe('Ada Lovelace');
     expect(asDateString(filled.birthDate)).toBe('1990-01-01');
@@ -924,12 +956,12 @@ describe('IdentityMergePropagationService medium tests', () => {
       birthDate: '2000-12-12',
     });
 
-    await sut.mergePersonalPeople(factory.auth({ user }), namedTarget.id, [otherSource.id]);
+    await sut.mergePersonalPeople(factory.auth({ user }), namedTarget.personGroupId, [otherSource.personGroupId]);
 
     const kept = await ctx.database
       .selectFrom('person')
       .select(['name', 'birthDate'])
-      .where('id', '=', namedTarget.id)
+      .where('personGroupId', '=', namedTarget.personGroupId)
       .executeTakeFirstOrThrow();
     expect(kept.name).toBe('Original Name');
     expect(asDateString(kept.birthDate)).toBe('1975-05-05');
@@ -958,13 +990,13 @@ describe('IdentityMergePropagationService medium tests', () => {
       isFavorite: true,
     });
 
-    await sut.mergePersonalPeople(factory.auth({ user }), visibleTarget.id, [hiddenSource.id]);
+    await sut.mergePersonalPeople(factory.auth({ user }), visibleTarget.personGroupId, [hiddenSource.personGroupId]);
 
     await expect(
       ctx.database
         .selectFrom('person')
         .select(['isHidden', 'isFavorite'])
-        .where('id', '=', visibleTarget.id)
+        .where('personGroupId', '=', visibleTarget.personGroupId)
         .executeTakeFirstOrThrow(),
     ).resolves.toEqual({ isHidden: false, isFavorite: false });
 
@@ -986,13 +1018,13 @@ describe('IdentityMergePropagationService medium tests', () => {
       isFavorite: false,
     });
 
-    await sut.mergePersonalPeople(factory.auth({ user }), hiddenTarget.id, [visibleSource.id]);
+    await sut.mergePersonalPeople(factory.auth({ user }), hiddenTarget.personGroupId, [visibleSource.personGroupId]);
 
     await expect(
       ctx.database
         .selectFrom('person')
         .select(['isHidden', 'isFavorite'])
-        .where('id', '=', hiddenTarget.id)
+        .where('personGroupId', '=', hiddenTarget.personGroupId)
         .executeTakeFirstOrThrow(),
     ).resolves.toEqual({ isHidden: true, isFavorite: true });
   });
@@ -1132,16 +1164,25 @@ describe('IdentityMergePropagationService medium tests', () => {
     });
 
     await expect(
-      sut.mergePersonalPeople(factory.auth({ user }), target.id, [sourceA.id, sourceB.id, sourceC.id]),
+      sut.mergePersonalPeople(factory.auth({ user }), target.personGroupId, [
+        sourceA.personGroupId,
+        sourceB.personGroupId,
+        sourceC.personGroupId,
+      ]),
     ).resolves.toEqual([
-      { id: sourceA.id, success: true },
-      { id: sourceB.id, success: true },
-      { id: sourceC.id, success: true },
+      { id: sourceA.personGroupId, success: true },
+      { id: sourceB.personGroupId, success: true },
+      { id: sourceC.personGroupId, success: true },
     ]);
 
-    await expect(getPeople(ctx.database, [target.id, sourceA.id, sourceB.id, sourceC.id])).resolves.toEqual([
-      { id: target.id, identityId: targetIdentity.id },
-    ]);
+    await expect(
+      getPeople(ctx.database, [
+        target.personGroupId,
+        sourceA.personGroupId,
+        sourceB.personGroupId,
+        sourceC.personGroupId,
+      ]),
+    ).resolves.toEqual([{ personGroupId: target.personGroupId, identityId: targetIdentity.id }]);
     await expect(
       getIdentityIds(ctx.database, [sourceIdentityA.id, sourceIdentityB.id, sourceIdentityC.id]),
     ).resolves.toEqual([]);
@@ -1168,12 +1209,14 @@ describe('IdentityMergePropagationService medium tests', () => {
 
     await expect(
       sut.mergeScopedProfiles(factory.auth({ user: actor }), {
-        target: { type: 'person', id: target.id },
+        target: { type: 'person', id: target.personGroupId },
         sources: [{ type: 'space-person', id: alreadyFusedSpacePerson.id, spaceId: space.id }],
       }),
     ).resolves.toBeUndefined();
 
-    await expect(getPeople(ctx.database, [target.id])).resolves.toEqual([{ id: target.id, identityId: identity.id }]);
+    await expect(getPeople(ctx.database, [target.personGroupId])).resolves.toEqual([
+      { personGroupId: target.personGroupId, identityId: identity.id },
+    ]);
     await expect(getSpacePeople(ctx.database, [alreadyFusedSpacePerson.id])).resolves.toEqual([
       { id: alreadyFusedSpacePerson.id, identityId: identity.id },
     ]);
@@ -1193,12 +1236,12 @@ describe('IdentityMergePropagationService medium tests', () => {
       name: 'Zero Face Source',
     });
 
-    await expect(sut.mergePersonalPeople(factory.auth({ user }), target.id, [source.id])).resolves.toEqual([
-      { id: source.id, success: true },
-    ]);
+    await expect(
+      sut.mergePersonalPeople(factory.auth({ user }), target.personGroupId, [source.personGroupId]),
+    ).resolves.toEqual([{ id: source.personGroupId, success: true }]);
 
-    await expect(getPeople(ctx.database, [target.id, source.id])).resolves.toEqual([
-      { id: target.id, identityId: targetIdentity.id },
+    await expect(getPeople(ctx.database, [target.personGroupId, source.personGroupId])).resolves.toEqual([
+      { personGroupId: target.personGroupId, identityId: targetIdentity.id },
     ]);
     await expect(getIdentityIds(ctx.database, [sourceIdentity.id])).resolves.toEqual([]);
   });
@@ -1207,7 +1250,7 @@ describe('IdentityMergePropagationService medium tests', () => {
   // at all), the survivor's faceAssetId is repaired from a reassigned face and a thumbnail job is queued.
   it('repairs the target faceAssetId when the merge invalidates it', async () => {
     const { ctx, sut } = setup();
-    const jobRepository = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+    const jobRepository = ctx.getMock(JobRepository);
     const { user } = await ctx.newUser();
     const targetIdentity = await createIdentity(ctx.database);
     const sourceIdentity = await createIdentity(ctx.database);
@@ -1216,21 +1259,29 @@ describe('IdentityMergePropagationService medium tests', () => {
     const sourceFace = await createIdentityLinkedFace(ctx, {
       ownerId: user.id,
       identityId: sourceIdentity.id,
-      personId: source.id,
+      personId: source.personGroupId,
     });
 
     await expect(
-      ctx.database.selectFrom('person').select('faceAssetId').where('id', '=', target.id).executeTakeFirstOrThrow(),
+      ctx.database
+        .selectFrom('person')
+        .select('faceAssetId')
+        .where('personGroupId', '=', target.personGroupId)
+        .executeTakeFirstOrThrow(),
     ).resolves.toEqual({ faceAssetId: null });
 
-    await sut.mergePersonalPeople(factory.auth({ user }), target.id, [source.id]);
+    await sut.mergePersonalPeople(factory.auth({ user }), target.personGroupId, [source.personGroupId]);
 
     await expect(
-      ctx.database.selectFrom('person').select('faceAssetId').where('id', '=', target.id).executeTakeFirstOrThrow(),
+      ctx.database
+        .selectFrom('person')
+        .select('faceAssetId')
+        .where('personGroupId', '=', target.personGroupId)
+        .executeTakeFirstOrThrow(),
     ).resolves.toEqual({ faceAssetId: sourceFace.id });
     expect(jobRepository.queue).toHaveBeenCalledWith({
       name: JobName.PersonGenerateThumbnail,
-      data: { id: target.id },
+      data: { ownerId: target.ownerId, personGroupId: target.personGroupId },
     });
   });
 });

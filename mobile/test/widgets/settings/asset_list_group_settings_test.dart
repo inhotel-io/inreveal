@@ -1,13 +1,14 @@
-import 'package:easy_localization/easy_localization.dart' hide TextDirection;
 import 'package:drift/drift.dart' as drift;
 import 'package:drift/native.dart';
+import 'package:easy_localization/easy_localization.dart' hide TextDirection;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/settings_key.dart';
 import 'package:immich_mobile/domain/models/timeline.model.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
+import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
 import 'package:immich_mobile/widgets/settings/asset_list_settings/asset_list_group_settings.dart';
@@ -23,7 +24,7 @@ void main() {
     TestUtils.init();
     db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
     await SettingsRepository.ensureInitialized(db);
-    await StoreService.init(storeRepository: DriftStoreRepository(db), listenUpdates: false);
+    await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
   });
 
   setUp(() async {
@@ -41,18 +42,18 @@ void main() {
     await tester.pumpConsumerWidget(const GroupSettings());
     await tester.pumpAndSettle();
 
-    expect(find.text('asset_list_layout_settings_group_by_month_day'.tr()), findsOneWidget);
-    expect(find.text('month'.tr()), findsOneWidget);
-    expect(find.text('year'.tr()), findsNothing);
+    expect(find.text(StaticTranslations.instance.asset_list_layout_settings_group_by_month_day), findsOneWidget);
+    expect(find.text(StaticTranslations.instance.month), findsOneWidget);
+    expect(find.text(StaticTranslations.instance.year), findsNothing);
     expect(find.text('asset_list_layout_settings_group_automatically'.tr()), findsNothing);
-    expect(find.text('none'.tr()), findsNothing);
+    expect(find.text(StaticTranslations.instance.none), findsNothing);
   });
 
   testWidgets('selecting month persists selected grouping', (tester) async {
     await tester.pumpConsumerWidget(const GroupSettings());
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('month'.tr()));
+    await tester.tap(find.text(StaticTranslations.instance.month));
     await tester.pumpAndSettle();
 
     expect(SettingsRepository.instance.appConfig.timeline.groupAssetsBy, GroupAssetsBy.month);
@@ -64,7 +65,7 @@ void main() {
     await tester.pumpConsumerWidget(const GroupSettings());
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('asset_list_layout_settings_group_by_month_day'.tr()));
+    await tester.tap(find.text(StaticTranslations.instance.asset_list_layout_settings_group_by_month_day));
     await tester.pumpAndSettle();
 
     expect(SettingsRepository.instance.appConfig.timeline.groupAssetsBy, GroupAssetsBy.day);

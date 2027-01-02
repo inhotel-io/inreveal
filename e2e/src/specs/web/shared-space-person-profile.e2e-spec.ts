@@ -1,7 +1,7 @@
 import type { LoginResponseDto } from '@immich/sdk';
 import { SharedSpaceRole, updateConfig } from '@immich/sdk';
 import { expect, test } from '@playwright/test';
-import { asBearerAuth, utils } from 'src/utils';
+import { asBearerAuth, utils } from 'src/utils.js';
 
 // A space member's main People view shows shared_space_person profiles; person edits
 // from there must hit the shared-space endpoints (PUT /shared-spaces/:id/people/:personId),
@@ -48,8 +48,11 @@ test.describe('Shared space person in the main People view', () => {
     // createFace wires the face identity (face_identity + face_identity_face + person.identityId);
     // the shared_space_person must join the same identity for members to see it under /people.
     const person = await utils.createPerson(admin.accessToken, { name: 'Grandma' });
-    const faceId = await utils.createFace({ assetId: asset.id, personId: person.id });
-    const identityResult = await db.query(`SELECT "identityId" FROM "person" WHERE id = $1`, [person.id]);
+    const faceId = await utils.createFace({ assetId: asset.id, personGroupId: person.id });
+    const identityResult = await db.query(
+      `SELECT "identityId" FROM "person" LEFT JOIN "person_identity" USING ("personGroupId") WHERE "personGroupId" = $1`,
+      [person.id],
+    );
     const identityId = identityResult.rows[0].identityId as string;
 
     const spacePersonResult = await db.query(
@@ -119,7 +122,7 @@ test.describe('Shared space person in the main People view', () => {
       const config = await utils.getSystemConfig(adminLogin.accessToken);
       config.machineLearning.facialRecognition.maxDistance = 0.5;
       config.machineLearning.facialRecognition.suggestions = { enabled: true, maxDistance: 0.8 };
-      await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(adminLogin.accessToken) });
+      await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(adminLogin.accessToken) });
 
       const representativeAsset = await utils.createAsset(adminLogin.accessToken);
       const candidateAsset = await utils.createAsset(adminLogin.accessToken);
@@ -127,8 +130,11 @@ test.describe('Shared space person in the main People view', () => {
       await utils.waitForQueueFinish(adminLogin.accessToken, 'thumbnailGeneration');
 
       const person = await utils.createPerson(adminLogin.accessToken, { name: 'Suggestion Target' });
-      const faceId = await utils.createFace({ assetId: representativeAsset.id, personId: person.id });
-      const identityResult = await db.query(`SELECT "identityId" FROM "person" WHERE id = $1`, [person.id]);
+      const faceId = await utils.createFace({ assetId: representativeAsset.id, personGroupId: person.id });
+      const identityResult = await db.query(
+        `SELECT "identityId" FROM "person" LEFT JOIN "person_identity" USING ("personGroupId") WHERE "personGroupId" = $1`,
+        [person.id],
+      );
       const identityId = identityResult.rows[0].identityId as string;
 
       // Wrapped like utils.createSpacePerson: the SharedSpacePersonDedup job hard-deletes a
@@ -163,7 +169,7 @@ test.describe('Shared space person in the main People view', () => {
     test.afterAll(async () => {
       const config = await utils.getSystemConfig(adminLogin.accessToken);
       config.machineLearning.facialRecognition.suggestions = { enabled: false, maxDistance: 0.7 };
-      await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(adminLogin.accessToken) });
+      await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(adminLogin.accessToken) });
     });
 
     test('a space editor sees the suggestion banner on the global person profile', async ({ context, page }) => {

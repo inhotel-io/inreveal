@@ -1,17 +1,17 @@
 /**
- * Slice 11 — e2e RBAC negatives for space visibility gate.
- *
- * As a non-owner member, asserts that Hidden/Locked assets:
- *   1. Return 400 on GET /assets/:id
- *   2. Return 400 on GET /assets/:id/original
- *   3. Are absent from POST /download/info (spaceId) zip manifest
- *   4. Are absent from POST /download/info (albumId) zip manifest (via AlbumDownload space grant)
- *
- * Each test creates a fresh space + assets to avoid cross-test state contamination.
- *
- * Timeline and Archive assets are verified accessible (positive control) so that
- * 400 responses on Hidden/Locked are confirmed to be gate failures, not setup bugs.
- */
+Slice 11 — e2e RBAC negatives for space visibility gate.
+
+As a non-owner member, asserts that Hidden/Locked assets:
+  1. Return 400 on GET /assets/:id
+  2. Return 400 on GET /assets/:id/original
+  3. Are absent from POST /download/info (spaceId) zip manifest
+  4. Are absent from POST /download/info (albumId) zip manifest (via AlbumDownload space grant)
+
+Each test creates a fresh space + assets to avoid cross-test state contamination.
+
+Timeline and Archive assets are verified accessible (positive control) so that
+400 responses on Hidden/Locked are confirmed to be gate failures, not setup bugs.
+*/
 
 import {
   AlbumUserRole,
@@ -24,8 +24,8 @@ import {
 } from '@immich/sdk';
 import { readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { createUserDto } from 'src/fixtures';
-import { app, asBearerAuth, testAssetDir, utils } from 'src/utils';
+import { createUserDto } from 'src/fixtures.js';
+import { app, asBearerAuth, testAssetDir, utils } from 'src/utils.js';
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 
@@ -42,6 +42,7 @@ const parseSyncStream = (text: string): SyncLine[] =>
     .map((line) => JSON.parse(line) as SyncLine);
 
 /** POST /sync/stream and return the parsed NDJSON lines, for the given access token. */
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const syncStream = async (accessToken: string, types: SyncRequestType[], reset = false): Promise<SyncLine[]> => {
   const response = await request(app)
     .post('/sync/stream')
@@ -106,9 +107,9 @@ describe('shared-space visibility negatives (Slice 11)', () => {
   };
 
   /**
-   * Call POST /download/info with the given body as member.
-   * Returns the flat list of assetIds from all archives.
-   */
+  Call POST /download/info with the given body as member.
+  Returns the flat list of assetIds from all archives.
+  */
   const downloadInfoIds = async (body: Record<string, unknown>): Promise<string[]> => {
     const { status, body: resBody } = await request(app)
       .post('/download/info')
@@ -684,6 +685,10 @@ describe('shared-space visibility negatives (Slice 11)', () => {
 
       const initial = await syncStream(member.accessToken, [SyncRequestType.SharedSpaceAlbumToAssetsV1]);
       await syncAckAll(member.accessToken, initial);
+
+      // The single PUT returns the asset it just wrote, and a non-elevated session cannot read a Locked
+      // asset — so without this the write lands but the response is a 400. See utils.elevateSession.
+      await utils.elevateSession(owner.accessToken);
 
       await updateAsset(
         { id: assetA.id, updateAssetDto: { visibility: AssetVisibility.Locked } },

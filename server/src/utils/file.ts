@@ -1,13 +1,15 @@
 import { HttpException, NotFoundException, StreamableFile } from '@nestjs/common';
 import { NextFunction, Response } from 'express';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { access, constants } from 'node:fs/promises';
 import { basename, extname, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
-import { CacheControl } from 'src/enum';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { ImmichReadStream } from 'src/repositories/storage.repository';
-import { isConnectionAborted } from 'src/utils/misc';
+import sanitize from 'sanitize-filename';
+import { CacheControl } from 'src/enum.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { ImmichReadStream } from 'src/repositories/storage.repository.js';
+import { onRouteError } from 'src/utils/logger.js';
 
 export function getFileNameWithoutExtension(path: string): string {
   return basename(path, getFilenameExtension(path));
@@ -21,14 +23,31 @@ export function getFilenameExtension(path: string) {
   return extension;
 }
 
+type DownloadAsset = { originalPath: string; originalFileName: string; editedPath?: string | null };
+
+export function getDownloadFile(
+  { originalPath, originalFileName, editedPath }: DownloadAsset,
+  { storageTemplate }: { storageTemplate: { enabled: boolean } },
+) {
+  const path = editedPath ?? originalPath;
+  const libraryFileName = storageTemplate.enabled ? originalPath : originalFileName;
+  const name = sanitize(getFileNameWithoutExtension(libraryFileName)) || 'unnamed';
+  return { path, name, extension: getFilenameExtension(path) };
+}
+
 export function getLivePhotoMotionFilename(stillName: string, motionName: string) {
   return getFileNameWithoutExtension(stillName) + getFilenameExtension(motionName);
 }
 
 export type ContentDisposition = 'inline' | 'attachment';
 
+// RFC 8187 ext-value: encodeURIComponent leaves ' ( ) * unescaped, but they are not attr-chars.
+// Backblaze B2 cannot serve a presigned URL whose response-content-disposition contains them.
+const encodeRfc8187 = (value: string): string =>
+  encodeURIComponent(value).replaceAll(/['()*]/g, (char) => `%${char.codePointAt(0)!.toString(16).toUpperCase()}`);
+
 export const getContentDispositionHeader = (disposition: ContentDisposition, fileName: string): string => {
-  return `${disposition}; filename*=UTF-8''${encodeURIComponent(fileName)}`;
+  return `${disposition}; filename*=UTF-8''${encodeRfc8187(fileName)}`;
 };
 
 export class ImmichFileResponse {
@@ -82,6 +101,12 @@ const cacheControlHeaders: Record<CacheControl, string | null> = {
   [CacheControl.None]: null, // falsy value to prevent adding Cache-Control header
 };
 
+// The signal sendFile aborts when its response closes, for the handler it runs: services pass it
+// to storage backends so a read opened for the response lives no longer than the response does.
+// Outside sendFile it is undefined, and whoever consumes a served stream must destroy it.
+const responseSignal = new AsyncLocalStorage<AbortSignal>();
+export const getResponseSignal = () => responseSignal.getStore();
+
 export const sendFile = async (
   res: Response,
   next: NextFunction,
@@ -92,8 +117,11 @@ export const sendFile = async (
   const _sendFile = (path: string, options: SendFileOptions) =>
     promisify<string, SendFileOptions>(res.sendFile).bind(res)(path, options);
 
+  const responseClosed = new AbortController();
+  res.once('close', () => responseClosed.abort());
+
   try {
-    const file = await handler();
+    const file = await responseSignal.run(responseClosed.signal, handler);
 
     if (file instanceof ImmichRedirectResponse) {
       let parsed: URL;
@@ -116,6 +144,19 @@ export const sendFile = async (
     }
 
     if (file instanceof ImmichStreamResponse) {
+      // The client may have left while the handler was still working, so this response is
+      // already closed and the 'close' listener below would never fire. Destroy the stream now.
+      if (res.destroyed || res.writableEnded) {
+        file.stream.destroy();
+        return;
+      }
+
+      // Destroy the source when the response closes, whichever way: a client walking away
+      // mid-stream (a <video> abandons a range response on every seek), a normal finish (a
+      // no-op then), or a throw below before `pipe`, whose error response closes it as well.
+      // `pipe` alone leaves the source open on the destination's close.
+      res.once('close', () => file.stream.destroy());
+
       const cacheControlHeader = cacheControlHeaders[file.cacheControl];
       if (cacheControlHeader) {
         res.set('Cache-Control', cacheControlHeader);
@@ -138,12 +179,6 @@ export const sendFile = async (
       if (file.fileName) {
         res.header('Content-Disposition', getContentDispositionHeader(file.disposition ?? 'inline', file.fileName));
       }
-      // A client can walk away mid-stream — a <video> abandons a range response on every
-      // seek. `pipe` only unpipes on the destination's close and leaves the source open,
-      // so destroy it explicitly: for S3 that is what frees the socket and the proxy-read
-      // slot (see `releaseWhenStreamCloses`), and without it 32 aborted seeks wedge every
-      // proxied read. Destroying an already-finished stream is a no-op.
-      res.once('close', () => file.stream.destroy());
       file.stream.pipe(res);
       return;
     }
@@ -157,7 +192,7 @@ export const sendFile = async (
 
     const cacheControlHeader = cacheControlHeaders[file.cacheControl];
     if (cacheControlHeader) {
-      res.set('Cache-Control', cacheControlHeader);
+      res.header('Cache-Control', cacheControlHeader);
     }
 
     res.header('Content-Type', file.contentType);
@@ -167,25 +202,25 @@ export const sendFile = async (
 
     return await _sendFile(resolvedPath, { root: '/', dotfiles: 'allow' });
   } catch (error: Error | any) {
-    // ignore client-closed connection
-    if (isConnectionAborted(error) || res.headersSent) {
+    // a backend read aborted because the client left: nothing to answer, nothing to report
+    if (responseClosed.signal.aborted && error?.name === 'AbortError') {
       return;
     }
-
-    // gallery-fork: preserve HttpException status codes. Upstream #28843 masks
-    // every sendFile error as 404, but the fork's shared-space access matrix
-    // relies on 401 < 403 < 404 ordering for files served via sendFile (e.g.
-    // person thumbnails), so a ForbiddenException must stay 403, not become 404.
-    if (error instanceof HttpException) {
-      return next(error);
+    const { canWrite } = onRouteError(undefined, res, error, logger, 'Unable to send file');
+    if (canWrite) {
+      // gallery-fork: preserve HttpException status codes. Upstream #28843 masks
+      // every sendFile error as 404, but the fork's shared-space access matrix
+      // relies on 401 < 403 < 404 ordering for files served via sendFile (e.g.
+      // person thumbnails), so a ForbiddenException must stay 403, not become 404.
+      if (error instanceof HttpException) {
+        next(error);
+      } else {
+        next(new NotFoundException());
+      }
     }
-
-    // mask internal errors as 404 (upstream #28843)
-    logger.error(`Unable to send file: ${error}`, error.stack);
-    next(new NotFoundException());
   }
 };
 
-export const asStreamableFile = ({ stream, type, length }: ImmichReadStream) => {
-  return new StreamableFile(stream, { type, length });
+export const asStreamableFile = ({ stream, type, disposition, length }: ImmichReadStream) => {
+  return new StreamableFile(stream, { type, disposition, length });
 };

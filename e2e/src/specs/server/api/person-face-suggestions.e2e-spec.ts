@@ -15,10 +15,10 @@
 // - The config is restored to defaults in afterAll.
 
 import { LoginResponseDto, PersonResponseDto, updateConfig } from '@immich/sdk';
-import { type SpaceContext, buildSpaceContext } from 'src/actors';
-import { createUserDto, uuidDto } from 'src/fixtures';
-import { errorDto } from 'src/responses';
-import { app, asBearerAuth, utils } from 'src/utils';
+import { type SpaceContext, buildSpaceContext } from 'src/actors.js';
+import { createUserDto, uuidDto } from 'src/fixtures.js';
+import { errorDto } from 'src/responses.js';
+import { app, asBearerAuth, utils } from 'src/utils.js';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -39,7 +39,7 @@ async function insertSuggestion(
   assetFaceId: string,
   distance: number,
 ) {
-  await db.query(`INSERT INTO face_person_verdict ("personId", "assetFaceId", distance) VALUES ($1, $2, $3)`, [
+  await db.query(`INSERT INTO face_person_verdict ("personGroupId", "assetFaceId", distance) VALUES ($1, $2, $3)`, [
     personId,
     assetFaceId,
     distance,
@@ -79,7 +79,7 @@ describe('/people/:id/face-suggestions', () => {
     // Enable suggestions: maxDistance (0.8) must be > recognition maxDistance (0.5)
     const config = await utils.getSystemConfig(admin.accessToken);
     config.machineLearning.facialRecognition.suggestions = { enabled: true, maxDistance: 0.8 };
-    await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
+    await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
 
     // Create persons owned by owner
     [namedPerson, hiddenPerson] = await Promise.all([
@@ -114,7 +114,7 @@ describe('/people/:id/face-suggestions', () => {
     // Restore system config to defaults so we don't leak state into other specs
     const defaults = await utils.getSystemConfig(admin.accessToken);
     defaults.machineLearning.facialRecognition.suggestions = { enabled: false, maxDistance: 0.7 };
-    await updateConfig({ systemConfigDto: defaults }, { headers: asBearerAuth(admin.accessToken) });
+    await updateConfig({ adminConfigDto: defaults }, { headers: asBearerAuth(admin.accessToken) });
   });
 
   // --------------------------------------------------------------------------
@@ -285,9 +285,10 @@ describe('/people/:id/face-suggestions', () => {
 
       // Positive control: before confirming, the face is genuinely unassigned and carries no manual
       // identity link — otherwise the post-condition assertions below would prove nothing.
-      const before = await db.query<{ personId: string | null }>(`SELECT "personId" FROM asset_face WHERE id = $1`, [
-        faceForConfirm,
-      ]);
+      const before = await db.query<{ personId: string | null }>(
+        `SELECT "personGroupId" AS "personId" FROM asset_face WHERE id = $1`,
+        [faceForConfirm],
+      );
       expect(before.rows[0].personId).toBeNull();
       const linkBefore = await db.query(`SELECT source FROM face_identity_face WHERE "assetFaceId" = $1`, [
         faceForConfirm,
@@ -300,9 +301,10 @@ describe('/people/:id/face-suggestions', () => {
       expect(status).toBe(200);
 
       // Post-conditions: the face actually moved and got a durable manual identity link, not just a 200.
-      const after = await db.query<{ personId: string | null }>(`SELECT "personId" FROM asset_face WHERE id = $1`, [
-        faceForConfirm,
-      ]);
+      const after = await db.query<{ personId: string | null }>(
+        `SELECT "personGroupId" AS "personId" FROM asset_face WHERE id = $1`,
+        [faceForConfirm],
+      );
       expect(after.rows[0].personId).toBe(namedPerson.id);
       const linkAfter = await db.query<{ source: string }>(
         `SELECT source FROM face_identity_face WHERE "assetFaceId" = $1`,
@@ -349,13 +351,13 @@ describe('GET /people/:id/face-suggestions — space-member read scope (D6)', ()
 
     const config = await utils.getSystemConfig(ctx.admin.token!);
     config.machineLearning.facialRecognition.suggestions = { enabled: true, maxDistance: 0.8 };
-    await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(ctx.admin.token!) });
+    await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(ctx.admin.token!) });
   });
 
   afterAll(async () => {
     const defaults = await utils.getSystemConfig(ctx.admin.token!);
     defaults.machineLearning.facialRecognition.suggestions = { enabled: false, maxDistance: 0.7 };
-    await updateConfig({ systemConfigDto: defaults }, { headers: asBearerAuth(ctx.admin.token!) });
+    await updateConfig({ adminConfigDto: defaults }, { headers: asBearerAuth(ctx.admin.token!) });
   });
 
   it('a space viewer and a space editor are refused (400); the owner is allowed (200)', async () => {
@@ -363,7 +365,7 @@ describe('GET /people/:id/face-suggestions — space-member read scope (D6)', ()
     // The person's face on the space-shared asset is what makes the person space-reachable via
     // PersonRead (own ∪ shared-space member) — the exact condition the D6 fix closes off for
     // this owner-only read.
-    await utils.createFace({ assetId: ctx.spaceAssetId, personId: person.id });
+    await utils.createFace({ assetId: ctx.spaceAssetId, personGroupId: person.id });
 
     const db = await utils.connectDatabase();
     const unassignedFace = await insertUnassignedFace(db, ctx.spaceAssetId);
@@ -413,7 +415,7 @@ describe('GET /people/:id/face-suggestions — disabled toggle with a valid band
     // band short-circuit cannot catch this; it takes the service-level enabled guard.
     const config = await utils.getSystemConfig(admin.accessToken);
     config.machineLearning.facialRecognition.suggestions = { enabled: false, maxDistance: 0.8 };
-    await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
+    await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
 
     person = await utils.createPerson(owner.accessToken, { name: 'FaceSuggTest Disabled' });
     const asset = await utils.createAsset(owner.accessToken);
@@ -426,7 +428,7 @@ describe('GET /people/:id/face-suggestions — disabled toggle with a valid band
   afterAll(async () => {
     const defaults = await utils.getSystemConfig(admin.accessToken);
     defaults.machineLearning.facialRecognition.suggestions = { enabled: false, maxDistance: 0.7 };
-    await updateConfig({ systemConfigDto: defaults }, { headers: asBearerAuth(admin.accessToken) });
+    await updateConfig({ adminConfigDto: defaults }, { headers: asBearerAuth(admin.accessToken) });
   });
 
   it('returns { total: 0, items: [] } when disabled even though the band is valid', async () => {
@@ -474,7 +476,7 @@ describe('POST /people/:id/face-suggestions/:assetFaceId/reject and /ignore (F8)
 
     const config = await utils.getSystemConfig(admin.accessToken);
     config.machineLearning.facialRecognition.suggestions = { enabled: true, maxDistance: 0.8 };
-    await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
+    await updateConfig({ adminConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
 
     [ownerPerson, strangerPerson] = await Promise.all([
       utils.createPerson(owner.accessToken, { name: 'F8 Owner Person' }),
@@ -499,7 +501,7 @@ describe('POST /people/:id/face-suggestions/:assetFaceId/reject and /ignore (F8)
   afterAll(async () => {
     const defaults = await utils.getSystemConfig(admin.accessToken);
     defaults.machineLearning.facialRecognition.suggestions = { enabled: false, maxDistance: 0.7 };
-    await updateConfig({ systemConfigDto: defaults }, { headers: asBearerAuth(admin.accessToken) });
+    await updateConfig({ adminConfigDto: defaults }, { headers: asBearerAuth(admin.accessToken) });
   });
 
   it('S4.8: a second user naming their OWN person but a face they do not own gets 400; the face owner still sees it', async () => {

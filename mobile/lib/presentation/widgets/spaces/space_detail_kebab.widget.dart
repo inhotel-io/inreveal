@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:immich_mobile/extensions/translate_extensions.dart';
+import 'package:immich_mobile/generated/translations.g.dart';
 
 /// Overflow menu for the space detail page — everything the app bar offers except Add photos.
 ///
@@ -61,32 +61,30 @@ class SpaceDetailKebab extends StatelessWidget {
           key: const Key('space-detail-kebab-timeline'),
           value: _KebabAction.toggleTimeline,
           enabled: !timelineBusy,
-          child: Text(
-            showInTimeline ? 'spaces_hide_from_timeline'.t(context: context) : 'show_in_timeline'.t(context: context),
-          ),
+          child: Text(showInTimeline ? context.t.spaces_hide_from_timeline : context.t.spaces_show_on_timeline),
         ),
         if (showPeople)
           PopupMenuItem<_KebabAction>(
             key: const Key('space-detail-kebab-people'),
             value: _KebabAction.people,
-            child: Text('people'.t(context: context)),
+            child: Text(context.t.people),
           ),
         PopupMenuItem<_KebabAction>(
           key: const Key('space-detail-kebab-members'),
           value: _KebabAction.members,
-          child: Text('members'.t(context: context)),
+          child: Text(context.t.members),
         ),
         if (canEdit)
           PopupMenuItem<_KebabAction>(
             key: const Key('space-detail-kebab-edit'),
             value: _KebabAction.edit,
-            child: Text('spaces_edit'.t(context: context)),
+            child: Text(context.t.spaces_edit),
           ),
         if (canDelete)
           PopupMenuItem<_KebabAction>(
             key: const Key('space-detail-kebab-delete'),
             value: _KebabAction.delete,
-            child: Text('spaces_delete'.t(context: context)),
+            child: Text(context.t.spaces_delete),
           ),
       ],
     );

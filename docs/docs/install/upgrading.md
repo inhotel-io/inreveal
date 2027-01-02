@@ -22,23 +22,117 @@ To clean up disk space, the old version's obsolete container images can be delet
 docker image prune
 ```
 
+## Upgrading from v5 to v6
+
+Back up your database first. Then check the database image in your `docker-compose.yml`:
+
+- v6 needs **VectorChord 0.4 or newer**. With `vectorchord0.3` in the tag, the server does not start.
+- v6 uses PostgreSQL 19 by default. Postgres 14 to 18 still work for now. To upgrade, stop Gallery, change the image to
+  `ghcr.io/immich-app/postgres:19-vectorchord1.5.0-upgrade` and start again.
+
+The [v6.0.0 release notes](https://github.com/open-noodle/gallery/releases/tag/v6.0.0) list the other changes, including
+what a reverse proxy now has to forward.
+
+## FUTO Backups is no longer included
+
+Gallery v5.11.0 to v6.0.1 contained FUTO Backups, an online backup service run by FUTO. Releases after v6.0.1 do not.
+If you never set it up, there is nothing to do. If you did, your scheduled FUTO backups **stop when you upgrade**, so
+before you upgrade:
+
+1. Save your recovery key. Without it nobody can open your existing backups. Gallery v6 has no page that shows it: sign
+   in as an administrator and open `/api/futo-backups/onboarding/recovery-key` on your Gallery address, for example
+   `https://gallery.example.com/api/futo-backups/onboarding/recovery-key`.
+2. Set up another backup of your files and database, as described in [Backup and restore](/administration/backup-and-restore).
+   To keep using FUTO Backups, run FUTO's own [standalone container](https://docs.futo.cloud/getting-started/standalone)
+   beside Gallery.
+
+To stop using FUTO Backups, manage or cancel your subscription at [backups.futo.cloud](https://backups.futo.cloud). FUTO
+deletes your backups within 90 days of the subscription ending, so have another backup working first.
+
+If you have already upgraded, the key is still in the database:
+
+```sql
+SELECT "value"->>'key' FROM "futo_backups_config" WHERE "key" = 'encryption-key';
+```
+
+Upgrading does not delete anything: the backups in your FUTO account, the `futo_backups_*` database tables and the
+`backups/yucca` folder all stay.
+
 [watchtower]: https://containrrr.dev/watchtower/
 [breaking]: https://github.com/open-noodle/gallery/releases?q=label%3Abreaking&expanded=true
 [releases]: https://github.com/open-noodle/gallery/releases
 
-## Versioning Policy
+## Versioning policy
 
 Gallery follows [semantic versioning][semver], which tags releases in the format `<major>.<minor>.<patch>`.
 We intend for breaking changes, including those to the API or deployment, to be limited to major version releases.
-You can configure your Docker image to point to the current major version by using a metatag, such as `:v3`. These metatags do not follow release candidates.
+You can configure your Docker image to point to the current major version by using a metatag, such as `:v6`. These metatags do not follow release candidates.
 
-The mobile app is typically compatible with the current and prior major version. However, the server is only compatible with the matching major version.
-Thus, we recommend upgrading all mobile clients before upgrading the server to ensure compatibility.
+The [native mobile apps](/features/native-apps#which-servers-they-work-with) work with older and newer Gallery servers: what a
+server cannot do stays hidden until it is updated. Keep the apps up to date from the store all the same.
 
 We do not backport patches to earlier versions. We encourage all users to run the most recent stable release of Gallery.
-Downgrading to an earlier version, even within the same minor version, is not supported.
+Downgrading is not supported in general: an earlier release does not know the database changes a later one made. To go back to an earlier Gallery release anyway, follow [Rolling back to an earlier release](#rolling-back-to-an-earlier-release).
 
 [semver]: https://semver.org/
+
+## Rolling back to an earlier release
+
+An earlier Gallery release refuses to start on a database that has Gallery migrations it does not ship. Undo those migrations first, with the release you are leaving, which is the one that knows how to undo them. Each step moves its data back to where the earlier release keeps it, so nothing the earlier release can show is lost. Data for features the earlier release does not have goes with the step that undoes them: going back to a 5.7 release drops favorites set by anyone other than the asset's owner, and the record of who added each face. The procedure was tested going back to `v5.8.0-rc.1` and upgrading again; going back to 5.7 was not tested.
+
+Three older Gallery migrations do not move their data back, so going back to a release from before one of them loses that data:
+
+- `1778000000000-MoveClassificationToConfig`: the classification categories. Undoing it recreates the old classification tables empty and removes the categories from the settings.
+- `1777000000000-AdminScopedClassification`: the owner and tag of each classification category, which come back empty.
+- `1775100000000-DropSpacePersonThumbnailPath`: the thumbnail of each space person, whose path comes back empty.
+
+If you moved [external libraries to S3](/features/storage-migration#external-libraries), run a migration back to disk before going back to v6.0.1 or earlier. Library scans in those releases move external photos on S3 to the trash.
+
+1. Back up your database.
+2. Stop the stack with `docker compose down`, and keep the current image in your compose file for now.
+3. Find the newest Gallery migration the earlier release ships, for example for `v5.8.0-rc.1`:
+
+   ```bash
+   docker run --rm --entrypoint ls ghcr.io/open-noodle/gallery-server:v5.8.0-rc.1 /usr/src/app/server/dist/schema/migrations-gallery
+   ```
+
+4. List the Gallery migrations your database has, newest first:
+
+   ```bash
+   docker compose up -d database
+   docker compose exec database psql -U postgres -d immich -c 'SELECT "name" FROM "gallery_migrations" ORDER BY "name" DESC LIMIT 20;'
+   ```
+
+5. Undo the newest Gallery migration with the current image, and repeat until the newest name left is the one from step 3. Each run logs `Reverted migration "<name>"`. Do not run it once more: when no Gallery migration is left to undo, it undoes one of the base database migrations Gallery shares with its upstream project.
+
+   ```bash
+   docker compose run --rm immich-server "node server/dist/bin/gallery-migrations.js revert"
+   ```
+
+   This command does not go through the image's start script, so it does not read `*_FILE` secrets. If your compose file passes the database password or URL that way, add `-e DB_PASSWORD=<password>` (or `-e DB_URL=<url>`) to the `run` command.
+
+   The command undoes the most recently applied migration, which is not always the one with the newest name. Before moving on, check that every name the list shows is one the earlier release ships, not only the newest.
+
+   `1790900000000-SplitSharedPersonGroups` is the exception. It splits people that several users share one per user, and while any are split it can only be undone after every Gallery migration applied after it; the command refuses otherwise. If the list still shows it, the earlier release does not ship it, and this query returns a number above 0, delete only its record instead:
+
+   ```bash
+   docker compose exec database psql -U postgres -d immich -c 'SELECT count(*) FROM "person_group_split";'
+   docker compose exec database psql -U postgres -d immich -c "DELETE FROM \"gallery_migrations\" WHERE \"name\" = '1790900000000-SplitSharedPersonGroups';"
+   ```
+
+   The earlier release works with the split people. To run `revert-to-immich.sql` later, upgrade to this release again first: the earlier release's copy of the script does not put shared people back together.
+
+6. Releases before the separate `gallery_migrations` table (all of 5.7 and the 5.8 release candidates) look for their migration records in `kysely_migrations`. For those, copy the records back:
+
+   ```bash
+   docker compose exec database psql -U postgres -d immich -c 'INSERT INTO "kysely_migrations" ("name", "timestamp") SELECT "name", "timestamp" FROM "gallery_migrations" ON CONFLICT ("name") DO NOTHING;'
+   ```
+
+   Without this step the earlier release stops on boot with `relation "storage_migration_log" already exists`. The failed boot changes nothing in the database.
+
+7. Switch the image to the earlier release and start the stack.
+
+Use your own container, user and database names if they differ. When you upgrade again, Gallery moves the records back and runs the undone migrations again.
 
 ## Migrating to VectorChord
 
@@ -101,19 +195,19 @@ After making a backup, please modify your `docker-compose.yml` file with the fol
 If you deviated from the defaults of pg14 or pgvectors0.2.0, you must adjust the pg major version and pgvecto.rs version. If you are still using the default `docker.io/tensorchord/pgvecto-rs:pg14-v0.2.0` image, you can just follow the changes above. For example, if the previous image is `docker.io/tensorchord/pgvecto-rs:pg16-v0.3.0`, the new image should be `ghcr.io/immich-app/postgres:16-vectorchord0.3.0-pgvectors0.3.0` instead of the image specified in the diff.
 :::
 
-After making these changes, you can start Gallery as normal. Gallery will make some changes to the DB during startup, which can take seconds to minutes to finish, depending on hardware and library size. In particular, it’s normal for the server logs to be seemingly stuck at `Reindexing clip_index` and `Reindexing face_index` for some time if you have over 100k assets in Gallery and/or Gallery is on a relatively weak server. If you see these logs and there are no errors, just give it time.
+After making these changes, you can start Gallery as normal. Gallery will make some changes to the DB during startup, which can take seconds to minutes to finish, depending on hardware and library size. In particular, it's normal for the server logs to be seemingly stuck at `Reindexing clip_index` and `Reindexing face_index` for some time if you have over 100k assets in Gallery and/or Gallery is on a relatively weak server. If you see these logs and there are no errors, just give it time.
 
 :::danger
 After switching to VectorChord, you should not downgrade Gallery below 1.133.0.
 :::
 
-Please don’t hesitate to contact us on [GitHub](https://github.com/open-noodle/gallery/discussions) or [Discord](https://discord.gg/cxBfbuxyG4) if you encounter migration issues.
+If you hit problems during the migration, contact us on [GitHub](https://github.com/open-noodle/gallery/discussions) or [Discord](https://discord.gg/cxBfbuxyG4).
 
 ### VectorChord FAQ
 
 #### I have a separate PostgreSQL instance shared with multiple services. How can I switch to VectorChord?
 
-Please see the [standalone PostgreSQL documentation](/administration/postgres-standalone#migrating-to-vectorchord) for migration instructions. The migration path will be different depending on whether you’re currently using pgvecto.rs or pgvector, as well as whether Gallery has superuser DB permissions.
+Please see the [standalone PostgreSQL documentation](/administration/postgres-standalone#migrating-to-vectorchord) for migration instructions. The migration path will be different depending on whether you're currently using pgvecto.rs or pgvector, as well as whether Gallery has superuser DB permissions.
 
 #### Why are so many lines removed from the `docker-compose.yml` file? Does this mean the health check is removed?
 
@@ -125,7 +219,7 @@ The new DB image includes pgvector and pgvecto.rs in addition to VectorChord, so
 
 #### Do I still need pgvecto.rs installed after migrating to VectorChord?
 
-pgvecto.rs only needs to be available during the migration, or if you need to restore from a backup that used pgvecto.rs. For a leaner DB and a smaller image, you can optionally switch to an image variant that doesn’t have pgvecto.rs installed after you’ve performed the migration and started Gallery: `ghcr.io/immich-app/postgres:14-vectorchord0.4.3`, changing the PostgreSQL version as appropriate.
+pgvecto.rs only needs to be available during the migration, or if you need to restore from a backup that used pgvecto.rs. For a leaner DB and a smaller image, you can optionally switch to an image variant that does not have pgvecto.rs installed, once you have performed the migration and started Gallery: `ghcr.io/immich-app/postgres:14-vectorchord0.4.3`, changing the PostgreSQL version as appropriate.
 
 #### Why does it matter whether my database is on an SSD or an HDD?
 

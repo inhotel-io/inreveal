@@ -1,10 +1,14 @@
-import type { SharedSpaceMemberResponseDto, SharedSpaceResponseDto } from '@immich/sdk';
-import { SharedSpaceRole, UserAvatarColor } from '@immich/sdk';
+import { sdkMock } from '#lib/gallery/__mocks__/sdk.mock.ts';
+import {
+  SharedSpaceRole,
+  UserAvatarColor,
+  type SharedSpaceMemberResponseDto,
+  type SharedSpaceResponseDto,
+} from '@immich/sdk';
 import { modalManager, toastManager } from '@immich/ui';
-import '@testing-library/jest-dom';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { sdkMock } from '$lib/__mocks__/sdk.mock';
+import { render } from 'vitest-browser-svelte';
+import { page, userEvent } from 'vitest/browser';
 import SpaceLayout from './+layout.svelte';
 
 const { mockPage, mockAuthManager, gotoMock, invalidateAllMock } = vi.hoisted(() => ({
@@ -13,9 +17,18 @@ const { mockPage, mockAuthManager, gotoMock, invalidateAllMock } = vi.hoisted(()
   gotoMock: vi.fn().mockResolvedValue(undefined),
   invalidateAllMock: vi.fn().mockResolvedValue(undefined),
 }));
-vi.mock('$app/state', () => ({ page: mockPage }));
-vi.mock('$app/navigation', () => ({ goto: gotoMock, invalidateAll: invalidateAllMock }));
-vi.mock('$lib/managers/auth-manager.svelte', () => ({ authManager: mockAuthManager }));
+vi.mock('$app/state', async () => ({
+  ...(await import('#test/unit/mocks/app-state.svelte.ts')),
+  page: mockPage,
+}));
+vi.mock('$app/navigation', async () => ({
+  ...(await import('#test/unit/mocks/app-navigation.ts')),
+  goto: gotoMock,
+  invalidateAll: invalidateAllMock,
+}));
+vi.mock('#lib/managers/auth-manager.svelte.js', () => ({ authManager: mockAuthManager }));
+// SpaceTabs gates its Map tab on the `map` feature flag (#1046); the root layout inits it in the app.
+vi.mock('#lib/managers/feature-flags-manager.svelte.js', () => ({ featureFlagsManager: { value: { map: true } } }));
 
 // The overflow handlers call into @immich/ui's modalManager (confirm dialogs, link-libraries modal)
 // and toastManager — mock those while keeping the real Button/IconButton/Icon/TooltipProvider so the
@@ -32,8 +45,8 @@ vi.mock('@immich/ui', async (importOriginal) => {
 // The real UserPageLayout mounts the NavigationBar (which needs a Tooltip provider); the shared
 // mock renders the leading/buttons/children snippets inside a TooltipProvider — matching the other
 // space page specs — so the app-bar testids are reachable.
-vi.mock('$lib/components/layouts/UserPageLayout.svelte', async () => {
-  const { default: MockComponent } = await import('$lib/components/spaces/mock-user-page-layout.test-wrapper.svelte');
+vi.mock('#lib/components/layouts/UserPageLayout.svelte', async () => {
+  const { default: MockComponent } = await import('#lib/components/spaces/mock-user-page-layout.test-wrapper.svelte');
   return { default: MockComponent };
 });
 
@@ -83,9 +96,9 @@ function renderLayout(
 // The overflow lives in the shell layout's app bar; open it, then click a MenuOption by its label.
 // `svelte-i18n` returns raw keys in the test setup, so the labels match the i18n keys verbatim.
 async function openOverflow() {
-  const overflow = screen.getByTestId('space-overflow');
+  const overflow = page.getByTestId('space-overflow');
   // The trigger is the IconButton inside the overflow wrapper, labelled with the `more` key.
-  await fireEvent.click(within(overflow).getByLabelText('more'));
+  await userEvent.click(overflow.getByLabelText('more'));
 }
 
 async function clickOverflowOption(label: string) {
@@ -93,8 +106,8 @@ async function clickOverflowOption(label: string) {
   // Scoped to the overflow: the hero's ✎ menu also renders a "spaces_edit" option (SpaceHero's
   // ButtonContextMenu keeps its content mounted, just visually hidden, when closed), so an
   // unscoped screen-wide query is ambiguous once both menus offer the same label.
-  const overflow = screen.getByTestId('space-overflow');
-  await fireEvent.click(await within(overflow).findByText(label));
+  const overflow = page.getByTestId('space-overflow');
+  await userEvent.click(overflow.getByText(label));
 }
 
 describe('space [spaceId] +layout.svelte', () => {
@@ -103,177 +116,138 @@ describe('space [spaceId] +layout.svelte', () => {
     invalidateAllMock.mockResolvedValue(undefined);
     gotoMock.mockResolvedValue(undefined);
     mockPage.url = new URL('https://gallery.test/spaces/s1');
-    const { spaceUiManager } = await import('$lib/managers/space-ui-manager.svelte');
+    const { spaceUiManager } = await import('#lib/managers/space-ui-manager.svelte.ts');
     spaceUiManager.reset();
   });
 
-  it('shows ＋ Add photos and the overflow for an editor', () => {
-    renderLayout(SharedSpaceRole.Editor);
-    expect(screen.getByTestId('space-add-photos')).toBeInTheDocument();
-    expect(screen.getByTestId('space-overflow')).toBeInTheDocument();
+  it('shows ＋ Add photos and the overflow for an editor', async () => {
+    await renderLayout(SharedSpaceRole.Editor);
+    await expect.element(page.getByTestId('space-add-photos')).toBeInTheDocument();
+    await expect.element(page.getByTestId('space-overflow')).toBeInTheDocument();
   });
 
-  it('hides ＋ Add photos for a viewer', () => {
-    renderLayout(SharedSpaceRole.Viewer);
-    expect(screen.queryByTestId('space-add-photos')).not.toBeInTheDocument();
+  it('hides ＋ Add photos for a viewer', async () => {
+    await renderLayout(SharedSpaceRole.Viewer);
+    await expect.element(page.getByTestId('space-add-photos')).not.toBeInTheDocument();
   });
 
   it('records an add-photos intent and navigates to the Photos route when ＋ is clicked', async () => {
-    const { spaceUiManager } = await import('$lib/managers/space-ui-manager.svelte');
+    const { spaceUiManager } = await import('#lib/managers/space-ui-manager.svelte.ts');
     mockPage.url = new URL('https://gallery.test/spaces/s1/members');
-    renderLayout(SharedSpaceRole.Editor);
-    screen.getByTestId('space-add-photos').click();
+    await renderLayout(SharedSpaceRole.Editor);
+    await page.getByTestId('space-add-photos').click();
     expect(spaceUiManager.intent).toBe('add-assets');
     expect(gotoMock).toHaveBeenCalledWith('/spaces/s1');
   });
 
   it('records an add-photos intent but does NOT navigate when already on the Photos base route', async () => {
-    const { spaceUiManager } = await import('$lib/managers/space-ui-manager.svelte');
+    const { spaceUiManager } = await import('#lib/managers/space-ui-manager.svelte.ts');
     mockPage.url = new URL('https://gallery.test/spaces/s1');
-    renderLayout(SharedSpaceRole.Editor);
-    screen.getByTestId('space-add-photos').click();
+    await renderLayout(SharedSpaceRole.Editor);
+    await page.getByTestId('space-add-photos').click();
     expect(spaceUiManager.intent).toBe('add-assets');
     expect(gotoMock).not.toHaveBeenCalled();
   });
 
   describe('overflow handlers', () => {
-    it('handleToggleTimeline: hides the space from the timeline and revalidates', async () => {
-      renderLayout(SharedSpaceRole.Owner, { member: member({ role: SharedSpaceRole.Owner, showInTimeline: true }) });
+    // The member's own switches (timeline, person names, favorites) live in the Settings tab
+    // (space-member-settings.spec.ts), not in the overflow.
+    it('does NOT carry the member switches in the overflow (they are in the Settings tab)', async () => {
+      await renderLayout(SharedSpaceRole.Owner);
 
-      await clickOverflowOption('spaces_hide_from_timeline');
+      await openOverflow();
 
-      expect(sdkMock.updateMemberTimeline).toHaveBeenCalledWith({
-        id: 's1',
-        sharedSpaceMemberTimelineDto: { showInTimeline: false },
-      });
-      await waitFor(() => expect(invalidateAllMock).toHaveBeenCalled());
-    });
-
-    it('handleToggleTimeline: shows the space on the timeline when currently hidden', async () => {
-      renderLayout(SharedSpaceRole.Owner, { member: member({ role: SharedSpaceRole.Owner, showInTimeline: false }) });
-
-      await clickOverflowOption('spaces_show_on_timeline');
-
-      expect(sdkMock.updateMemberTimeline).toHaveBeenCalledWith({
-        id: 's1',
-        sharedSpaceMemberTimelineDto: { showInTimeline: true },
-      });
-      await waitFor(() => expect(invalidateAllMock).toHaveBeenCalled());
-    });
-
-    it('handleTogglePersonMetadataSharing: stops sharing person metadata and revalidates', async () => {
-      renderLayout(SharedSpaceRole.Owner, {
-        member: member({ role: SharedSpaceRole.Owner, sharePersonMetadata: true }),
-      });
-
-      await clickOverflowOption('spaces_stop_sharing_person_metadata');
-
-      expect(sdkMock.updateMemberPreferences).toHaveBeenCalledWith({
-        id: 's1',
-        sharedSpaceMemberPreferencesDto: { sharePersonMetadata: false },
-      });
-      await waitFor(() => expect(invalidateAllMock).toHaveBeenCalled());
-    });
-
-    it('handleTogglePersonMetadataSharing: resumes sharing person metadata when currently off', async () => {
-      renderLayout(SharedSpaceRole.Owner, {
-        member: member({ role: SharedSpaceRole.Owner, sharePersonMetadata: false }),
-      });
-
-      await clickOverflowOption('spaces_share_person_metadata');
-
-      expect(sdkMock.updateMemberPreferences).toHaveBeenCalledWith({
-        id: 's1',
-        sharedSpaceMemberPreferencesDto: { sharePersonMetadata: true },
-      });
-      await waitFor(() => expect(invalidateAllMock).toHaveBeenCalled());
+      const overflow = page.getByTestId('space-overflow');
+      for (const key of ['spaces_show_on_timeline', 'spaces_share_person_metadata', 'spaces_share_favorites']) {
+        await expect.element(overflow.getByText(key)).not.toBeInTheDocument();
+      }
     });
 
     it('handleDelete: removes the space and navigates to the spaces route when confirmed', async () => {
-      vi.mocked(modalManager.showDialog).mockResolvedValue(true);
-      renderLayout(SharedSpaceRole.Owner);
+      vi.mocked(modalManager.showDialog as (...args: unknown[]) => Promise<boolean>).mockResolvedValue(true);
+      await renderLayout(SharedSpaceRole.Owner);
 
       await clickOverflowOption('spaces_delete');
 
-      await waitFor(() => expect(sdkMock.removeSpace).toHaveBeenCalledWith({ id: 's1' }));
+      await vi.waitFor(() => expect(sdkMock.removeSpace).toHaveBeenCalledWith({ id: 's1' }));
       expect(gotoMock).toHaveBeenCalledWith('/spaces');
     });
 
     it('handleDelete: does nothing when the confirm dialog is dismissed', async () => {
-      vi.mocked(modalManager.showDialog).mockResolvedValue(false);
-      renderLayout(SharedSpaceRole.Owner);
+      vi.mocked(modalManager.showDialog as (...args: unknown[]) => Promise<boolean>).mockResolvedValue(false);
+      await renderLayout(SharedSpaceRole.Owner);
 
       await clickOverflowOption('spaces_delete');
 
-      await waitFor(() => expect(modalManager.showDialog).toHaveBeenCalled());
+      await vi.waitFor(() => expect(modalManager.showDialog).toHaveBeenCalled());
       expect(sdkMock.removeSpace).not.toHaveBeenCalled();
       expect(gotoMock).not.toHaveBeenCalled();
     });
 
     it('does NOT offer a hide/show people toggle in the overflow', async () => {
-      renderLayout(SharedSpaceRole.Owner, { space: space({ faceRecognitionEnabled: false }) });
+      await renderLayout(SharedSpaceRole.Owner, { space: space({ faceRecognitionEnabled: false }) });
 
       await openOverflow();
 
-      expect(screen.queryByText('spaces_show_people')).not.toBeInTheDocument();
-      expect(screen.queryByText('spaces_hide_people')).not.toBeInTheDocument();
+      await expect.element(page.getByText('spaces_show_people')).not.toBeInTheDocument();
+      await expect.element(page.getByText('spaces_hide_people')).not.toBeInTheDocument();
     });
 
     it('does NOT offer link-libraries in the overflow for an admin (moved to the Libraries tab)', async () => {
-      renderLayout(SharedSpaceRole.Owner, { isAdmin: true });
+      await renderLayout(SharedSpaceRole.Owner, { isAdmin: true });
 
       await openOverflow();
 
-      expect(screen.queryByText('spaces_link_libraries')).not.toBeInTheDocument();
+      await expect.element(page.getByText('spaces_link_libraries')).not.toBeInTheDocument();
     });
 
     it('offers "Leave space" in the overflow for a non-owner member', async () => {
-      renderLayout(SharedSpaceRole.Editor, { member: member({ role: SharedSpaceRole.Editor }) });
+      await renderLayout(SharedSpaceRole.Editor, { member: member({ role: SharedSpaceRole.Editor }) });
 
       await openOverflow();
 
-      expect(screen.getByText('spaces_leave')).toBeInTheDocument();
+      await expect.element(page.getByText('spaces_leave')).toBeInTheDocument();
     });
 
     it('does NOT offer "Leave space" to the owner', async () => {
-      renderLayout(SharedSpaceRole.Owner, { member: member({ role: SharedSpaceRole.Owner }) });
+      await renderLayout(SharedSpaceRole.Owner, { member: member({ role: SharedSpaceRole.Owner }) });
 
       await openOverflow();
 
-      expect(screen.queryByText('spaces_leave')).not.toBeInTheDocument();
+      await expect.element(page.getByText('spaces_leave')).not.toBeInTheDocument();
     });
 
     it('handleLeave: removes the current user from the space and navigates to the spaces list when confirmed', async () => {
-      vi.mocked(modalManager.showDialog).mockResolvedValue(true);
-      renderLayout(SharedSpaceRole.Editor, { member: member({ role: SharedSpaceRole.Editor }) });
+      vi.mocked(modalManager.showDialog as (...args: unknown[]) => Promise<boolean>).mockResolvedValue(true);
+      await renderLayout(SharedSpaceRole.Editor, { member: member({ role: SharedSpaceRole.Editor }) });
 
       await clickOverflowOption('spaces_leave');
 
-      await waitFor(() => expect(sdkMock.removeMember).toHaveBeenCalledWith({ id: 's1', userId: 'u1' }));
+      await vi.waitFor(() => expect(sdkMock.removeMember).toHaveBeenCalledWith({ id: 's1', userId: 'u1' }));
       expect(gotoMock).toHaveBeenCalledWith('/spaces');
     });
 
     it('handleLeave: does nothing when the confirm dialog is dismissed', async () => {
-      vi.mocked(modalManager.showDialog).mockResolvedValue(false);
-      renderLayout(SharedSpaceRole.Editor, { member: member({ role: SharedSpaceRole.Editor }) });
+      vi.mocked(modalManager.showDialog as (...args: unknown[]) => Promise<boolean>).mockResolvedValue(false);
+      await renderLayout(SharedSpaceRole.Editor, { member: member({ role: SharedSpaceRole.Editor }) });
 
       await clickOverflowOption('spaces_leave');
 
-      await waitFor(() => expect(modalManager.showDialog).toHaveBeenCalled());
+      await vi.waitFor(() => expect(modalManager.showDialog).toHaveBeenCalled());
       expect(sdkMock.removeMember).not.toHaveBeenCalled();
       expect(gotoMock).not.toHaveBeenCalled();
     });
 
     it('handleLeave: uses the plain confirmation when the leaving member has no linked albums', async () => {
-      vi.mocked(modalManager.showDialog).mockResolvedValue(false);
-      renderLayout(SharedSpaceRole.Editor, {
+      vi.mocked(modalManager.showDialog as (...args: unknown[]) => Promise<boolean>).mockResolvedValue(false);
+      await renderLayout(SharedSpaceRole.Editor, {
         member: member({ role: SharedSpaceRole.Editor }),
         linkedAlbums: [{ addedById: 'someone-else' }],
       });
 
       await clickOverflowOption('spaces_leave');
 
-      await waitFor(() =>
+      await vi.waitFor(() =>
         expect(modalManager.showDialog).toHaveBeenCalledWith(
           expect.objectContaining({ prompt: 'spaces_leave_confirmation' }),
         ),
@@ -281,15 +255,15 @@ describe('space [spaceId] +layout.svelte', () => {
     });
 
     it('handleLeave: warns that linked albums will be removed when the leaving member linked albums of their own (L16)', async () => {
-      vi.mocked(modalManager.showDialog).mockResolvedValue(false);
-      renderLayout(SharedSpaceRole.Editor, {
+      vi.mocked(modalManager.showDialog as (...args: unknown[]) => Promise<boolean>).mockResolvedValue(false);
+      await renderLayout(SharedSpaceRole.Editor, {
         member: member({ role: SharedSpaceRole.Editor }),
         linkedAlbums: [{ addedById: 'u1' }],
       });
 
       await clickOverflowOption('spaces_leave');
 
-      await waitFor(() =>
+      await vi.waitFor(() =>
         expect(modalManager.showDialog).toHaveBeenCalledWith(
           expect.objectContaining({ prompt: 'spaces_leave_confirmation_with_albums' }),
         ),
@@ -297,120 +271,103 @@ describe('space [spaceId] +layout.svelte', () => {
     });
 
     it('handleBulkAddAssets: bulk-adds assets for an editor when confirmed', async () => {
-      vi.mocked(modalManager.showDialog).mockResolvedValue(true);
-      renderLayout(SharedSpaceRole.Editor, { member: member({ role: SharedSpaceRole.Editor }) });
+      vi.mocked(modalManager.showDialog as (...args: unknown[]) => Promise<boolean>).mockResolvedValue(true);
+      await renderLayout(SharedSpaceRole.Editor, { member: member({ role: SharedSpaceRole.Editor }) });
 
       await clickOverflowOption('add_all_photos');
 
-      await waitFor(() => expect(sdkMock.bulkAddAssets).toHaveBeenCalledWith({ id: 's1' }));
+      await vi.waitFor(() => expect(sdkMock.bulkAddAssets).toHaveBeenCalledWith({ id: 's1' }));
       expect(toastManager.success).toHaveBeenCalled();
     });
 
     it('handleBulkAddAssets: does nothing when the confirm dialog is dismissed', async () => {
-      vi.mocked(modalManager.showDialog).mockResolvedValue(false);
-      renderLayout(SharedSpaceRole.Editor, { member: member({ role: SharedSpaceRole.Editor }) });
+      vi.mocked(modalManager.showDialog as (...args: unknown[]) => Promise<boolean>).mockResolvedValue(false);
+      await renderLayout(SharedSpaceRole.Editor, { member: member({ role: SharedSpaceRole.Editor }) });
 
       await clickOverflowOption('add_all_photos');
 
-      await waitFor(() => expect(modalManager.showDialog).toHaveBeenCalled());
+      await vi.waitFor(() => expect(modalManager.showDialog).toHaveBeenCalled());
       expect(sdkMock.bulkAddAssets).not.toHaveBeenCalled();
     });
-
-    it('handleTogglePets: toggles pet visibility for an owner when face recognition is on and pets exist', async () => {
-      renderLayout(SharedSpaceRole.Owner, {
-        space: space({ faceRecognitionEnabled: true, hasPets: true, petsEnabled: false }),
-      });
-
-      await clickOverflowOption('spaces_show_pets');
-
-      expect(sdkMock.updateSpace).toHaveBeenCalledWith({
-        id: 's1',
-        sharedSpaceUpdateDto: { petsEnabled: true },
-      });
-      await waitFor(() => expect(invalidateAllMock).toHaveBeenCalled());
-    });
   });
 
-  it('renders the tab bar with badge counts when chrome is shown', () => {
-    renderLayout(SharedSpaceRole.Owner);
-    expect(screen.getByTestId('space-tabs')).toBeInTheDocument();
-    expect(screen.getByTestId('space-tab-photos')).toHaveTextContent('35');
+  it('renders the tab bar with badge counts when chrome is shown', async () => {
+    await renderLayout(SharedSpaceRole.Owner);
+    await expect.element(page.getByTestId('space-tabs')).toBeInTheDocument();
+    await expect.element(page.getByTestId('space-tab-photos')).toMatchTextContent('35');
   });
 
-  it('renders the cover (SpaceHero) when chrome is shown', () => {
-    renderLayout(SharedSpaceRole.Owner);
-    expect(screen.getByTestId('hero-title')).toHaveTextContent('Trip');
+  it('renders the cover (SpaceHero) when chrome is shown', async () => {
+    await renderLayout(SharedSpaceRole.Owner);
+    await expect.element(page.getByTestId('hero-title')).toHaveTextContent('Trip');
   });
 
-  it('passes a per-space colored gradient to the cover derived from space.color', () => {
-    renderLayout(SharedSpaceRole.Owner, { space: space({ color: UserAvatarColor.Pink }) });
-    expect(screen.getByTestId('hero-gradient')).toHaveClass('from-pink-300', 'to-pink-500');
+  // #1028: a phone gives the space roughly 520 CSS px of page height. The tall cover alone eats
+  // 220 of them, which — stacked with the app bar, tabs and the search header — left the results
+  // grid a sliver. A search is a results view, so the cover steps down to its compact size the
+  // moment results are on screen, before the reader scrolls at all.
+  it('shrinks the cover to compact while the photos tab is showing search results', async () => {
+    mockPage.url = new URL('https://gallery.test/spaces/s1/photos?q=beach');
+    await renderLayout(SharedSpaceRole.Owner);
+    expect(page.getByTestId('space-hero').element().style.height).toBe('96px');
   });
 
-  it('defers entirely to the child on a detail route — no nested shell chrome', () => {
+  // The counterpart: browsing the space is a cover-first view, and must stay that way.
+  it('keeps the cover tall on the photos tab when no search is running', async () => {
+    mockPage.url = new URL('https://gallery.test/spaces/s1/photos');
+    await renderLayout(SharedSpaceRole.Owner);
+    expect(page.getByTestId('space-hero').element().style.height).toBe('220px');
+  });
+
+  it('passes a per-space colored gradient to the cover derived from space.color', async () => {
+    await renderLayout(SharedSpaceRole.Owner, { space: space({ color: UserAvatarColor.Pink }) });
+    await expect.element(page.getByTestId('hero-gradient')).toHaveClass('from-pink-300', 'to-pink-500');
+  });
+
+  it('defers entirely to the child on a detail route — no nested shell chrome', async () => {
     mockPage.url = new URL('https://gallery.test/spaces/s1/albums/al-1');
-    renderLayout(SharedSpaceRole.Owner);
+    await renderLayout(SharedSpaceRole.Owner);
     // Detail pages render their OWN UserPageLayout; the shell must render bare children there,
     // otherwise the whole app nests inside itself.
-    expect(screen.queryByTestId('space-tabs')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('space-add-photos')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('space-overflow')).not.toBeInTheDocument();
+    await expect.element(page.getByTestId('space-tabs')).not.toBeInTheDocument();
+    await expect.element(page.getByTestId('space-add-photos')).not.toBeInTheDocument();
+    await expect.element(page.getByTestId('space-overflow')).not.toBeInTheDocument();
   });
 
   it('suppresses the app bar, tabs and cover when chrome is hidden (full-screen selection mode)', async () => {
-    const { spaceUiManager } = await import('$lib/managers/space-ui-manager.svelte');
+    const { spaceUiManager } = await import('#lib/managers/space-ui-manager.svelte.ts');
     spaceUiManager.setChromeHidden(true);
-    renderLayout(SharedSpaceRole.Owner);
-    expect(screen.queryByTestId('space-tabs')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('space-add-photos')).not.toBeInTheDocument();
+    await renderLayout(SharedSpaceRole.Owner);
+    await expect.element(page.getByTestId('space-tabs')).not.toBeInTheDocument();
+    await expect.element(page.getByTestId('space-add-photos')).not.toBeInTheDocument();
     // The cover (SpaceHero) is gated by the same showChrome flag.
-    expect(screen.queryByTestId('hero-title')).not.toBeInTheDocument();
+    await expect.element(page.getByTestId('hero-title')).not.toBeInTheDocument();
   });
 
+  // Edit space (name, description, color) and Show pets live in the Settings tab
+  // (space-details-settings.spec.ts, space-settings-page.spec.ts).
   describe('edit space', () => {
-    it('offers Edit space to an owner', async () => {
-      renderLayout(SharedSpaceRole.Owner);
-      await openOverflow();
-      // Scoped to the overflow: the hero's ✎ menu also offers "spaces_edit" for an owner/editor.
-      expect(await within(screen.getByTestId('space-overflow')).findByText('spaces_edit')).toBeInTheDocument();
-    });
-
-    it('offers Edit space to an editor', async () => {
-      renderLayout(SharedSpaceRole.Editor);
-      await openOverflow();
-      expect(await within(screen.getByTestId('space-overflow')).findByText('spaces_edit')).toBeInTheDocument();
-    });
-
-    it('does NOT offer Edit space to a viewer', async () => {
-      renderLayout(SharedSpaceRole.Viewer);
-      await openOverflow();
-      expect(screen.queryByText('spaces_edit')).not.toBeInTheDocument();
-    });
-
-    it('opens the modal with the current space and revalidates after a saved edit', async () => {
-      vi.mocked(modalManager.show).mockResolvedValue(true as never);
-      renderLayout(SharedSpaceRole.Editor);
-
-      await clickOverflowOption('spaces_edit');
-
-      await waitFor(() => {
-        expect(modalManager.show).toHaveBeenCalledWith(expect.anything(), {
-          space: expect.objectContaining({ id: 's1' }),
-        });
+    it('does NOT carry Edit space or the pets switch in the overflow', async () => {
+      await renderLayout(SharedSpaceRole.Owner, {
+        space: space({ faceRecognitionEnabled: true, hasPets: true, petsEnabled: false }),
       });
-      expect(invalidateAllMock).toHaveBeenCalled();
+      await openOverflow();
+
+      const overflow = page.getByTestId('space-overflow');
+      await expect.element(overflow.getByText('add_all_photos')).toBeInTheDocument();
+      for (const key of ['spaces_edit', 'spaces_show_pets']) {
+        await expect.element(overflow.getByText(key)).not.toBeInTheDocument();
+      }
     });
 
-    it('does not revalidate when the edit is cancelled', async () => {
-      vi.mocked(modalManager.show).mockResolvedValue(undefined as never);
-      renderLayout(SharedSpaceRole.Editor);
+    it("opens the Settings tab from the cover's ✎ menu", async () => {
+      await renderLayout(SharedSpaceRole.Editor);
 
-      await clickOverflowOption('spaces_edit');
+      const heroMenu = page.getByTestId('hero-edit-menu');
+      await userEvent.click(heroMenu.getByLabelText('edit'));
+      await userEvent.click(heroMenu.getByText('spaces_edit'));
 
-      await waitFor(() => {
-        expect(modalManager.show).toHaveBeenCalled();
-      });
-      expect(invalidateAllMock).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(gotoMock).toHaveBeenCalledWith('/spaces/s1/settings'));
     });
   });
 });

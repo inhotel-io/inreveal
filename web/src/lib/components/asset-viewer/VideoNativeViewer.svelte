@@ -1,22 +1,19 @@
 <script lang="ts">
-  import FaceEditor from '$lib/components/asset-viewer/face-editor/FaceEditor.svelte';
-  import VideoRemoteViewer from '$lib/components/asset-viewer/VideoRemoteViewer.svelte';
-  import { assetViewerFadeDuration } from '$lib/constants';
-  import { assetViewerManager } from '$lib/managers/asset-viewer-manager.svelte';
-  import { castManager } from '$lib/managers/cast-manager.svelte';
-  import { featureFlagsManager } from '$lib/managers/feature-flags-manager.svelte';
-  import { authManager } from '$lib/managers/auth-manager.svelte';
-  import { mediaCapabilitiesManager } from '$lib/managers/media-capabilities-manager.svelte';
-  import {
-    autoPlayVideo,
-    lang,
-    loopVideo as loopVideoPreference,
-    videoViewerMuted,
-    videoViewerVolume,
-  } from '$lib/stores/preferences.store';
-  import { getAssetHlsSessionUrl, getAssetHlsUrl, getAssetMediaUrl, getAssetPlaybackUrl } from '$lib/utils';
+  import VideoRemoteViewer from '#lib/components/asset-viewer/VideoRemoteViewer.svelte';
+  import FaceEditorPanel from '#lib/components/asset-viewer/face-editor/FaceEditorPanel.svelte';
+  import { assetViewerFadeDuration } from '#lib/constants.ts';
+  import VideoFaceBox from '#lib/gallery/asset-viewer/VideoFaceBox.svelte';
+  import { galleryViewerVideo } from '#lib/gallery/asset-viewer/viewer-video.ts';
+  import { assetViewerManager } from '#lib/managers/asset-viewer-manager.svelte.ts';
+  import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+  import { castManager } from '#lib/managers/cast-manager.svelte.ts';
+  import { mediaCapabilitiesManager } from '#lib/managers/media-capabilities-manager.svelte.ts';
+  import { createPreloadedQuery } from '#lib/queries/client.ts';
+  import { getPublicConfigQuery } from '#lib/queries/config-public.query.ts';
+  import { autoPlayVideo, lang, loopVideo as loopVideoPreference } from '#lib/stores/preferences.store.ts';
+  import { getAssetHlsSessionUrl, getAssetHlsUrl, getAssetMediaUrl, getAssetPlaybackUrl } from '#lib/utils.ts';
   import { AssetMediaSize, type AssetResponseDto } from '@immich/sdk';
-  import { Icon, shortcuts } from '@immich/ui';
+  import { Icon, LoadingSpinner, shortcuts } from '@immich/ui';
   import {
     mdiCheck,
     mdiChevronLeft,
@@ -51,7 +48,9 @@
   import { t } from 'svelte-i18n';
   import { fade } from 'svelte/transition';
   import './immich-time-range';
-  import LoadingSpinner from '$lib/components/shared-components/LoadingSpinner.svelte';
+
+  const query = createPreloadedQuery(getPublicConfigQuery);
+  const publicConfig = $derived(query.data);
 
   interface Props {
     asset: AssetResponseDto;
@@ -83,13 +82,16 @@
 
   let videoPlayer: HTMLVideoElement | undefined = $state();
   let isLoading = $state(true);
+  let hasLoadedMetadata = $state(false);
+  // HLS transcodes the original, so a trimmed video (the only edited kind) plays the trimmed file instead.
+  let useHls = $derived(publicConfig.ffmpeg.realtime.enabled && !asset.isEdited);
   let assetFileUrl = $derived.by(() => {
-    if (featureFlagsManager.value.realtimeTranscoding) {
+    if (useHls) {
       return getAssetHlsUrl(assetId);
     }
 
     if (playOriginalVideo) {
-      return getAssetMediaUrl({ id: assetId, size: AssetMediaSize.Original, cacheKey });
+      return getAssetMediaUrl({ id: assetId, size: 'original', cacheKey });
     }
 
     return getAssetPlaybackUrl({ id: assetId, cacheKey });
@@ -249,6 +251,7 @@
 
   $effect(() => {
     // reactive on `assetFileUrl` changes
+    hasLoadedMetadata = false;
     if (videoPlayer && assetFileUrl) {
       hasFocused = false;
       rebuildCount = 0;
@@ -337,25 +340,10 @@
     event.currentTarget?.dispatchEvent(new Event('timeupdate'));
   };
   const onSeeked = () => (isScrubbing = false);
-
-  const onVolumeChange = (event: Event) => {
-    const video = event.currentTarget as HTMLVideoElement;
-    $videoViewerMuted = video.muted;
-    $videoViewerVolume = video.volume;
-  };
-
-  $effect(() => {
-    if (!videoPlayer) {
-      return;
-    }
-
-    videoPlayer.muted = $videoViewerMuted;
-    videoPlayer.volume = $videoViewerVolume;
-  });
 </script>
 
 <svelte:body
-  use:shortcuts={[
+  {@attach shortcuts([
     {
       shortcut: { key: ' ' },
       onShortcut: () => (videoPlayer?.paused ? videoPlayer?.play() : videoPlayer?.pause()),
@@ -372,7 +360,7 @@
           ? (videoPlayer.currentTime = Math.min(videoPlayer.currentTime + 0.4, videoPlayer.duration))
           : undefined,
     },
-  ]}
+  ])}
 />
 
 {#if showVideo}
@@ -401,7 +389,7 @@
         style:aspect-ratio={aspectRatio}
         defaultduration={asset.duration! / 1000}
       >
-        {#if featureFlagsManager.value.realtimeTranscoding}
+        {#if useHls}
           <hls-video
             bind:this={videoPlayer}
             slot="media"
@@ -412,8 +400,8 @@
             {...useSwipe(onSwipe)}
             class="h-full object-contain"
             oncanplay={(e: Event) => handleCanPlay(e.currentTarget as HTMLVideoElement)}
+            onloadedmetadata={() => (hasLoadedMetadata = true)}
             onended={onVideoEnded}
-            onvolumechange={onVolumeChange}
             onseeking={onSeeking}
             onseeked={onSeeked}
             onplaying={(e: Event) => {
@@ -425,7 +413,7 @@
               hasFocused = true;
             }}
             onclose={onClose}
-            muted={$videoViewerMuted}
+            {@attach galleryViewerVideo}
             poster={getAssetMediaUrl({ id: asset.id, size: AssetMediaSize.Preview, cacheKey })}
           ></hls-video>
         {:else}
@@ -440,8 +428,8 @@
             {...useSwipe(onSwipe)}
             class="h-full object-contain"
             oncanplay={(e) => handleCanPlay(e.currentTarget)}
+            onloadedmetadata={() => (hasLoadedMetadata = true)}
             onended={onVideoEnded}
-            onvolumechange={onVolumeChange}
             onseeking={onSeeking}
             onseeked={onSeeked}
             onplaying={(e) => {
@@ -453,13 +441,13 @@
               hasFocused = true;
             }}
             onclose={onClose}
-            muted={$videoViewerMuted}
+            {@attach galleryViewerVideo}
             poster={getAssetMediaUrl({ id: asset.id, size: AssetMediaSize.Preview, cacheKey })}
           ></video>
         {/if}
 
         {#if extendedControls}
-          <media-settings-menu hidden anchor="auto" class="min-w-3xs rounded-xl border border-light-300 shadow-sm">
+          <media-settings-menu hidden anchor="auto" class="z-10 min-w-3xs rounded-xl border border-light-300 shadow-sm">
             <Icon slot="checked-indicator" icon={mdiCheck} class="m-2" />
             <media-settings-menu-item class="mx-1 rounded-lg p-1 ps-2">
               {$t('media_chrome.playback_rate')}
@@ -469,7 +457,7 @@
                 <span slot="title">{$t('media_chrome.playback_rate')}</span>
               </media-playback-rate-menu>
             </media-settings-menu-item>
-            {#if featureFlagsManager.value.realtimeTranscoding}
+            {#if useHls}
               <media-settings-menu-item class="mx-1 rounded-lg p-1 ps-2">
                 {$t('video_quality')}
                 <Icon slot="suffix" icon={mdiChevronRight} class="m-2" />
@@ -482,8 +470,9 @@
           </media-settings-menu>
         {/if}
 
-        <div class="flex h-32 w-full flex-col justify-end bg-linear-to-b to-black/80 px-4">
-          <media-control-bar part="bottom" class="flex h-10 w-full gap-2">
+        <div class="pointer-events-none absolute inset-x-0 bottom-0 h-48 bg-black/80 mask-smoothstep-to-top"></div>
+        <div class="pointer-events-none relative z-10 flex h-32 w-full flex-col justify-end px-4">
+          <media-control-bar part="bottom" class="pointer-events-auto flex h-10 w-full gap-2">
             <media-play-button class="shrink-0 rounded-full p-2 outline-none">
               <Icon slot="play" icon={mdiPlay} />
               <Icon slot="pause" icon={mdiPause} />
@@ -512,7 +501,8 @@
               <media-settings-menu-button class="shrink-0 rounded-full p-2 outline-none"></media-settings-menu-button>
             {/if}
           </media-control-bar>
-          <immich-time-range class="h-8 w-full rounded-lg px-2 pb-3 outline-none"></immich-time-range>
+          <immich-time-range class="pointer-events-auto h-8 w-full rounded-lg px-2 pb-3 outline-none"
+          ></immich-time-range>
         </div>
       </media-controller>
 
@@ -522,9 +512,16 @@
         </div>
       {/if}
 
-      {#if assetViewerManager.isFaceEditMode && videoPlayer}
-        <FaceEditor htmlElement={videoPlayer} {containerWidth} {containerHeight} {assetId} />
+      {#if assetViewerManager.isFaceEditMode && videoPlayer && hasLoadedMetadata}
+        <FaceEditorPanel
+          htmlElement={isHlsElement(videoPlayer) ? videoPlayer.nativeEl : videoPlayer}
+          {containerWidth}
+          {containerHeight}
+          {assetId}
+          {asset}
+        />
       {/if}
+      <VideoFaceBox video={hasLoadedMetadata ? videoPlayer : undefined} {containerWidth} {containerHeight} />
     {/if}
   </div>
 {/if}

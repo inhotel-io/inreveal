@@ -2,7 +2,7 @@ import { AssetMediaResponseDto, LoginResponseDto, updateAsset } from '@immich/sd
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Socket } from 'socket.io-client';
-import { app, asBearerAuth, testAssetDir, utils } from 'src/utils';
+import { app, asBearerAuth, testAssetDir, utils } from 'src/utils.js';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -111,12 +111,18 @@ describe('/search/suggestions/filters', () => {
     for (const { rating, assetIndex } of personFixtures) {
       const name = `Facet Person ${rating}`;
       const personResult = await db.query(
-        `INSERT INTO "person" ("ownerId", "name", "thumbnailPath")
-         VALUES ($1, $2, '/test/thumbnail.jpg') RETURNING id`,
+        `WITH new_group AS (
+           INSERT INTO "person_group" ("clusterGroupId")
+           SELECT "clusterGroupId" FROM "user" WHERE "id" = $1
+           RETURNING id
+         )
+         INSERT INTO "person" ("ownerId", "personGroupId", "name", "thumbnailPath")
+         SELECT $1, new_group.id, $2, '/test/thumbnail.jpg' FROM new_group
+         RETURNING "personGroupId" AS id`,
         [admin.userId, name],
       );
       const personId = personResult.rows[0].id as string;
-      await db.query(`INSERT INTO "asset_face" ("assetId", "personId") VALUES ($1, $2)`, [
+      await db.query(`INSERT INTO "asset_face" ("assetId", "personGroupId") VALUES ($1, $2)`, [
         assets[assetIndex].id,
         personId,
       ]);
@@ -409,16 +415,22 @@ describe('/search/suggestions/filters', () => {
     // Create a space person via DB (person → face → space_person + space_person_face)
     const db = await utils.connectDatabase();
     const personResult = await db.query(
-      `INSERT INTO "person" ("ownerId", "name", "thumbnailPath")
-       VALUES ($1, $2, '/test/thumbnail.jpg') RETURNING id`,
+      `WITH new_group AS (
+         INSERT INTO "person_group" ("clusterGroupId")
+         SELECT "clusterGroupId" FROM "user" WHERE "id" = $1
+         RETURNING id
+       )
+       INSERT INTO "person" ("ownerId", "personGroupId", "name", "thumbnailPath")
+       SELECT $1, new_group.id, $2, '/test/thumbnail.jpg' FROM new_group
+       RETURNING "personGroupId" AS id`,
       [admin.userId, 'SpaceTestPerson'],
     );
     const globalPersonId = personResult.rows[0].id as string;
 
-    const faceResult = await db.query(`INSERT INTO "asset_face" ("assetId", "personId") VALUES ($1, $2) RETURNING id`, [
-      assets[0].id,
-      globalPersonId,
-    ]);
+    const faceResult = await db.query(
+      `INSERT INTO "asset_face" ("assetId", "personGroupId") VALUES ($1, $2) RETURNING id`,
+      [assets[0].id, globalPersonId],
+    );
     const faceId = faceResult.rows[0].id as string;
 
     // addSpaceAssets (above) queues SharedSpaceFaceMatch jobs for each asset
@@ -508,16 +520,22 @@ describe('/search/suggestions/filters', () => {
     // Create a global person linked to asset A via asset_face
     const db = await utils.connectDatabase();
     const personResult = await db.query(
-      `INSERT INTO "person" ("ownerId", "name", "thumbnailPath")
-       VALUES ($1, $2, '/test/thumbnail.jpg') RETURNING id`,
+      `WITH new_group AS (
+         INSERT INTO "person_group" ("clusterGroupId")
+         SELECT "clusterGroupId" FROM "user" WHERE "id" = $1
+         RETURNING id
+       )
+       INSERT INTO "person" ("ownerId", "personGroupId", "name", "thumbnailPath")
+       SELECT $1, new_group.id, $2, '/test/thumbnail.jpg' FROM new_group
+       RETURNING "personGroupId" AS id`,
       [admin.userId, 'PersonCrossFilter'],
     );
     const globalPersonId = personResult.rows[0].id as string;
 
-    const faceResult = await db.query(`INSERT INTO "asset_face" ("assetId", "personId") VALUES ($1, $2) RETURNING id`, [
-      assets[0].id,
-      globalPersonId,
-    ]);
+    const faceResult = await db.query(
+      `INSERT INTO "asset_face" ("assetId", "personGroupId") VALUES ($1, $2) RETURNING id`,
+      [assets[0].id, globalPersonId],
+    );
     const faceId = faceResult.rows[0].id as string;
 
     // Create a space person + link via shared_space_person_face

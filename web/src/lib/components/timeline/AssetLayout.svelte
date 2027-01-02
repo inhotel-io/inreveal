@@ -1,9 +1,9 @@
 <script lang="ts">
-  import type { TimelineAsset } from '$lib/managers/timeline-manager/types';
-  import type { ViewerAsset } from '$lib/managers/timeline-manager/viewer-asset.svelte';
-  import type { VirtualScrollManager } from '$lib/managers/VirtualScrollManager/VirtualScrollManager.svelte';
-  import { uploadAssetsStore } from '$lib/stores/upload';
-  import type { CommonPosition } from '$lib/utils/layout-utils';
+  import type { VirtualScrollManager } from '#lib/managers/VirtualScrollManager/VirtualScrollManager.svelte.ts';
+  import type { TimelineAsset } from '#lib/managers/timeline-manager/types.ts';
+  import type { ViewerAsset } from '#lib/managers/timeline-manager/viewer-asset.svelte.ts';
+  import { uploadAssetsStore } from '#lib/stores/upload.ts';
+  import type { CommonPosition } from '#lib/utils/layout-utils.ts';
   import type { Snippet } from 'svelte';
   import { flip } from 'svelte/animate';
   import { scale } from 'svelte/transition';
@@ -35,10 +35,12 @@
 <!-- Image grid -->
 <div data-image-grid class="relative overflow-clip" style:height={height + 'px'} style:width={width + 'px'}>
   {#each viewerAssets as viewerAsset (viewerAsset.id)}
-    {@const position = viewerAsset.position!}
-    {@const asset = viewerAsset.asset!}
+    {const position = $derived(viewerAsset.position!)}
+    {const asset = $derived(viewerAsset.asset!)}
 
     <!-- note: don't remove data-asset-id - its used by web e2e tests -->
+    <!-- Gallery #1409: a local outro, not `|global`. A month removal must not play tile outros: Svelte <5.60 never
+         removes a reload's months when some outros finish at once and others animate (sveltejs/svelte 19042). -->
     <div
       data-asset-id={asset.id}
       class="absolute"
@@ -46,7 +48,7 @@
       style:inset-inline-start={position.left + 'px'}
       style:width={position.width + 'px'}
       style:height={position.height + 'px'}
-      out:scale|global={{ start: 0.1, duration: scaleDuration }}
+      out:scale={{ start: 0.1, duration: scaleDuration }}
       animate:flip={{ duration: transitionDuration }}
     >
       {@render thumbnail({ asset, position })}

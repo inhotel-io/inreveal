@@ -1,4 +1,4 @@
-// Visibility regression tests for DriftMapRepository.remote().
+// Visibility regression tests for MapRepository.remote().
 //
 // The bug we're guarding against: marker queries scoped only by `ownerId IN
 // userIds` hide assets that the viewer can legitimately see via shared spaces
@@ -8,16 +8,16 @@
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
+import 'package:immich_mobile/data/db/main/table/remote/asset.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/exif.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_asset.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_member.drift.dart';
+import 'package:immich_mobile/data/db/main/table/user/user.drift.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
-import 'package:immich_mobile/infrastructure/entities/exif.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/remote_asset.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space_asset.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space_member.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/user.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
+import 'package:immich_mobile/domain/models/map.model.dart';
 import 'package:immich_mobile/infrastructure/repositories/map.repository.dart';
-import 'package:immich_mobile/infrastructure/repositories/timeline.repository.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
 
@@ -25,7 +25,7 @@ import '_shared_permission_matrix.dart';
 
 void main() {
   late Drift db;
-  late DriftMapRepository sut;
+  late MapRepository sut;
 
   setUpAll(() async {
     await initializeDateFormatting('en_US');
@@ -33,7 +33,7 @@ void main() {
 
   setUp(() {
     db = Drift(DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
-    sut = DriftMapRepository(db);
+    sut = MapRepository(db);
   });
 
   tearDown(() async {
@@ -89,7 +89,7 @@ void main() {
 
   LatLngBounds globeBounds() => LatLngBounds(southwest: const LatLng(-89, -179), northeast: const LatLng(89, 179));
 
-  group('DriftMapRepository.remote()', () {
+  group('MapRepository.remote()', () {
     test('owner marker returned', () async {
       await insertUser('viewer');
       await insertImage('a1', 'viewer');
@@ -117,7 +117,7 @@ void main() {
     });
   });
 
-  group('Cross-method permission matrix — DriftMapRepository.remote() markers', () {
+  group('Cross-method permission matrix — MapRepository.remote() markers', () {
     final bounds = LatLngBounds(southwest: const LatLng(-89, -179), northeast: const LatLng(89, 179));
     runPermissionMatrix(
       methodName: 'marker',

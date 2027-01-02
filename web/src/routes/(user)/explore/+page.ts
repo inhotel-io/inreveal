@@ -1,19 +1,26 @@
-import { getAllPeople, getExploreData } from '@immich/sdk';
-import { authenticate } from '$lib/utils/auth';
-import { getFormatter } from '$lib/utils/i18n';
+import { EXPLORE_MEMORY_COUNT } from '#lib/gallery/queries/memory-pages.query.ts';
+import { memoryManager } from '#lib/managers/memory-manager.svelte.ts';
+import { queryClient } from '#lib/queries/client.ts';
+import { searchMemoriesQuery } from '#lib/queries/memory.query.ts';
+import { getAllPeopleQuery } from '#lib/queries/person.query.ts';
+import { getExploreDataQuery } from '#lib/queries/search.query.ts';
+import { authenticate } from '#lib/utils/auth.ts';
+import { getFormatter } from '#lib/utils/i18n.ts';
 import type { PageLoad } from './$types';
 
 export const load = (async ({ url }) => {
   await authenticate(url);
-  const [items, response] = await Promise.all([
-    getExploreData(),
-    getAllPeople({ withHidden: false, withSharedSpaces: true }),
+  memoryManager.applyPreferences();
+
+  const [memories] = await Promise.all([
+    queryClient.query(searchMemoriesQuery({ ...memoryManager.filters, size: EXPLORE_MEMORY_COUNT })),
+    queryClient.query({ ...getAllPeopleQuery({ withHidden: false, withSharedSpaces: true }), staleTime: 0 }),
+    queryClient.query({ ...getExploreDataQuery(), staleTime: 0 }),
   ]);
   const $t = await getFormatter();
 
   return {
-    items,
-    response,
+    memories,
     meta: {
       title: $t('explore'),
     },

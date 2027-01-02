@@ -6,28 +6,31 @@ import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/album/album.model.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
+import 'package:immich_mobile/domain/models/settings_key.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/models/timeline.model.dart';
 import 'package:immich_mobile/domain/models/timeline_temporal_scope.model.dart';
 import 'package:immich_mobile/domain/models/user.model.dart';
-import 'package:immich_mobile/domain/models/settings_key.dart';
 import 'package:immich_mobile/domain/services/remote_album.service.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/domain/services/timeline.service.dart';
 import 'package:immich_mobile/domain/services/user.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
-import 'package:immich_mobile/presentation/pages/drift_remote_album.page.dart';
-import 'package:immich_mobile/presentation/widgets/remote_album/drift_album_option.widget.dart';
+import 'package:immich_mobile/models/server_info/server_version.model.dart';
+import 'package:immich_mobile/presentation/pages/remote_album.page.dart';
+import 'package:immich_mobile/presentation/widgets/remote_album/album_option.widget.dart';
 import 'package:immich_mobile/presentation/widgets/timeline/timeline_grouping_bottom_pill.widget.dart';
 import 'package:immich_mobile/providers/infrastructure/album.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/timeline.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/user.provider.dart' as infra;
+import 'package:immich_mobile/providers/server_info.provider.dart';
 import 'package:immich_mobile/providers/user.provider.dart';
+import 'package:immich_mobile/services/server_info.service.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:mocktail/mocktail.dart';
 // easy_localization initializes shared_preferences internally; tests need the mock initializer.
@@ -35,13 +38,17 @@ import 'package:mocktail/mocktail.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/data/latest.dart';
 
+import '../../riverpod_mocks.dart';
 import '../../test_utils.dart';
+import '../../widget_tester_extensions.dart';
 
 class _MockTimelineFactory extends Mock implements TimelineFactory {}
 
 class _MockRemoteAlbumService extends Mock implements RemoteAlbumService {}
 
 class _MockUserService extends Mock implements UserService {}
+
+class _MockServerInfoService extends Mock implements ServerInfoService {}
 
 class _StubCurrentUserNotifier extends CurrentUserProvider {
   _StubCurrentUserNotifier(super.service, UserDto user) {
@@ -58,6 +65,7 @@ class _NullCurrentUserNotifier extends CurrentUserProvider {
 UserDto _user(String id) => UserDto(id: id, email: '$id@example.com', name: id, profileChangedAt: DateTime(2024));
 
 RemoteAlbum _albumFixture(String ownerId) => RemoteAlbum(
+  isPinned: false,
   id: 'album-1',
   name: 'Test Album',
   ownerId: ownerId,
@@ -80,8 +88,10 @@ TimelineService _service(List<Bucket> buckets) {
   return TimelineService((
     bucketSource: () => Stream.value(buckets),
     assetSource: (offset, count) async {
-      final end = (offset + count).clamp(0, assets.length).toInt();
-      if (offset >= end) return const <BaseAsset>[];
+      final end = (offset + count).clamp(0, assets.length);
+      if (offset >= end) {
+        return const <BaseAsset>[];
+      }
       return assets.sublist(offset, end);
     },
     origin: TimelineOrigin.remoteAlbum,
@@ -102,7 +112,7 @@ void main() {
     registerFallbackValue(const TimelineTemporalScope.none());
     registerFallbackValue(GroupAssetsBy.day);
     db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
-    await StoreService.init(storeRepository: DriftStoreRepository(db), listenUpdates: false);
+    await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
     await SettingsRepository.ensureInitialized(db);
   });
 
@@ -185,12 +195,19 @@ void main() {
                 noCurrentUser ? _NullCurrentUserNotifier(userService) : _StubCurrentUserNotifier(userService, user),
           ),
           timelineUsersProvider.overrideWith((_) => Stream<List<String>>.value([user.id])),
+          // immich-31959 gates editor editing on the server's albumEditorUpdate capability.
+          serverInfoProvider.overrideWith(
+            (ref) => StubServerInfoNotifier(
+              _MockServerInfoService(),
+              version: const ServerVersion(major: 3, minor: 3, patch: 0),
+            ),
+          ),
         ],
         child: EasyLocalization(
           supportedLocales: const [Locale('en')],
-          path: '../i18n',
+          path: '../i18n/gallery/merged',
           fallbackLocale: const Locale('en'),
-          child: MaterialApp(home: RemoteAlbumPage(album: album)),
+          child: MaterialApp(home: withStubRouter(RemoteAlbumPage(album: album))),
         ),
       ),
     );
@@ -208,8 +225,8 @@ void main() {
     return albumService;
   }
 
-  DriftRemoteAlbumOption albumOption(WidgetTester tester) =>
-      tester.widget<DriftRemoteAlbumOption>(find.byType(DriftRemoteAlbumOption));
+  RemoteAlbumOption albumOption(WidgetTester tester) =>
+      tester.widget<RemoteAlbumOption>(find.byType(RemoteAlbumOption));
 
   Future<void> openEditDialog(WidgetTester tester) async {
     albumOption(tester).onEditAlbum!();

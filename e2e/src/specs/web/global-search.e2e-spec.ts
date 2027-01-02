@@ -1,6 +1,6 @@
 import type { LoginResponseDto } from '@immich/sdk';
 import { expect, type Page, test } from '@playwright/test';
-import { utils } from 'src/utils';
+import { utils } from 'src/utils.js';
 
 async function openGlobalSearchDropdown(page: Page) {
   const trigger = page.getByTestId('cmdk-input-trigger');
@@ -14,7 +14,7 @@ async function openGlobalSearchDropdown(page: Page) {
 async function createSearchablePerson(accessToken: string, name: string) {
   const asset = await utils.createAsset(accessToken);
   const person = await utils.createPerson(accessToken, { name });
-  await utils.createFace({ assetId: asset.id, personId: person.id });
+  await utils.createFace({ assetId: asset.id, personGroupId: person.id });
   return person;
 }
 
@@ -309,7 +309,7 @@ test.describe('global search palette', () => {
     await page.goto(`/search?query=${legacyQuery}`);
 
     await expect(page.locator('#search-chips')).toContainText('beach');
-    await expect(page.getByText(/use .?k to search/i)).toBeVisible();
+    await expect(page.getByText(/use (⌘|ctrl\+)k to search/i)).toBeVisible();
     await expect(page.locator('#asset-selection-app-bar input')).toHaveCount(0);
 
     await page.getByRole('button', { name: /open palette/i }).click();
@@ -664,8 +664,8 @@ test.describe('global search palette', () => {
       const baseAsset = await utils.createAsset(admin.accessToken);
       const zoe = await utils.createPerson(admin.accessToken, { name: 'Zoe Scope' });
       const avery = await utils.createPerson(admin.accessToken, { name: 'Avery Scope' });
-      await utils.createFace({ assetId: baseAsset.id, personId: zoe.id });
-      await utils.createFace({ assetId: baseAsset.id, personId: avery.id });
+      await utils.createFace({ assetId: baseAsset.id, personGroupId: zoe.id });
+      await utils.createFace({ assetId: baseAsset.id, personGroupId: avery.id });
 
       // Count getAllPeople dispatches. URL is `/api/people?<query>` — the `?` character
       // in the glob is a glob wildcard for a single char; use `/api/people?*` to match
@@ -707,8 +707,8 @@ test.describe('global search palette', () => {
 
       // Drop the scope prefix → scope becomes 'all', Photos section can render.
       await combobox.fill('alice');
-      // Give the 150ms debounce a beat.
-      await page.waitForTimeout(200);
+      // Give the 300ms debounce a beat.
+      await page.waitForTimeout(400);
 
       // Clear fully → empty palette state (recents/no-query).
       await combobox.fill('');

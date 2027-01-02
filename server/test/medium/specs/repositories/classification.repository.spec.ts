@@ -1,16 +1,17 @@
 import { Kysely } from 'kysely';
-import { AssetVisibility, SourceType } from 'src/enum';
-import { ClassificationRepository } from 'src/repositories/classification.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { TagRepository } from 'src/repositories/tag.repository';
-import { DB } from 'src/schema';
-import { BaseService } from 'src/services/base.service';
-import { upsertTags } from 'src/utils/tag';
-import { newMediumService } from 'test/medium.factory';
-import { getKyselyDB } from 'test/utils';
+import { AssetVisibility, SourceType } from 'src/enum.js';
+import { ClassificationRepository } from 'src/repositories/classification.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { TagRepository } from 'src/repositories/tag.repository.js';
+import { DB } from 'src/schema/index.js';
+import { BaseService } from 'src/services/base.service.js';
+import { upsertTags } from 'src/utils/tag.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const setup = (db?: Kysely<DB>) => {
   const { ctx } = newMediumService(BaseService, {
     database: db || defaultDatabase,
@@ -36,12 +37,6 @@ describe(ClassificationRepository.name, () => {
       const embedding = `[${Array.from({ length: 512 }, () => '0.01').join(',')}]`;
       await ctx.database.insertInto('smart_search').values({ assetId: asset.id, embedding }).execute();
 
-      await ctx.database
-        .updateTable('asset_job_status')
-        .set({ classifiedAt: null })
-        .where('assetId', '=', asset.id)
-        .execute();
-
       const stream = sut.streamUnclassifiedAssets();
       const results: Array<{ id: string; ownerId: string }> = await Array.fromAsync(stream);
 
@@ -64,22 +59,21 @@ describe(ClassificationRepository.name, () => {
       for (const asset of [asset1, asset2]) {
         await ctx.newJobStatus({ assetId: asset.id });
         await ctx.database
-          .updateTable('asset_job_status')
-          .set({ classifiedAt: classifiedDate })
-          .where('assetId', '=', asset.id)
+          .insertInto('asset_job_status_gallery')
+          .values({ assetId: asset.id, classifiedAt: classifiedDate })
           .execute();
       }
 
       await sut.resetClassifiedAt();
 
       const status1 = await ctx.database
-        .selectFrom('asset_job_status')
+        .selectFrom('asset_job_status_gallery')
         .select('classifiedAt')
         .where('assetId', '=', asset1.id)
         .executeTakeFirstOrThrow();
 
       const status2 = await ctx.database
-        .selectFrom('asset_job_status')
+        .selectFrom('asset_job_status_gallery')
         .select('classifiedAt')
         .where('assetId', '=', asset2.id)
         .executeTakeFirstOrThrow();
@@ -96,16 +90,11 @@ describe(ClassificationRepository.name, () => {
       const { asset } = await ctx.newAsset({ ownerId: user.id });
 
       await ctx.newJobStatus({ assetId: asset.id });
-      await ctx.database
-        .updateTable('asset_job_status')
-        .set({ classifiedAt: null })
-        .where('assetId', '=', asset.id)
-        .execute();
 
       await sut.setClassifiedAt(asset.id);
 
       const status = await ctx.database
-        .selectFrom('asset_job_status')
+        .selectFrom('asset_job_status_gallery')
         .select('classifiedAt')
         .where('assetId', '=', asset.id)
         .executeTakeFirstOrThrow();
@@ -120,7 +109,7 @@ describe(ClassificationRepository.name, () => {
       const { user } = await ctx.newUser();
       const { asset } = await ctx.newAsset({ ownerId: user.id });
 
-      await ctx.newAssetFace({ assetId: asset.id, personId: null });
+      await ctx.newAssetFace({ assetId: asset.id, personGroupId: null });
 
       await expect(sut.getFaceSummary(asset.id)).resolves.toEqual({
         hasAssignedFace: false,
@@ -135,7 +124,7 @@ describe(ClassificationRepository.name, () => {
       const { asset } = await ctx.newAsset({ ownerId: user.id });
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Alice', isHidden: false, type: 'person' });
 
-      await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
       await expect(sut.getFaceSummary(asset.id)).resolves.toEqual({
         hasAssignedFace: true,
@@ -150,7 +139,7 @@ describe(ClassificationRepository.name, () => {
       const { asset } = await ctx.newAsset({ ownerId: user.id });
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Alice', isHidden: true, type: 'person' });
 
-      await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
       await expect(sut.getFaceSummary(asset.id)).resolves.toEqual({
         hasAssignedFace: true,
@@ -170,7 +159,7 @@ describe(ClassificationRepository.name, () => {
         type: 'person',
       });
 
-      await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
       await expect(sut.getFaceSummary(asset.id)).resolves.toEqual({
         hasAssignedFace: true,
@@ -186,9 +175,13 @@ describe(ClassificationRepository.name, () => {
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Alice', type: 'person' });
       const { person: pet } = await ctx.newPerson({ ownerId: user.id, name: 'Spot', type: 'pet', species: 'dog' });
 
-      await ctx.newAssetFace({ assetId: asset.id, personId: person.id, isVisible: false });
-      await ctx.newAssetFace({ assetId: asset.id, personId: person.id, deletedAt: new Date() });
-      await ctx.newAssetFace({ assetId: asset.id, personId: pet.id, sourceType: SourceType.MachineLearning });
+      await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId, isVisible: false });
+      await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId, deletedAt: new Date() });
+      await ctx.newAssetFace({
+        assetId: asset.id,
+        personGroupId: pet.personGroupId,
+        sourceType: SourceType.MachineLearning,
+      });
 
       await expect(sut.getFaceSummary(asset.id)).resolves.toEqual({
         hasAssignedFace: false,

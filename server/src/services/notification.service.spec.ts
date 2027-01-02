@@ -1,21 +1,23 @@
-import { defaults, SystemConfig } from 'src/config';
-import { SystemConfigDto } from 'src/dtos/system-config.dto';
-import { AssetFileType, JobName, JobStatus, UserMetadataKey } from 'src/enum';
-import { NotificationService } from 'src/services/notification.service';
-import { AlbumFactory } from 'test/factories/album.factory';
-import { AssetFileFactory } from 'test/factories/asset-file.factory';
-import { AssetFactory } from 'test/factories/asset.factory';
-import { UserFactory } from 'test/factories/user.factory';
-import { notificationStub } from 'test/fixtures/notification.stub';
-import { userStub } from 'test/fixtures/user.stub';
-import { getForAlbum } from 'test/mappers';
-import { newUuid } from 'test/small.factory';
-import { newTestService, ServiceMocks } from 'test/utils';
+import { AdminConfigDto, SystemConfig, defaults } from 'src/dtos/config.dto.js';
+import { AssetFileType, JobName, JobStatus, UserMetadataKey } from 'src/enum.js';
+import { Resource } from 'src/resource-paths.js';
+import { NotificationService } from 'src/services/notification.service.js';
+import { AlbumFactory } from 'test/factories/album.factory.js';
+import { AssetFileFactory } from 'test/factories/asset-file.factory.js';
+import { AssetFactory } from 'test/factories/asset.factory.js';
+import { AuthFactory } from 'test/factories/auth.factory.js';
+import { UserFactory } from 'test/factories/user.factory.js';
+import { notificationStub } from 'test/fixtures/notification.stub.js';
+import { userStub } from 'test/fixtures/user.stub.js';
+import { getForAlbum } from 'test/mappers.js';
+import { newUuid } from 'test/small.factory.js';
+import { ServiceMocks, expectResourceEvents, newTestService } from 'test/utils.js';
 
 const configs = {
   smtpDisabled: Object.freeze<SystemConfig>({
     ...defaults,
     notifications: {
+      ...defaults.notifications,
       smtp: {
         ...defaults.notifications.smtp,
         enabled: false,
@@ -25,6 +27,7 @@ const configs = {
   smtpEnabled: Object.freeze<SystemConfig>({
     ...defaults,
     notifications: {
+      ...defaults.notifications,
       smtp: {
         ...defaults.notifications.smtp,
         enabled: true,
@@ -34,6 +37,7 @@ const configs = {
   smtpTransport: Object.freeze<SystemConfig>({
     ...defaults,
     notifications: {
+      ...defaults.notifications,
       smtp: {
         ...defaults.notifications.smtp,
         enabled: true,
@@ -48,6 +52,30 @@ const configs = {
       },
     },
   }),
+  appriseEnabled: Object.freeze<SystemConfig>({
+    ...defaults,
+    notifications: {
+      ...defaults.notifications,
+      apprise: { ...defaults.notifications.apprise, enabled: true, url: 'http://apprise:8000', configId: 'immich' },
+    },
+  }),
+};
+
+const appriseConfig = (apprise: Partial<SystemConfig['notifications']['apprise']> = {}) => ({
+  notifications: { apprise: { enabled: true, url: 'http://apprise:8000', configId: 'immich', ...apprise } },
+});
+
+const withPreferences = (value: object) => ({
+  ...userStub.user1,
+  metadata: [{ key: UserMetadataKey.Preferences, value }],
+});
+// Routes every stored path to a fake backend that stages it at /tmp/a.jpg, as S3 would.
+const stageS3 = async () => {
+  const cleanup = vi.fn().mockResolvedValue(void 0);
+  const backend = { downloadToTemp: vi.fn().mockResolvedValue({ tempPath: '/tmp/a.jpg', cleanup }) };
+  const { StorageService } = await import('src/services/storage.service.js');
+  vi.spyOn(StorageService, 'backendFor').mockReturnValue(backend as any);
+  return { backend, cleanup };
 };
 
 describe(NotificationService.name, () => {
@@ -62,12 +90,84 @@ describe(NotificationService.name, () => {
     expect(sut).toBeDefined();
   });
 
+  describe('updateAll', () => {
+    it('should tell only the notification owner', async () => {
+      const auth = AuthFactory.create();
+      const ids = [newUuid(), newUuid()];
+      mocks.access.notification.checkOwnerAccess.mockResolvedValue(new Set(ids));
+      mocks.notification.updateAll.mockResolvedValue();
+
+      await sut.updateAll(auth, { ids, readAt: new Date() });
+
+      expectResourceEvents(mocks, { userIds: [auth.user.id], changed: [Resource.notifications()] });
+    });
+  });
+
+  describe('deleteAll', () => {
+    it('should tell only the notification owner', async () => {
+      const auth = AuthFactory.create();
+      const ids = [newUuid(), newUuid()];
+      mocks.access.notification.checkOwnerAccess.mockResolvedValue(new Set(ids));
+      mocks.notification.deleteAll.mockResolvedValue();
+
+      await sut.deleteAll(auth, { ids });
+
+      expectResourceEvents(mocks, { userIds: [auth.user.id], deleted: ids.map((id) => Resource.notification({ id })) });
+    });
+  });
+
+  describe('update', () => {
+    it('should tell only the notification owner', async () => {
+      const auth = AuthFactory.create();
+      const id = newUuid();
+      mocks.access.notification.checkOwnerAccess.mockResolvedValue(new Set([id]));
+      mocks.notification.update.mockResolvedValue({ ...notificationStub.albumEvent, id });
+
+      await sut.update(auth, id, { readAt: new Date() });
+
+      expectResourceEvents(mocks, { userIds: [auth.user.id], changed: [Resource.notification({ id })] });
+    });
+  });
+
+  describe('delete', () => {
+    it('should tell only the notification owner', async () => {
+      const auth = AuthFactory.create();
+      const id = newUuid();
+      mocks.access.notification.checkOwnerAccess.mockResolvedValue(new Set([id]));
+      mocks.notification.delete.mockResolvedValue();
+
+      await sut.delete(auth, id);
+      expectResourceEvents(mocks, { userIds: [auth.user.id], deleted: [Resource.notification({ id })] });
+    });
+  });
+
   describe('onConfigUpdate', () => {
     it('should emit client and server events', () => {
       const update = { oldConfig: defaults, newConfig: defaults };
       expect(sut.onConfigUpdate(update)).toBeUndefined();
       expect(mocks.websocket.clientBroadcast).toHaveBeenCalledWith('on_config_update');
       expect(mocks.websocket.serverSend).toHaveBeenCalledWith('ConfigUpdate', update);
+    });
+  });
+
+  describe('onLibraryCreate', () => {
+    it('should relay the event to other servers', () => {
+      sut.onLibraryCreate();
+      expect(mocks.websocket.serverSend).toHaveBeenCalledWith('LibraryCreate');
+    });
+  });
+
+  describe('onLibraryUpdate', () => {
+    it('should relay the event to other servers', () => {
+      sut.onLibraryUpdate();
+      expect(mocks.websocket.serverSend).toHaveBeenCalledWith('LibraryUpdate');
+    });
+  });
+
+  describe('onLibraryDelete', () => {
+    it('should relay the event to other servers', () => {
+      sut.onLibraryDelete();
+      expect(mocks.websocket.serverSend).toHaveBeenCalledWith('LibraryDelete');
     });
   });
 
@@ -100,7 +200,7 @@ describe(NotificationService.name, () => {
 
     it('skips smtp validation with DTO when there are no changes', async () => {
       const oldConfig = { ...configs.smtpEnabled };
-      const newConfig = configs.smtpEnabled as SystemConfigDto;
+      const newConfig = configs.smtpEnabled as AdminConfigDto;
 
       await expect(sut.onConfigValidate({ oldConfig, newConfig })).resolves.not.toThrow();
       expect(mocks.email.verifySmtp).not.toHaveBeenCalled();
@@ -118,8 +218,40 @@ describe(NotificationService.name, () => {
       const oldConfig = configs.smtpDisabled;
       const newConfig = configs.smtpEnabled;
 
-      mocks.email.verifySmtp.mockRejectedValue(new Error('Failed validating smtp'));
-      await expect(sut.onConfigValidate({ oldConfig, newConfig })).rejects.toBeInstanceOf(Error);
+      mocks.email.verifySmtp.mockRejectedValue(new Error('getaddrinfo ENOTFOUND smtp.example.com'));
+      await expect(sut.onConfigValidate({ oldConfig, newConfig })).rejects.toThrow(
+        'Invalid SMTP configuration: getaddrinfo ENOTFOUND smtp.example.com',
+      );
+    });
+
+    it('verifies the apprise config when it is enabled', async () => {
+      const newConfig = configs.appriseEnabled;
+      mocks.apprise.verify.mockResolvedValue();
+
+      await expect(sut.onConfigValidate({ oldConfig: defaults, newConfig })).resolves.not.toThrow();
+      expect(mocks.apprise.verify).toHaveBeenCalledWith(newConfig.notifications.apprise);
+    });
+
+    it('skips apprise verification when nothing changed', async () => {
+      const config = configs.appriseEnabled;
+
+      await expect(sut.onConfigValidate({ oldConfig: config, newConfig: { ...config } })).resolves.not.toThrow();
+      expect(mocks.apprise.verify).not.toHaveBeenCalled();
+    });
+
+    it('skips apprise verification when apprise is disabled', async () => {
+      await expect(
+        sut.onConfigValidate({ oldConfig: configs.appriseEnabled, newConfig: defaults }),
+      ).resolves.not.toThrow();
+      expect(mocks.apprise.verify).not.toHaveBeenCalled();
+    });
+
+    it('rejects an apprise config that fails verification', async () => {
+      mocks.apprise.verify.mockRejectedValue(new Error('Authentication failed'));
+
+      await expect(sut.onConfigValidate({ oldConfig: defaults, newConfig: configs.appriseEnabled })).rejects.toThrow(
+        'Apprise check failed: Authentication failed',
+      );
     });
   });
 
@@ -450,6 +582,185 @@ describe(NotificationService.name, () => {
     });
   });
 
+  describe('apprise album notifications', () => {
+    beforeEach(() => {
+      mocks.album.getById.mockResolvedValue(getForAlbum(AlbumFactory.create()));
+      mocks.notification.create.mockResolvedValue(notificationStub.albumEvent);
+      mocks.email.renderEmail.mockResolvedValue({ html: '', text: '' });
+    });
+
+    it('queues an invite without the URLs in the job data', async () => {
+      mocks.user.get.mockResolvedValue(
+        withPreferences({ appriseNotifications: { enabled: true, urls: ['json://alice'] } }),
+      );
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+
+      await sut.handleAlbumInvite({ id: '', recipientId: '', senderName: 'foo' });
+
+      expect(mocks.job.queue).toHaveBeenCalledWith({
+        name: JobName.SendApprise,
+        data: {
+          recipientId: userStub.user1.id,
+          title: 'Shared Album Invitation',
+          body: expect.stringContaining('foo shared an album'),
+        },
+      });
+    });
+
+    it('queues an update for the recipient', async () => {
+      mocks.user.get.mockResolvedValue(
+        withPreferences({ appriseNotifications: { enabled: true, urls: ['json://alice'] } }),
+      );
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+      mocks.assetJob.getAlbumThumbnailFiles.mockResolvedValue([]);
+
+      await sut.handleAlbumUpdate({ id: '', recipientId: '' });
+
+      expect(mocks.job.queue).toHaveBeenCalledWith({
+        name: JobName.SendApprise,
+        data: expect.objectContaining({ recipientId: userStub.user1.id, title: 'Shared Album Update' }),
+      });
+    });
+
+    it('does not queue apprise when the user has no URLs', async () => {
+      mocks.user.get.mockResolvedValue(withPreferences({ appriseNotifications: { enabled: true } }));
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+
+      await sut.handleAlbumInvite({ id: '', recipientId: '', senderName: 'foo' });
+
+      expect(mocks.job.queue).not.toHaveBeenCalledWith(expect.objectContaining({ name: JobName.SendApprise }));
+    });
+
+    it('does not queue apprise until the user turns it on', async () => {
+      mocks.user.get.mockResolvedValue(withPreferences({ appriseNotifications: { urls: ['json://alice'] } }));
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+
+      await sut.handleAlbumInvite({ id: '', recipientId: '', senderName: 'foo' });
+
+      expect(mocks.job.queue).not.toHaveBeenCalledWith(expect.objectContaining({ name: JobName.SendApprise }));
+    });
+
+    it('still queues apprise when email notifications are off', async () => {
+      mocks.user.get.mockResolvedValue(
+        withPreferences({
+          emailNotifications: { enabled: false },
+          appriseNotifications: { enabled: true, urls: ['json://alice'] },
+        }),
+      );
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+
+      await expect(sut.handleAlbumInvite({ id: '', recipientId: '', senderName: 'foo' })).resolves.toBe(
+        JobStatus.Skipped,
+      );
+      expect(mocks.job.queue).toHaveBeenCalledWith(expect.objectContaining({ name: JobName.SendApprise }));
+      expect(mocks.job.queue).not.toHaveBeenCalledWith(expect.objectContaining({ name: JobName.SendMail }));
+    });
+
+    it('does not queue apprise when the user turned it off', async () => {
+      mocks.user.get.mockResolvedValue(
+        withPreferences({ appriseNotifications: { enabled: true, urls: ['json://alice'], albumInvite: false } }),
+      );
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+
+      await sut.handleAlbumInvite({ id: '', recipientId: '', senderName: 'foo' });
+
+      expect(mocks.job.queue).not.toHaveBeenCalledWith(expect.objectContaining({ name: JobName.SendApprise }));
+      expect(mocks.job.queue).toHaveBeenCalledWith(expect.objectContaining({ name: JobName.SendMail }));
+    });
+
+    it('does not queue apprise when it is disabled', async () => {
+      mocks.user.get.mockResolvedValue(
+        withPreferences({ appriseNotifications: { enabled: true, urls: ['json://alice'] } }),
+      );
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig({ enabled: false }));
+
+      await sut.handleAlbumInvite({ id: '', recipientId: '', senderName: 'foo' });
+
+      expect(mocks.job.queue).not.toHaveBeenCalledWith(expect.objectContaining({ name: JobName.SendApprise }));
+      expect(mocks.job.queue).toHaveBeenCalledWith(expect.objectContaining({ name: JobName.SendMail }));
+    });
+
+    it('queues a notification for a user who chose a tag', async () => {
+      mocks.user.get.mockResolvedValue(
+        withPreferences({ appriseNotifications: { enabled: true, useServerConfig: true, tag: 'family' } }),
+      );
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+
+      await sut.handleAlbumInvite({ id: '', recipientId: '', senderName: 'foo' });
+
+      expect(mocks.job.queue).toHaveBeenCalledWith({
+        name: JobName.SendApprise,
+        data: {
+          recipientId: userStub.user1.id,
+          title: 'Shared Album Invitation',
+          body: expect.stringContaining('foo shared an album'),
+        },
+      });
+    });
+
+    it('does not queue apprise when no tag is chosen', async () => {
+      mocks.user.get.mockResolvedValue(
+        withPreferences({ appriseNotifications: { enabled: true, urls: ['json://alice'], useServerConfig: true } }),
+      );
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+
+      await sut.handleAlbumInvite({ id: '', recipientId: '', senderName: 'foo' });
+
+      expect(mocks.job.queue).not.toHaveBeenCalledWith(expect.objectContaining({ name: JobName.SendApprise }));
+    });
+
+    it("queues for the user's URLs when the administrator has no config ID set", async () => {
+      mocks.user.get.mockResolvedValue(
+        withPreferences({
+          appriseNotifications: { enabled: true, urls: ['json://alice'], useServerConfig: true, tag: 'family' },
+        }),
+      );
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig({ configId: '' }));
+
+      await sut.handleAlbumInvite({ id: '', recipientId: '', senderName: 'foo' });
+
+      expect(mocks.job.queue).toHaveBeenCalledWith(expect.objectContaining({ name: JobName.SendApprise }));
+    });
+
+    it('does not queue apprise for a tag when the administrator has no config ID set', async () => {
+      mocks.user.get.mockResolvedValue(
+        withPreferences({ appriseNotifications: { enabled: true, useServerConfig: true, tag: 'family' } }),
+      );
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig({ configId: '' }));
+
+      await sut.handleAlbumInvite({ id: '', recipientId: '', senderName: 'foo' });
+
+      expect(mocks.job.queue).not.toHaveBeenCalledWith(expect.objectContaining({ name: JobName.SendApprise }));
+    });
+  });
+
+  describe('getAppriseTags', () => {
+    it('lists the tags in the server configuration', async () => {
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+      mocks.apprise.getTags.mockResolvedValue(['family', 'me']);
+
+      await expect(sut.getAppriseTags()).resolves.toEqual({ enabled: true, tags: ['family', 'me'] });
+      expect(mocks.apprise.getTags).toHaveBeenCalledWith(expect.objectContaining({ configId: 'immich' }));
+    });
+
+    it.each([
+      ['apprise is disabled', { enabled: false }],
+      ['no config ID is set', { configId: '' }],
+    ])('is not available when %s', async (_, apprise) => {
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig(apprise));
+
+      await expect(sut.getAppriseTags()).resolves.toEqual({ enabled: false, tags: [] });
+      expect(mocks.apprise.getTags).not.toHaveBeenCalled();
+    });
+
+    it('lists no tags when the configuration is locked', async () => {
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+      mocks.apprise.getTags.mockRejectedValue(new Error('Access denied'));
+
+      await expect(sut.getAppriseTags()).resolves.toEqual({ enabled: true, tags: [] });
+    });
+  });
+
   describe('handleAlbumUpdate', () => {
     it('should skip if album could not be found', async () => {
       await expect(sut.handleAlbumUpdate({ id: '', recipientId: '1' })).resolves.toBe(JobStatus.Skipped);
@@ -566,6 +877,54 @@ describe(NotificationService.name, () => {
 
       await expect(sut.handleSendEmail({ html: '', subject: '', text: '', to: '' })).resolves.toBe(JobStatus.Success);
       expect(mocks.email.sendEmail).toHaveBeenCalledWith(expect.objectContaining({ replyTo: 'demo@immich.app' }));
+    });
+
+    describe('image attachments', () => {
+      const email = { html: '', subject: '', text: '', to: '' };
+      const s3Attachment = { filename: 'album-thumbnail.jpg', path: 'thumbs/a.jpg', cid: 'album-thumbnail' };
+
+      beforeEach(() => {
+        mocks.systemMetadata.get.mockResolvedValue({
+          notifications: { smtp: { enabled: true, from: 'test@immich.app' } },
+        });
+      });
+
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      it('hands a disk attachment to the mailer by its own path', async () => {
+        mocks.email.sendEmail.mockResolvedValue({ messageId: '', response: '' });
+        const attachment = { filename: 'album-thumbnail.jpg', path: '/data/thumbs/a.jpg', cid: 'album-thumbnail' };
+
+        await sut.handleSendEmail({ ...email, imageAttachments: [attachment] });
+
+        expect(mocks.email.sendEmail).toHaveBeenCalledWith(expect.objectContaining({ imageAttachments: [attachment] }));
+      });
+
+      it('stages an S3 attachment locally and removes it once the mail is sent', async () => {
+        const { backend, cleanup } = await stageS3();
+        mocks.email.sendEmail.mockImplementation(() => {
+          expect(cleanup).not.toHaveBeenCalled();
+          return Promise.resolve({ messageId: '', response: '' });
+        });
+
+        await sut.handleSendEmail({ ...email, imageAttachments: [s3Attachment] });
+
+        expect(backend.downloadToTemp).toHaveBeenCalledWith('thumbs/a.jpg');
+        expect(mocks.email.sendEmail).toHaveBeenCalledWith(
+          expect.objectContaining({ imageAttachments: [{ ...s3Attachment, path: '/tmp/a.jpg' }] }),
+        );
+        expect(cleanup).toHaveBeenCalledOnce();
+      });
+
+      it('removes a staged S3 attachment when sending fails', async () => {
+        const { cleanup } = await stageS3();
+        mocks.email.sendEmail.mockRejectedValue(new Error('smtp down'));
+
+        await expect(sut.handleSendEmail({ ...email, imageAttachments: [s3Attachment] })).rejects.toThrow('smtp down');
+        expect(cleanup).toHaveBeenCalledOnce();
+      });
     });
   });
 
@@ -739,13 +1098,17 @@ describe(NotificationService.name, () => {
     });
 
     it('should send on_asset_update event when source is sidecar-write', async () => {
-      const asset = AssetFactory.from().exif().build();
+      const asset = AssetFactory.from({ isFavorite: true }).exif().build();
       mocks.asset.getByIdsWithAllRelationsButStacks.mockResolvedValue([asset as any]);
 
       await sut.onAssetMetadataExtracted({ assetId: asset.id, userId: 'user-id', source: 'sidecar-write' });
 
-      expect(mocks.asset.getByIdsWithAllRelationsButStacks).toHaveBeenCalledWith([asset.id]);
-      expect(mocks.websocket.clientSend).toHaveBeenCalledWith('on_asset_update', 'user-id', expect.anything());
+      expect(mocks.asset.getByIdsWithAllRelationsButStacks).toHaveBeenCalledWith([asset.id], 'user-id');
+      expect(mocks.websocket.clientSend).toHaveBeenCalledWith(
+        'on_asset_update',
+        'user-id',
+        expect.objectContaining({ isFavorite: true }),
+      );
     });
 
     it('should not send event when asset is not found for sidecar-write', async () => {
@@ -753,7 +1116,7 @@ describe(NotificationService.name, () => {
 
       await sut.onAssetMetadataExtracted({ assetId: 'missing-id', userId: 'user-id', source: 'sidecar-write' });
 
-      expect(mocks.asset.getByIdsWithAllRelationsButStacks).toHaveBeenCalledWith(['missing-id']);
+      expect(mocks.asset.getByIdsWithAllRelationsButStacks).toHaveBeenCalledWith(['missing-id'], 'user-id');
       expect(mocks.websocket.clientSend).not.toHaveBeenCalled();
     });
   });
@@ -858,6 +1221,103 @@ describe(NotificationService.name, () => {
           imageAttachments: [{ filename: 'album-thumbnail.jpg', path: editedFile.path, cid: 'album-thumbnail' }],
         }),
       });
+    });
+  });
+
+  describe('handleSendApprise', () => {
+    const job = { recipientId: userStub.user1.id, title: 'title', body: 'body' };
+
+    beforeEach(() => {
+      mocks.user.get.mockResolvedValue(
+        withPreferences({ appriseNotifications: { enabled: true, urls: ['json://alice'] } }),
+      );
+    });
+
+    it('skips when apprise is disabled', async () => {
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig({ enabled: false }));
+
+      await expect(sut.handleSendApprise(job)).resolves.toBe(JobStatus.Skipped);
+      expect(mocks.apprise.notify).not.toHaveBeenCalled();
+    });
+
+    it('skips when the URL is missing', async () => {
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig({ url: '' }));
+
+      await expect(sut.handleSendApprise(job)).resolves.toBe(JobStatus.Skipped);
+      expect(mocks.apprise.notify).not.toHaveBeenCalled();
+    });
+
+    it("sends to the user's URLs", async () => {
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+      mocks.apprise.notify.mockResolvedValue();
+
+      await expect(sut.handleSendApprise(job)).resolves.toBe(JobStatus.Success);
+      expect(mocks.user.get).toHaveBeenCalledWith(userStub.user1.id, { withDeleted: false });
+      expect(mocks.apprise.notify).toHaveBeenCalledWith(expect.objectContaining({ url: 'http://apprise:8000' }), {
+        title: 'title',
+        body: 'body',
+        urls: ['json://alice'],
+      });
+    });
+
+    it('passes errors on to the job queue', async () => {
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+      mocks.apprise.notify.mockRejectedValue(new Error('boom'));
+
+      await expect(sut.handleSendApprise(job)).rejects.toThrow('boom');
+    });
+
+    it("sends only to the user's tag through the server configuration", async () => {
+      mocks.user.get.mockResolvedValue(
+        withPreferences({
+          appriseNotifications: { enabled: true, urls: ['json://alice'], useServerConfig: true, tag: 'family' },
+        }),
+      );
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+      mocks.apprise.notifyTag.mockResolvedValue();
+
+      await expect(sut.handleSendApprise(job)).resolves.toBe(JobStatus.Success);
+      expect(mocks.apprise.notifyTag).toHaveBeenCalledWith(expect.objectContaining({ configId: 'immich' }), {
+        title: 'title',
+        body: 'body',
+        tag: 'family',
+      });
+      expect(mocks.apprise.notify).not.toHaveBeenCalled();
+    });
+
+    it("falls back to the user's URLs when the config ID was removed", async () => {
+      mocks.user.get.mockResolvedValue(
+        withPreferences({
+          appriseNotifications: { enabled: true, urls: ['json://alice'], useServerConfig: true, tag: 'family' },
+        }),
+      );
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig({ configId: '' }));
+      mocks.apprise.notify.mockResolvedValue();
+
+      await expect(sut.handleSendApprise(job)).resolves.toBe(JobStatus.Success);
+      expect(mocks.apprise.notify).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ urls: ['json://alice'] }),
+      );
+      expect(mocks.apprise.notifyTag).not.toHaveBeenCalled();
+    });
+
+    it('skips when the user no longer exists', async () => {
+      mocks.user.get.mockResolvedValue(void 0);
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+
+      await expect(sut.handleSendApprise(job)).resolves.toBe(JobStatus.Skipped);
+      expect(mocks.apprise.notify).not.toHaveBeenCalled();
+    });
+
+    it('skips when the user turned apprise off before it was sent', async () => {
+      mocks.user.get.mockResolvedValue(
+        withPreferences({ appriseNotifications: { enabled: false, urls: ['json://alice'] } }),
+      );
+      mocks.systemMetadata.get.mockResolvedValue(appriseConfig());
+
+      await expect(sut.handleSendApprise(job)).resolves.toBe(JobStatus.Skipped);
+      expect(mocks.apprise.notify).not.toHaveBeenCalled();
     });
   });
 });

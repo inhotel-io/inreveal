@@ -1,14 +1,14 @@
 import { BadRequestException } from '@nestjs/common';
 import { Readable } from 'node:stream';
-import { DownloadResponseDto } from 'src/dtos/download.dto';
-import { AssetType } from 'src/enum';
-import { DownloadService } from 'src/services/download.service';
-import { StorageService } from 'src/services/storage.service';
-import { AssetFactory } from 'test/factories/asset.factory';
-import { authStub } from 'test/fixtures/auth.stub';
-import { newUuid } from 'test/small.factory';
-import { makeStream, newTestService, ServiceMocks } from 'test/utils';
 import { vitest } from 'vitest';
+import { DownloadResponseDto } from 'src/dtos/download.dto.js';
+import { AssetType, SharedSpaceRole } from 'src/enum.js';
+import { DownloadService } from 'src/services/download.service.js';
+import { StorageService } from 'src/services/storage.service.js';
+import { AssetFactory } from 'test/factories/asset.factory.js';
+import { authStub } from 'test/fixtures/auth.stub.js';
+import { newUuid } from 'test/small.factory.js';
+import { ServiceMocks, makeStream, newTestService } from 'test/utils.js';
 
 const downloadResponse: DownloadResponseDto = {
   totalSize: 105_000,
@@ -19,6 +19,17 @@ const downloadResponse: DownloadResponseDto = {
     },
   ],
 };
+
+const albumStream = () =>
+  makeStream([
+    { id: 'asset-1', livePhotoVideoId: null, size: 100_000 },
+    { id: 'asset-2', livePhotoVideoId: null, size: 5000 },
+  ]);
+
+const albumLinkAuth = (spaceId: string | null) => ({
+  user: authStub.admin.user,
+  sharedLink: { ...authStub.adminSharedLink.sharedLink, albumId: 'album-1', spaceId },
+});
 
 describe(DownloadService.name, () => {
   let sut: DownloadService;
@@ -53,6 +64,51 @@ describe(DownloadService.name, () => {
 
       expect(archiveMock.addFile).toHaveBeenCalledTimes(1);
       expect(archiveMock.addFile).toHaveBeenNthCalledWith(1, asset.originalPath, asset.originalFileName);
+    });
+
+    it('should return the original file when the unedited version is requested', async () => {
+      const archiveMock = {
+        addFile: vitest.fn(),
+        finalize: vitest.fn(),
+        stream: new Readable(),
+      };
+      const asset = AssetFactory.create();
+
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
+      mocks.asset.getForOriginals.mockResolvedValue([asset]);
+      mocks.storage.createZipStream.mockReturnValue(archiveMock);
+
+      await expect(sut.downloadArchive(authStub.admin, { assetIds: [asset.id], edited: false })).resolves.toMatchObject(
+        {
+          stream: archiveMock.stream,
+        },
+      );
+
+      expect(mocks.asset.getForOriginals).toHaveBeenCalledWith([asset.id], false);
+      expect(archiveMock.addFile).toHaveBeenCalledWith(asset.originalPath, asset.originalFileName);
+    });
+
+    it('should not return the unedited version when requested using a shared link', async () => {
+      const archiveMock = {
+        addFile: vitest.fn(),
+        finalize: vitest.fn(),
+        stream: new Readable(),
+      };
+      const asset = AssetFactory.create({ originalFileName: 'foo.heic' });
+      const editedPath = '/data/edited.jpg';
+
+      mocks.access.asset.checkSharedLinkAccess.mockResolvedValue(new Set([asset.id]));
+      mocks.asset.getForOriginals.mockResolvedValue([{ ...asset, editedPath }]);
+      mocks.storage.createZipStream.mockReturnValue(archiveMock);
+
+      await expect(
+        sut.downloadArchive(authStub.adminSharedLink, { assetIds: [asset.id], edited: false }),
+      ).resolves.toMatchObject({
+        stream: archiveMock.stream,
+      });
+
+      expect(mocks.asset.getForOriginals).toHaveBeenCalledWith([asset.id], true);
+      expect(archiveMock.addFile).toHaveBeenCalledWith(editedPath, 'foo.jpg');
     });
 
     it('should log a warning if the original path could not be resolved', async () => {
@@ -103,6 +159,40 @@ describe(DownloadService.name, () => {
       expect(archiveMock.addFile).toHaveBeenNthCalledWith(2, asset2.originalPath, asset2.originalFileName);
     });
 
+    it('should name files after the library path when the storage template is enabled', async () => {
+      const archiveMock = {
+        addFile: vitest.fn(),
+        finalize: vitest.fn(),
+        stream: new Readable(),
+      };
+      const asset = AssetFactory.create({
+        originalPath: '/data/library/admin/2024/IMG_1234.jpg',
+        originalFileName: 'upload.jpg',
+      });
+      const editedAsset = AssetFactory.create({
+        originalPath: '/data/library/admin/2024/IMG_5678.heic',
+        originalFileName: 'upload.heic',
+      });
+
+      mocks.systemMetadata.get.mockResolvedValue({ storageTemplate: { enabled: true } });
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id, editedAsset.id]));
+      mocks.asset.getForOriginals.mockResolvedValue([
+        asset,
+        { ...editedAsset, editedPath: '/data/thumbs/admin/ab/cd/asset-2_fullsize_edited.jpeg' },
+      ]);
+      mocks.storage.createZipStream.mockReturnValue(archiveMock);
+
+      await sut.downloadArchive(authStub.admin, { assetIds: [asset.id, editedAsset.id] });
+
+      expect(archiveMock.addFile).toHaveBeenCalledTimes(2);
+      expect(archiveMock.addFile).toHaveBeenNthCalledWith(1, '/data/library/admin/2024/IMG_1234.jpg', 'IMG_1234.jpg');
+      expect(archiveMock.addFile).toHaveBeenNthCalledWith(
+        2,
+        '/data/thumbs/admin/ab/cd/asset-2_fullsize_edited.jpeg',
+        'IMG_5678.jpeg',
+      );
+    });
+
     it('should handle duplicate file names', async () => {
       const archiveMock = {
         addFile: vitest.fn(),
@@ -148,13 +238,13 @@ describe(DownloadService.name, () => {
     });
 
     it.each([
-      { input: '../../../../tmp/pwn.jpg', expected: '........tmppwn.jpg' },
+      { input: '../../../../tmp/pwn.jpg', expected: 'pwn.jpg' },
       { input: String.raw`C:\temp\abs3.jpg`, expected: 'Ctempabs3.jpg' },
-      { input: 'a/../../b.jpg', expected: 'a....b.jpg' },
+      { input: 'a/../../b.jpg', expected: 'b.jpg' },
       { input: String.raw`..\..\win1.jpg`, expected: '....win1.jpg' },
-      { input: '/etc/passwd', expected: 'etcpasswd' },
-      { input: '..', expected: 'unnamed' },
-      { input: '', expected: 'unnamed' },
+      { input: '/etc/passwd', expected: 'passwd.jpg' },
+      { input: '..', expected: 'unnamed.jpg' },
+      { input: '', expected: 'unnamed.jpg' },
     ])('should sanitize unsafe originalFileName "$input" to "$expected"', async ({ input, expected }) => {
       const archiveMock = {
         addFile: vitest.fn(),
@@ -198,8 +288,8 @@ describe(DownloadService.name, () => {
       });
 
       expect(archiveMock.addFile).toHaveBeenCalledTimes(2);
-      expect(archiveMock.addFile).toHaveBeenNthCalledWith(1, '/data/library/a.jpg', '......tmppwn.jpg');
-      expect(archiveMock.addFile).toHaveBeenNthCalledWith(2, '/data/library/b.jpg', '......tmppwn+1.jpg');
+      expect(archiveMock.addFile).toHaveBeenNthCalledWith(1, '/data/library/a.jpg', 'pwn.jpg');
+      expect(archiveMock.addFile).toHaveBeenNthCalledWith(2, '/data/library/b.jpg', 'pwn+1.jpg');
     });
 
     it('should resolve symlinks', async () => {
@@ -321,7 +411,7 @@ describe(DownloadService.name, () => {
       mocks.storage.createZipStream.mockReturnValue(archiveMock);
 
       const mockBackend = { get: vitest.fn() };
-      vitest.spyOn(StorageService, 'resolveBackendForKey').mockReturnValue(mockBackend as any);
+      vitest.spyOn(StorageService, 'backendFor').mockReturnValue(mockBackend as any);
 
       await sut.downloadArchive(authStub.admin, { assetIds: [s3Asset.id] });
 
@@ -357,7 +447,7 @@ describe(DownloadService.name, () => {
       mocks.storage.createZipStream.mockReturnValue(archiveMock);
 
       const mockBackend = { get: vitest.fn() };
-      vitest.spyOn(StorageService, 'resolveBackendForKey').mockReturnValue(mockBackend as any);
+      vitest.spyOn(StorageService, 'backendFor').mockReturnValue(mockBackend as any);
 
       const { abort } = await sut.downloadArchive(authStub.admin, {
         assetIds: [s3Asset1.id, s3Asset2.id],
@@ -389,7 +479,7 @@ describe(DownloadService.name, () => {
       mocks.storage.createZipStream.mockReturnValue(archiveMock);
 
       const mockBackend = { get: vitest.fn() };
-      vitest.spyOn(StorageService, 'resolveBackendForKey').mockReturnValue(mockBackend as any);
+      vitest.spyOn(StorageService, 'backendFor').mockReturnValue(mockBackend as any);
 
       const { abort } = await sut.downloadArchive(authStub.admin, { assetIds: [s3Asset.id] });
 
@@ -443,7 +533,7 @@ describe(DownloadService.name, () => {
       mocks.storage.realpath.mockResolvedValue('/data/library/disk.jpg');
 
       const mockBackend = { get: vitest.fn() };
-      vitest.spyOn(StorageService, 'resolveBackendForKey').mockReturnValue(mockBackend as any);
+      vitest.spyOn(StorageService, 'backendFor').mockReturnValue(mockBackend as any);
 
       await sut.downloadArchive(authStub.admin, { assetIds: [diskAsset.id, s3Asset.id] });
 
@@ -482,7 +572,7 @@ describe(DownloadService.name, () => {
 
       const fetchError = new Error('S3 connection refused');
       const mockBackend = { get: vitest.fn().mockRejectedValue(fetchError) };
-      vitest.spyOn(StorageService, 'resolveBackendForKey').mockReturnValue(mockBackend as any);
+      vitest.spyOn(StorageService, 'backendFor').mockReturnValue(mockBackend as any);
 
       await sut.downloadArchive(authStub.admin, { assetIds: [s3Asset.id] });
 
@@ -520,7 +610,7 @@ describe(DownloadService.name, () => {
 
       const s3Stream = new Readable({ read() {} });
       const mockBackend = { get: vitest.fn().mockResolvedValue({ stream: s3Stream }) };
-      vitest.spyOn(StorageService, 'resolveBackendForKey').mockReturnValue(mockBackend as any);
+      vitest.spyOn(StorageService, 'backendFor').mockReturnValue(mockBackend as any);
 
       await sut.downloadArchive(authStub.admin, { assetIds: [s3Asset.id] });
 
@@ -562,6 +652,7 @@ describe(DownloadService.name, () => {
     it('should return a list of archives (albumId)', async () => {
       mocks.user.getMetadata.mockResolvedValue([]);
       mocks.access.album.checkOwnerAccess.mockResolvedValue(new Set(['album-1']));
+      mocks.sharedSpace.getMemberSpaceIdsLinkingAlbum.mockResolvedValue([]);
       mocks.downloadRepository.downloadAlbumId.mockReturnValue(
         makeStream([
           { id: 'asset-1', livePhotoVideoId: null, size: 100_000 },
@@ -572,7 +663,68 @@ describe(DownloadService.name, () => {
       await expect(sut.getDownloadInfo(authStub.admin, { albumId: 'album-1' })).resolves.toEqual(downloadResponse);
 
       expect(mocks.access.album.checkOwnerAccess).toHaveBeenCalledWith(authStub.admin.user.id, new Set(['album-1']));
-      expect(mocks.downloadRepository.downloadAlbumId).toHaveBeenCalledWith('album-1');
+      expect(mocks.downloadRepository.downloadAlbumId).toHaveBeenCalledWith('album-1', undefined);
+    });
+
+    // #1048: a space-linked album shows cross-owner contributions (#764) in the grid and through a
+    // share link created from the space (#1018). The archive is scoped by the SAME space ids the
+    // album browse resolves, so "download all" ships what the page showed.
+    describe('albumId — cross-owner contributions', () => {
+      beforeEach(() => {
+        mocks.user.getMetadata.mockResolvedValue([]);
+        mocks.access.album.checkOwnerAccess.mockResolvedValue(new Set(['album-1']));
+        mocks.access.album.checkSharedLinkAccess.mockResolvedValue(new Set(['album-1']));
+        mocks.downloadRepository.downloadAlbumId.mockReturnValue(albumStream());
+      });
+
+      it("scopes an authenticated download to the viewer's live member-spaces linking the album", async () => {
+        mocks.sharedSpace.getMemberSpaceIdsLinkingAlbum.mockResolvedValue(['space-1', 'space-2']);
+
+        await expect(sut.getDownloadInfo(authStub.admin, { albumId: 'album-1' })).resolves.toEqual(downloadResponse);
+
+        expect(mocks.sharedSpace.getMemberSpaceIdsLinkingAlbum).toHaveBeenCalledWith('album-1', authStub.admin.user.id);
+        expect(mocks.downloadRepository.downloadAlbumId).toHaveBeenCalledWith('album-1', ['space-1', 'space-2']);
+      });
+
+      it('resolves no space scope when the album is not linked to any space the viewer belongs to', async () => {
+        mocks.sharedSpace.getMemberSpaceIdsLinkingAlbum.mockResolvedValue([]);
+
+        await expect(sut.getDownloadInfo(authStub.admin, { albumId: 'album-1' })).resolves.toEqual(downloadResponse);
+
+        expect(mocks.downloadRepository.downloadAlbumId).toHaveBeenCalledWith('album-1', undefined);
+      });
+
+      it("scopes a shared link to the ONE space it was created from, never the creator's other spaces", async () => {
+        mocks.sharedSpace.getMemberSpaceIdsLinkingAlbum.mockResolvedValue(['space-1', 'space-2']);
+
+        await expect(sut.getDownloadInfo(albumLinkAuth('space-1'), { albumId: 'album-1' })).resolves.toEqual(
+          downloadResponse,
+        );
+
+        expect(mocks.sharedSpace.getMemberSpaceIdsLinkingAlbum).toHaveBeenCalledWith('album-1', '42', {
+          roles: [SharedSpaceRole.Owner, SharedSpaceRole.Editor],
+        });
+        expect(mocks.downloadRepository.downloadAlbumId).toHaveBeenCalledWith('album-1', ['space-1']);
+      });
+
+      it('resolves no space scope for a shared link whose creator no longer holds a publisher role', async () => {
+        mocks.sharedSpace.getMemberSpaceIdsLinkingAlbum.mockResolvedValue([]);
+
+        await expect(sut.getDownloadInfo(albumLinkAuth('space-1'), { albumId: 'album-1' })).resolves.toEqual(
+          downloadResponse,
+        );
+
+        expect(mocks.downloadRepository.downloadAlbumId).toHaveBeenCalledWith('album-1', undefined);
+      });
+
+      it('resolves no space scope for a link with no space (every pre-#1018 link)', async () => {
+        await expect(sut.getDownloadInfo(albumLinkAuth(null), { albumId: 'album-1' })).resolves.toEqual(
+          downloadResponse,
+        );
+
+        expect(mocks.sharedSpace.getMemberSpaceIdsLinkingAlbum).not.toHaveBeenCalled();
+        expect(mocks.downloadRepository.downloadAlbumId).toHaveBeenCalledWith('album-1', undefined);
+      });
     });
 
     it('should return a list of archives (userId)', async () => {

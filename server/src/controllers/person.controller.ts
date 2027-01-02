@@ -14,34 +14,33 @@ import {
   Res,
 } from '@nestjs/common';
 import { ApiExcludeEndpoint, ApiTags } from '@nestjs/swagger';
-import { NextFunction, Response } from 'express';
-import { Endpoint, HistoryBuilder } from 'src/decorators';
-import { BulkIdResponseDto, BulkIdsDto } from 'src/dtos/asset-ids.response.dto';
-import { AuthDto } from 'src/dtos/auth.dto';
+import type { NextFunction, Response } from 'express';
+import { Endpoint, HistoryBuilder } from 'src/decorators.js';
+import { BulkIdResponseDto } from 'src/dtos/asset-ids.response.dto.js';
+import type { AuthDto } from 'src/dtos/auth.dto.js';
 import {
   AssetFaceUpdateDto,
-  DetachScopedPersonDto,
   MergePersonDto,
-  MergeScopedPeopleDto,
-  PeopleFaceStatisticsResponseDto,
+  PeopleDeleteDto,
   PeopleResponseDto,
-  PeopleStatisticsResponseDto,
   PeopleUpdateDto,
+  PeopleUsersUpsertDto,
   PersonCreateDto,
-  PersonFacePageQueryDto,
-  PersonFacePageResponseDto,
+  PersonDeleteDto,
   PersonResponseDto,
   PersonSearchDto,
   PersonStatisticsResponseDto,
   PersonUpdateDto,
-  RepresentativeFaceUpdateDto,
-} from 'src/dtos/person.dto';
-import { ApiTag, Permission } from 'src/enum';
-import { Auth, Authenticated, FileResponse } from 'src/middleware/auth.guard';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { PersonService } from 'src/services/person.service';
-import { sendFile } from 'src/utils/file';
-import { UUIDParamDto } from 'src/validation';
+  PersonUsersDeleteDto,
+  PersonUsersResponseDto,
+  PersonUsersSearchDto,
+} from 'src/dtos/person.dto.js';
+import { ApiTag, Permission } from 'src/enum.js';
+import { Auth, Authenticated, FileResponse } from 'src/middleware/auth.guard.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { PersonService } from 'src/services/person.service.js';
+import { sendFile } from 'src/utils/file.js';
+import { UUIDParamDto } from 'src/validation.js';
 
 @ApiTags(ApiTag.People)
 @Controller('people')
@@ -94,105 +93,41 @@ export class PersonController {
     description: 'Bulk delete a list of people at once.',
     history: new HistoryBuilder().added('v1').beta('v1').stable('v2'),
   })
-  deletePeople(@Auth() auth: AuthDto, @Body() dto: BulkIdsDto): Promise<void> {
+  deletePeople(@Auth() auth: AuthDto, @Body() dto: PeopleDeleteDto): Promise<void> {
     return this.service.deleteAll(auth, dto);
   }
 
-  @Post('same-person')
-  @Authenticated({ permission: Permission.PersonMerge })
-  @HttpCode(HttpStatus.NO_CONTENT)
-  @Endpoint({
-    summary: 'Merge scoped people by identity',
-    description: 'Mark personal and space people as the same person without exposing raw face identity IDs.',
-    history: new HistoryBuilder().added('v2').stable('v2'),
-  })
-  mergeScopedPeople(@Auth() auth: AuthDto, @Body() dto: MergeScopedPeopleDto): Promise<void> {
-    return this.service.mergeScopedPeople(auth, dto);
-  }
-
-  @Post('detach-profile')
-  @Authenticated({ permission: Permission.PersonMerge })
-  @HttpCode(HttpStatus.NO_CONTENT)
-  @Endpoint({
-    summary: 'Detach a scoped person profile',
-    description: 'Separate one personal or space person profile from a grouped person identity.',
-    history: new HistoryBuilder().added('v2').stable('v2'),
-  })
-  detachScopedPerson(@Auth() auth: AuthDto, @Body() dto: DetachScopedPersonDto): Promise<void> {
-    return this.service.detachScopedPerson(auth, dto);
-  }
-
-  @Get('statistics')
+  @Get('users')
   @Authenticated({ permission: Permission.PersonRead })
   @Endpoint({
-    summary: 'Get people statistics',
-    description: 'Retrieve people and detected-face counts for the authenticated user people scope.',
-    history: new HistoryBuilder().added('v2').stable('v2'),
+    summary: 'Get people access',
+    description: 'Retrieve a list of users and the people to which they have been given access',
+    history: new HistoryBuilder().added('v3.3.0').beta('v3.3.0'),
   })
-  getPeopleStatistics(@Auth() auth: AuthDto, @Query() options: PersonSearchDto): Promise<PeopleStatisticsResponseDto> {
-    return this.service.getPeopleStatistics(auth, options);
+  getUsersForPeople(@Auth() auth: AuthDto, @Query() dto: PersonUsersSearchDto): Promise<PersonUsersResponseDto> {
+    return this.service.getUsersForPeople(auth, dto);
   }
 
-  @Get('face-statistics')
-  @Authenticated({ permission: Permission.PersonRead })
-  @Endpoint({
-    summary: 'Get people face statistics',
-    description: 'Retrieve detailed detected-face counts for the authenticated user people scope.',
-    history: new HistoryBuilder().added('v2').stable('v2'),
-  })
-  getPeopleFaceStatistics(
-    @Auth() auth: AuthDto,
-    @Query() options: PersonSearchDto,
-  ): Promise<PeopleFaceStatisticsResponseDto> {
-    return this.service.getPeopleFaceStatistics(auth, options);
-  }
-
-  @Get(':id/faces')
-  @Authenticated({ permission: Permission.PersonRead })
-  @Endpoint({
-    summary: 'Get person faces',
-    description: 'Retrieve detected face crops for a person.',
-    history: new HistoryBuilder().added('v2').stable('v2'),
-  })
-  getPersonFaces(
-    @Auth() auth: AuthDto,
-    @Param() { id }: UUIDParamDto,
-    @Query() dto: PersonFacePageQueryDto,
-  ): Promise<PersonFacePageResponseDto> {
-    return this.service.getFacesForPicker(auth, id, dto);
-  }
-
-  @Get(':id/faces/:faceId/thumbnail')
-  @FileResponse()
-  @Authenticated({ permission: Permission.PersonRead })
-  @Endpoint({
-    summary: 'Get person face thumbnail',
-    description: 'Retrieve an exact face-crop thumbnail for a person.',
-    history: new HistoryBuilder().added('v2').stable('v2'),
-  })
-  async getPersonFaceThumbnail(
-    @Res() res: Response,
-    @Next() next: NextFunction,
-    @Auth() auth: AuthDto,
-    @Param('id') id: string,
-    @Param('faceId') faceId: string,
-  ) {
-    await sendFile(res, next, () => this.service.getFaceThumbnail(auth, id, faceId), this.logger);
-  }
-
-  @Put(':id/representative-face')
+  @Put('users')
   @Authenticated({ permission: Permission.PersonUpdate })
   @Endpoint({
-    summary: 'Update representative face',
-    description: 'Update the exact face crop used as the person thumbnail.',
-    history: new HistoryBuilder().added('v2').stable('v2'),
+    summary: 'Upsert user access',
+    description: 'Give users access to people',
+    history: new HistoryBuilder().added('v3.3.0').beta('v3.3.0'),
   })
-  updateRepresentativeFace(
-    @Auth() auth: AuthDto,
-    @Param() { id }: UUIDParamDto,
-    @Body() dto: RepresentativeFaceUpdateDto,
-  ): Promise<PersonResponseDto> {
-    return this.service.updateRepresentativeFace(auth, id, dto);
+  upsertPeopleUsers(@Auth() auth: AuthDto, @Body() dto: PeopleUsersUpsertDto): Promise<void> {
+    return this.service.upsertPeopleUsers(auth, dto);
+  }
+
+  @Delete('users')
+  @Authenticated({ permission: Permission.PersonDelete })
+  @Endpoint({
+    summary: 'Remove users from people',
+    description: 'Remove user access to people',
+    history: new HistoryBuilder().added('v3.3.0').beta('v3.3.0'),
+  })
+  removeUsersFromPeople(@Auth() auth: AuthDto, @Body() dto: PersonUsersDeleteDto): Promise<void> {
+    return this.service.removeUsersFromPeople(auth, dto);
   }
 
   @Get(':id')
@@ -206,16 +141,12 @@ export class PersonController {
     return this.service.getById(auth, id);
   }
 
-  @Put(':id')
+  @Patch(':id')
   @Authenticated({ permission: Permission.PersonUpdate })
   @Endpoint({
     summary: 'Update person',
     description: 'Update an individual person.',
-    history: new HistoryBuilder()
-      .added('v1')
-      .beta('v1')
-      .stable('v2')
-      .deprecated('v3', { replacementId: 'updatePerson' }),
+    history: new HistoryBuilder().added('v1').beta('v1').stable('v2').patchMigration('v3.0.0').patchDefault('v4.0.0'),
   })
   updatePerson(
     @Auth() auth: AuthDto,
@@ -225,10 +156,11 @@ export class PersonController {
     return this.service.update(auth, id, dto);
   }
 
-  @Patch(':id')
+  // TODO(v5): remove in favor of PATCH
+  @Put(':id')
   @ApiExcludeEndpoint()
   @Authenticated({ permission: Permission.PersonUpdate })
-  updatePersonV3(
+  updatePersonPut(
     @Auth() auth: AuthDto,
     @Param() { id }: UUIDParamDto,
     @Body() dto: PersonUpdateDto,
@@ -244,8 +176,8 @@ export class PersonController {
     description: 'Delete an individual person.',
     history: new HistoryBuilder().added('v1').beta('v1').stable('v2'),
   })
-  deletePerson(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto): Promise<void> {
-    return this.service.delete(auth, id);
+  deletePerson(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto, @Body() dto: PersonDeleteDto): Promise<void> {
+    return this.service.delete(auth, id, dto);
   }
 
   @Get(':id/statistics')
@@ -291,15 +223,32 @@ export class PersonController {
     return this.service.reassignFaces(auth, id, dto);
   }
 
+  @Post('merge')
+  @Authenticated({ permission: Permission.PersonMerge })
+  @HttpCode(HttpStatus.OK)
+  @Endpoint({
+    summary: 'Merge people',
+    description:
+      'Merge an ordered list of people together into a single person. The final name and birth date are always the first defined value, following the order. Also automatically merges people for other users in the cluster group, skipping people that would result in overriding a previously set name or birth date.',
+    history: new HistoryBuilder().added('v3.2.1').stable('v3.2.1'),
+  })
+  mergePeople(@Auth() auth: AuthDto, @Body() dto: MergePersonDto): Promise<BulkIdResponseDto[]> {
+    return this.service.mergePeople(auth, dto);
+  }
+
   @Post(':id/merge')
   @Authenticated({ permission: Permission.PersonMerge })
   @HttpCode(HttpStatus.OK)
   @Endpoint({
     summary: 'Merge people',
     description: 'Merge a list of people into the person specified in the path parameter.',
-    history: new HistoryBuilder().added('v1').beta('v1').stable('v2'),
+    history: new HistoryBuilder()
+      .added('v1')
+      .beta('v1')
+      .stable('v2')
+      .deprecated('v3.2.1', { replacementId: 'mergePeople' }),
   })
-  mergePerson(
+  mergePersonLegacy(
     @Auth() auth: AuthDto,
     @Param() { id }: UUIDParamDto,
     @Body() dto: MergePersonDto,

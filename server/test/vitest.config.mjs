@@ -1,16 +1,20 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import swc from 'unplugin-swc';
-import tsconfigPaths from 'vite-tsconfig-paths';
 import { defineConfig } from 'vitest/config';
 
 const serverRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 export default defineConfig({
+  resolve: {
+    tsconfigPaths: true,
+  },
   test: {
     name: 'server:unit',
     root: serverRoot,
     globals: true,
+    // gallery-fork: upstream's passkey specs run with Gallery's passkey switch on (test/gallery/passkeys.setup.ts)
+    setupFiles: ['test/gallery/passkeys.setup.ts'],
     include: ['src/**/*.spec.ts'],
     coverage: {
       provider: 'v8',
@@ -22,14 +26,9 @@ export default defineConfig({
         'src/services/index.ts',
       ],
     },
-    server: {
-      deps: {
-        fallbackCJS: true,
-      },
-    },
     env: {
       TZ: 'UTC',
     },
   },
-  plugins: [swc.vite(), tsconfigPaths()],
+  plugins: [swc.vite()],
 });

@@ -24,7 +24,7 @@ void handleError(Object error, {StackTrace? stack, String? description}) {
   );
 
   final String message;
-  if (serverErrorMessage(error) case String serverMessage) {
+  if (serverErrorMessage(error) case final String serverMessage) {
     message = serverMessage;
   } else if (isConnectionError(error)) {
     message = StaticTranslations.instance.login_form_server_error;
@@ -35,7 +35,6 @@ void handleError(Object error, {StackTrace? stack, String? description}) {
   snackbar.error(message);
 }
 
-@visibleForTesting
 String? serverErrorMessage(Object error) {
   if (error is! ApiException || error.innerException != null || error.message == null) {
     return null;

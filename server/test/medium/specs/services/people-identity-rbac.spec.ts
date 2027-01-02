@@ -1,29 +1,39 @@
 import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { Kysely } from 'kysely';
-import { SearchSuggestionType } from 'src/dtos/search.dto';
-import { AssetVisibility, JobName, SharedSpaceRole, SourceType, UserMetadataKey } from 'src/enum';
-import { AccessRepository } from 'src/repositories/access.repository';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { ConfigRepository } from 'src/repositories/config.repository';
-import { DatabaseRepository } from 'src/repositories/database.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { PartnerRepository } from 'src/repositories/partner.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { SearchRepository } from 'src/repositories/search.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
-import { UserRepository } from 'src/repositories/user.repository';
-import { DB } from 'src/schema';
-import { PersonService } from 'src/services/person.service';
-import { SearchService } from 'src/services/search.service';
-import { SharedSpaceService } from 'src/services/shared-space.service';
-import { newMediumService } from 'test/medium.factory';
-import { factory, newEmbedding } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
 import { Mocked } from 'vitest';
+import { SearchSuggestionType } from 'src/dtos/search.dto.js';
+import { AssetVisibility, JobName, SharedSpaceRole, SourceType, UserMetadataKey } from 'src/enum.js';
+import { FaceSearchRepository } from 'src/gallery/repositories/face-search.repository.js';
+import { FilterSuggestionRepository } from 'src/gallery/repositories/filter-suggestion.repository.js';
+import { GalleryAssetRepository } from 'src/gallery/repositories/gallery-asset.repository.js';
+import { QueueMaintenanceRepository } from 'src/gallery/repositories/queue-maintenance.repository.js';
+import { SmartFacetRepository } from 'src/gallery/repositories/smart-facet.repository.js';
+import { FaceIdentityMaintenanceService } from 'src/gallery/services/face-identity-maintenance.service.js';
+import { GalleryPeopleService } from 'src/gallery/services/gallery-people.service.js';
+import { personIdentityId } from 'src/gallery/utils/person-sidecar.js';
+import { AccessRepository } from 'src/repositories/access.repository.js';
+import { AssetRepository } from 'src/repositories/asset.repository.js';
+import { ConfigRepository } from 'src/repositories/config.repository.js';
+import { DatabaseRepository } from 'src/repositories/database.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { PartnerRepository } from 'src/repositories/partner.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { ResourceRepository } from 'src/repositories/resource.repository.js';
+import { SearchRepository } from 'src/repositories/search.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+import { UserRepository } from 'src/repositories/user.repository.js';
+import { DB } from 'src/schema/index.js';
+import { PersonService } from 'src/services/person.service.js';
+import { SearchService } from 'src/services/search.service.js';
+import { SharedSpaceService } from 'src/services/shared-space.service.js';
+import { clearConfigCache } from 'src/utils/config.js';
+import { newMediumService, updatePersonForTest } from 'test/medium.factory.js';
+import { factory, newEmbedding } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
@@ -37,6 +47,7 @@ const axisEmbedding = (axis: 'first' | 'second') => {
   return '[' + values.join(',') + ']';
 };
 
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const setup = (db?: Kysely<DB>) => {
   const { ctx, sut } = newMediumService(PersonService, {
     database: db || defaultDatabase,
@@ -48,50 +59,67 @@ const setup = (db?: Kysely<DB>) => {
       // handleQueueRecognizeFaces collects orphaned verdicts (Slice 8) — see person.service.spec.ts.
       FacePersonVerdictRepository,
       PersonRepository,
+      FilterSuggestionRepository,
       SearchRepository,
+      FaceSearchRepository,
+      SmartFacetRepository,
       SharedSpaceRepository,
     ],
-    mock: [JobRepository, LoggingRepository, SystemMetadataRepository, UserRepository],
+    mock: [
+      ResourceRepository,
+      JobRepository,
+      LoggingRepository,
+      QueueMaintenanceRepository,
+      SystemMetadataRepository,
+      UserRepository,
+    ],
   });
-  const metadata = ctx.getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository);
+  const metadata = ctx.getMock(SystemMetadataRepository);
   metadata.get.mockResolvedValue({ machineLearning: { facialRecognition: { minFaces: 1 } } } as any);
 
   // `PersonService.resolveMinimumFaceCount` (M2) now derives the People face threshold from the
   // per-user `people.minimumFaces` preference (default 3 via `getPreferences`), not the ML config.
   // These RBAC projection tests assert single-face shared people surface, so pin the preference to 1
   // to keep the threshold the tests were written against (matching the mocked ML `minFaces: 1`).
-  const users = ctx.getMock<UserRepository, Mocked<UserRepository>>(UserRepository);
+  const users = ctx.getMock(UserRepository);
   users.getMetadata.mockResolvedValue([{ key: UserMetadataKey.Preferences, value: { people: { minimumFaces: 1 } } }]);
 
-  const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobs = ctx.getMock(JobRepository);
   jobs.queue.mockResolvedValue();
   jobs.queueAll.mockResolvedValue();
-  jobs.hasInFlightDedupChain.mockResolvedValue(false);
+  ctx.getMock(QueueMaintenanceRepository).hasInFlightDedupChain.mockResolvedValue(false);
   return { ctx, sut, faceIdentityRepository: ctx.get(FaceIdentityRepository) };
 };
 
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const setupSharedSpace = (db?: Kysely<DB>) => {
   const { ctx, sut } = newMediumService(SharedSpaceService, {
     database: db || defaultDatabase,
     real: [
       AccessRepository,
       AssetRepository,
+      GalleryAssetRepository,
       ConfigRepository,
       // L7: removeMember wraps the membership delete + owned-album unlink in
-      // this.databaseRepository.transaction() — needs a real connection to the test DB.
+      // this.databaseRepository.runInTransaction() — needs a real connection to the test DB.
       DatabaseRepository,
       FaceIdentityRepository,
+      // Space person dedup drains pending suggestions for faces it moves.
+      FacePersonVerdictRepository,
       PersonRepository,
+      FilterSuggestionRepository,
       SearchRepository,
+      FaceSearchRepository,
+      SmartFacetRepository,
       SharedSpaceRepository,
       SystemMetadataRepository,
     ],
-    mock: [JobRepository, LoggingRepository],
+    mock: [ResourceRepository, JobRepository, LoggingRepository, QueueMaintenanceRepository],
   });
-  const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobs = ctx.getMock(JobRepository);
   jobs.queue.mockResolvedValue();
   jobs.queueAll.mockResolvedValue();
-  jobs.hasInFlightDedupChain.mockResolvedValue(false);
+  ctx.getMock(QueueMaintenanceRepository).hasInFlightDedupChain.mockResolvedValue(false);
   return { ctx, sut, faceIdentityRepository: ctx.get(FaceIdentityRepository), jobs };
 };
 
@@ -114,6 +142,10 @@ const drainSharedSpaceFaceJobs = async (sharedSpaceService: SharedSpaceService, 
       if (job.name === JobName.SharedSpaceIdentityReconciliation) {
         await sharedSpaceService.handleSharedSpaceIdentityReconciliation(job.data);
       }
+      // Reconciliation queues this to recompute the inherited name after a join, as production runs it.
+      if (job.name === JobName.SharedSpacePersonMetadataBackfill) {
+        await sharedSpaceService.handleSharedSpacePersonMetadataBackfill(job.data);
+      }
     }
   }
 };
@@ -131,6 +163,7 @@ const drainSharedSpaceFaceMatchFromBackfillJobs = async (
   }
 };
 
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const setupSearch = (db?: Kysely<DB>) => {
   const { ctx, sut } = newMediumService(SearchService, {
     database: db || defaultDatabase,
@@ -138,13 +171,16 @@ const setupSearch = (db?: Kysely<DB>) => {
       AccessRepository,
       ConfigRepository,
       FaceIdentityRepository,
+      FilterSuggestionRepository,
       SearchRepository,
+      FaceSearchRepository,
+      SmartFacetRepository,
       SharedSpaceRepository,
       PartnerRepository,
     ],
-    mock: [LoggingRepository, SystemMetadataRepository],
+    mock: [ResourceRepository, LoggingRepository, SystemMetadataRepository],
   });
-  const metadata = ctx.getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository);
+  const metadata = ctx.getMock(SystemMetadataRepository);
   metadata.get.mockResolvedValue({ machineLearning: { facialRecognition: { minFaces: 1 } } } as any);
 
   return { ctx, sut };
@@ -191,7 +227,7 @@ const setupPeopleIdentityMatrix = async () => {
     birthDate: new Date('1990-01-01'),
     thumbnailPath: '/private/alice-thumbnail.jpg',
   });
-  const aliceIdentity = await faceIdentityRepository.ensurePersonIdentity(alicePerson.id);
+  const aliceIdentity = await faceIdentityRepository.ensurePersonIdentity(alicePerson.personGroupId);
 
   const makeSharedFace = async (input: { spaceId: string; personName: string; ownerId?: string; city?: string }) => {
     const { asset } = await ctx.newAsset({
@@ -202,7 +238,7 @@ const setupPeopleIdentityMatrix = async () => {
       await ctx.newExif({ assetId: asset.id, city: input.city, country: 'Germany' });
     }
     await ctx.newSharedSpaceAsset({ spaceId: input.spaceId, assetId: asset.id, addedById: input.ownerId ?? source.id });
-    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: alicePerson.id });
+    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: alicePerson.personGroupId });
     await faceIdentityRepository.linkFace({
       assetFaceId: faceId,
       identityId: aliceIdentity.id,
@@ -258,7 +294,7 @@ const setupRepairFixture = async (role: SharedSpaceRole = SharedSpaceRole.Editor
   const { space } = await ctx.newSharedSpace({ createdById: otherUser.id });
   await ctx.newSharedSpaceMember({ spaceId: space.id, userId: actor.id, role });
   const { person: actorPerson } = await ctx.newPerson({ ownerId: actor.id, name: 'Actor Alice' });
-  const targetIdentity = await faceIdentityRepository.ensurePersonIdentity(actorPerson.id);
+  const targetIdentity = await faceIdentityRepository.ensurePersonIdentity(actorPerson.personGroupId);
   const spacePerson = await ctx.database
     .insertInto('shared_space_person')
     .values({ spaceId: space.id, name: 'Space Alice', type: 'person' })
@@ -304,9 +340,9 @@ const createIdentityBackedFace = async (
       addedById: input.assetAdderId ?? input.ownerId,
     });
   }
-  const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+  const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
   await ctx.database.insertInto('face_search').values({ faceId, embedding: newEmbedding() }).execute();
-  const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+  const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
   await faceIdentityRepository.linkFace({ assetFaceId: faceId, identityId: identity.id, source: 'owner-person' });
   return { asset, faceId, identity, person };
 };
@@ -368,15 +404,24 @@ const authFor = (user: { id: string; name: string; email: string; isAdmin?: bool
 // every face to that person's identity. Returns the person + identity.
 const addMatchingMemberPerson = async (
   fx: Awaited<ReturnType<typeof createLinkedLibraryIdentityFixture>>,
-  input: { memberId: string; name: string; embedding: string; photoCount: number },
+  input: { memberId: string; name: string; embedding: string; photoCount: number; sharedCount?: number },
 ) => {
   const { result: person } = await fx.ctx.newPerson({ ownerId: input.memberId, name: input.name });
-  const identity = await fx.faceIdentityRepository.ensurePersonIdentity(person.id);
+  const identity = await fx.faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
+  // #1317: the first `sharedCount` photos (default 1) are in the space; a join needs one the space can see.
+  const sharedCount = input.sharedCount ?? 1;
   for (let i = 0; i < input.photoCount; i++) {
     const { asset } = await fx.ctx.newAsset({ ownerId: input.memberId, visibility: AssetVisibility.Timeline });
-    const { result: face } = await fx.ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+    const { result: face } = await fx.ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
+    if (i < sharedCount) {
+      await fx.ctx.newSharedSpaceAsset({ spaceId: fx.space.id, assetId: asset.id, addedById: input.memberId });
+    }
     await fx.ctx.database.insertInto('face_search').values({ faceId: face, embedding: input.embedding }).execute();
     await fx.faceIdentityRepository.linkFace({ assetFaceId: face, identityId: identity.id, source: 'owner-person' });
+    if (i < sharedCount) {
+      // Project the shared face the way the server does when a photo is added to a space.
+      await fx.sharedSpaceService.handleSharedSpaceFaceMatch({ spaceId: fx.space.id, assetId: asset.id });
+    }
   }
   return { person, identityId: identity.id };
 };
@@ -408,7 +453,7 @@ const addCity = async (ctx: IdentityRbacContext, assetId: string, city: string) 
 };
 
 const setupJoinAfterDuplicatesFixture = async (
-  input: { showInTimeline?: boolean; memberBeforeSpaceEvidence?: boolean } = {},
+  input: { showInTimeline?: boolean; memberBeforeSpaceEvidence?: boolean; memberPhotoShared?: boolean } = {},
 ) => {
   const { ctx, sut: personService, faceIdentityRepository } = setup();
   const { sut: sharedSpaceService } = setupSharedSpace();
@@ -419,9 +464,12 @@ const setupJoinAfterDuplicatesFixture = async (
 
   const { result: ownerPerson } = await ctx.newPerson({ ownerId: owner.id, name: 'Owner Shared Name' });
   const { asset: spaceAsset } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Timeline });
-  const { result: ownerFace } = await ctx.newAssetFace({ assetId: spaceAsset.id, personId: ownerPerson.id });
+  const { result: ownerFace } = await ctx.newAssetFace({
+    assetId: spaceAsset.id,
+    personGroupId: ownerPerson.personGroupId,
+  });
   await ctx.database.insertInto('face_search').values({ faceId: ownerFace, embedding }).execute();
-  const ownerIdentity = await faceIdentityRepository.ensurePersonIdentity(ownerPerson.id);
+  const ownerIdentity = await faceIdentityRepository.ensurePersonIdentity(ownerPerson.personGroupId);
   await faceIdentityRepository.linkFace({
     assetFaceId: ownerFace,
     identityId: ownerIdentity.id,
@@ -430,9 +478,12 @@ const setupJoinAfterDuplicatesFixture = async (
 
   const { result: memberPerson } = await ctx.newPerson({ ownerId: member.id, name: 'Member Private Name' });
   const { asset: memberAsset } = await ctx.newAsset({ ownerId: member.id, visibility: AssetVisibility.Timeline });
-  const { result: memberFace } = await ctx.newAssetFace({ assetId: memberAsset.id, personId: memberPerson.id });
+  const { result: memberFace } = await ctx.newAssetFace({
+    assetId: memberAsset.id,
+    personGroupId: memberPerson.personGroupId,
+  });
   await ctx.database.insertInto('face_search').values({ faceId: memberFace, embedding }).execute();
-  const memberIdentity = await faceIdentityRepository.ensurePersonIdentity(memberPerson.id);
+  const memberIdentity = await faceIdentityRepository.ensurePersonIdentity(memberPerson.personGroupId);
   await faceIdentityRepository.linkFace({
     assetFaceId: memberFace,
     identityId: memberIdentity.id,
@@ -452,6 +503,8 @@ const setupJoinAfterDuplicatesFixture = async (
       spaceId: space.id,
       identityId: ownerIdentity.id,
       name: 'Owner Shared Name',
+      // As on a real instance: the space person inherited the owner's name, so it survives a duplicate collapse.
+      nameSource: 'inherited',
       representativeFaceId: ownerFace,
       type: 'person',
     })
@@ -464,6 +517,12 @@ const setupJoinAfterDuplicatesFixture = async (
 
   if (!input.memberBeforeSpaceEvidence) {
     await ctx.newSharedSpaceMember({ spaceId: space.id, userId: member.id, role: SharedSpaceRole.Viewer });
+  }
+  // #1317: a member is joined to the space person only on a photo of theirs the space can see.
+  if (input.memberPhotoShared ?? true) {
+    await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: memberAsset.id, addedById: member.id });
+    // Project the shared face the way the server does when a photo is added to a space.
+    await sharedSpaceService.handleSharedSpaceFaceMatch({ spaceId: space.id, assetId: memberAsset.id });
   }
   await setSpaceTimeline(ctx, {
     spaceId: space.id,
@@ -617,6 +676,7 @@ describe('People identity RBAC projection', () => {
       personIds: [token],
     });
     const metadata = await fx.searchService.searchMetadata(auth, {
+      size: 250,
       withSharedSpaces: true,
       personIds: [token],
     });
@@ -653,6 +713,7 @@ describe('People identity RBAC projection', () => {
     } as any);
     const hiddenFilters = await fx.searchService.getFilterSuggestions(nonMemberAuth, { withSharedSpaces: true });
     const hiddenMetadata = await fx.searchService.searchMetadata(nonMemberAuth, {
+      size: 250,
       withSharedSpaces: true,
       personIds: [token],
     });
@@ -690,65 +751,66 @@ describe('People identity RBAC projection', () => {
     expect(JSON.stringify({ people, search, filters, cities })).not.toContain('Library Source');
   });
 
-  it('links a post-join private upload to a linked-library space identity and preserves owned access after leave', async () => {
+  // #1317: recognition no longer joins a member's private faces to a space identity they can access. With enough
+  // private photos the member gets their own person, on their own identity; sharing a photo is what joins them.
+  it('does not join private uploads of a member to a linked-library space identity', async () => {
     const fx = await createLinkedLibraryIdentityFixture({ personName: 'Library Source' });
-    const embeddingRow = await fx.ctx.database
-      .selectFrom('face_search')
-      .select('embedding')
-      .where('faceId', '=', fx.face.faceId)
-      .executeTakeFirstOrThrow();
+    const embedding = await spacePersonEmbedding(fx);
+    const uploadedFaceIds: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const { asset } = await fx.ctx.newAsset({ ownerId: fx.member.id, visibility: AssetVisibility.Timeline });
+      const { result: faceId } = await fx.ctx.newAssetFace({ assetId: asset.id });
+      await fx.ctx.database.insertInto('face_search').values({ faceId, embedding }).execute();
+      uploadedFaceIds.push(faceId);
+    }
 
-    const { asset } = await fx.ctx.newAsset({ ownerId: fx.member.id, visibility: AssetVisibility.Timeline });
-    const { result: uploadedFaceId } = await fx.ctx.newAssetFace({ assetId: asset.id });
-    await fx.ctx.database
-      .insertInto('face_search')
-      .values({ faceId: uploadedFaceId, embedding: embeddingRow.embedding })
-      .execute();
+    for (const id of uploadedFaceIds) {
+      await fx.personService.handleRecognizeFaces({ id });
+    }
 
-    await fx.personService.handleRecognizeFaces({ id: uploadedFaceId });
-
-    const uploadedPerson = await fx.ctx.database
+    const uploaded = await fx.ctx.database
       .selectFrom('asset_face')
-      .innerJoin('person', 'person.id', 'asset_face.personId')
-      .select(['person.id', 'person.identityId'])
-      .where('asset_face.id', '=', uploadedFaceId)
-      .executeTakeFirstOrThrow();
-    const targetIdentity = await fx.faceIdentityRepository.ensurePersonIdentity(fx.face.person.id);
-    const withSpace = await fx.personService.getAll(authFor(fx.member), {
-      withHidden: false,
-      withSharedSpaces: true,
-      page: 1,
-      size: 50,
-    } as any);
-
-    expect(uploadedPerson.identityId).toBe(targetIdentity.id);
-    expect(withSpace.people).toEqual([
-      expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: uploadedPerson.id },
-        numberOfAssets: 2,
-      }),
-    ]);
-
-    await fx.ctx.database
-      .deleteFrom('shared_space_member')
-      .where('spaceId', '=', fx.space.id)
-      .where('userId', '=', fx.member.id)
+      .innerJoin('person', 'person.personGroupId', 'asset_face.personGroupId')
+      .select(['person.personGroupId', 'person.ownerId', personIdentityId().as('identityId')])
+      .where('asset_face.id', 'in', uploadedFaceIds)
+      .execute();
+    const targetIdentity = await fx.faceIdentityRepository.ensurePersonIdentity(fx.face.person.personGroupId);
+    const markedFaces = await fx.ctx.database
+      .selectFrom('face_identity_face')
+      .select('assetFaceId')
+      .where('assetFaceId', 'in', uploadedFaceIds)
+      .where('source', '=', 'shared-space-evidence')
       .execute();
 
-    const afterLeave = await fx.personService.getAll(authFor(fx.member), {
-      withHidden: false,
-      withSharedSpaces: true,
-      page: 1,
-      size: 50,
-    } as any);
+    expect(uploaded).toHaveLength(3);
+    expect(new Set(uploaded.map(({ personGroupId }) => personGroupId)).size).toBe(1);
+    expect(uploaded[0].ownerId).toBe(fx.member.id);
+    expect(uploaded[0].identityId).not.toBe(targetIdentity.id);
+    expect(markedFaces).toEqual([]);
+  });
 
-    expect(afterLeave.people).toEqual([
-      expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: uploadedPerson.id },
-        numberOfAssets: 1,
-      }),
-    ]);
-    expect(JSON.stringify(afterLeave)).not.toContain(fx.spacePerson.id);
+  it('does not start a person from a lone private face that only resembles a space person', async () => {
+    const fx = await createLinkedLibraryIdentityFixture({ personName: 'Library Source' });
+    // This file pins minFaces to 1; use the real default so a lone face is below the threshold. Config is cached
+    // across tests, so drop the cache before and after.
+    clearConfigCache();
+    fx.ctx
+      .getMock(SystemMetadataRepository)
+      .get.mockResolvedValue({ machineLearning: { facialRecognition: { minFaces: 3 } } } as any);
+    const embedding = await spacePersonEmbedding(fx);
+    const { asset } = await fx.ctx.newAsset({ ownerId: fx.member.id, visibility: AssetVisibility.Timeline });
+    const { result: faceId } = await fx.ctx.newAssetFace({ assetId: asset.id });
+    await fx.ctx.database.insertInto('face_search').values({ faceId, embedding }).execute();
+
+    await fx.personService.handleRecognizeFaces({ id: faceId, deferred: true });
+
+    const face = await fx.ctx.database
+      .selectFrom('asset_face')
+      .select('personGroupId')
+      .where('id', '=', faceId)
+      .executeTakeFirstOrThrow();
+    clearConfigCache();
+    expect(face.personGroupId).toBeNull();
   });
 
   it('does not merge a post-join private upload when strict personal conflict guards fail', async () => {
@@ -758,13 +820,15 @@ describe('People identity RBAC projection', () => {
       .select('embedding')
       .where('faceId', '=', fx.face.faceId)
       .executeTakeFirstOrThrow();
-    const targetIdentity = await fx.faceIdentityRepository.ensurePersonIdentity(fx.face.person.id);
+    const targetIdentity = await fx.faceIdentityRepository.ensurePersonIdentity(fx.face.person.personGroupId);
 
     const { result: memberConflictPerson } = await fx.ctx.newPerson({
       ownerId: fx.member.id,
       name: 'Member Existing Profile',
     });
-    const memberConflictIdentity = await fx.faceIdentityRepository.ensurePersonIdentity(memberConflictPerson.id);
+    const memberConflictIdentity = await fx.faceIdentityRepository.ensurePersonIdentity(
+      memberConflictPerson.personGroupId,
+    );
     await fx.faceIdentityRepository.mergeIdentities({
       targetIdentityId: targetIdentity.id,
       sourceIdentityIds: [memberConflictIdentity.id],
@@ -782,8 +846,8 @@ describe('People identity RBAC projection', () => {
 
     const uploadedPerson = await fx.ctx.database
       .selectFrom('asset_face')
-      .innerJoin('person', 'person.id', 'asset_face.personId')
-      .select(['person.id', 'person.identityId'])
+      .innerJoin('person', 'person.personGroupId', 'asset_face.personGroupId')
+      .select(['person.personGroupId', personIdentityId().as('identityId')])
       .where('asset_face.id', '=', uploadedFaceId)
       .executeTakeFirstOrThrow();
     const uploadedLinks = await fx.ctx.database
@@ -793,22 +857,26 @@ describe('People identity RBAC projection', () => {
       .execute();
     const targetProfiles = await fx.ctx.database
       .selectFrom('person')
-      .select(['id', 'ownerId', 'identityId'])
-      .where('identityId', '=', targetIdentity.id)
-      .orderBy('id')
+      .select(['personGroupId', 'ownerId', personIdentityId().as('identityId')])
+      .where(personIdentityId(), '=', targetIdentity.id)
+      .orderBy('personGroupId')
       .execute();
 
-    expect(uploadedPerson.id).not.toBe(memberConflictPerson.id);
+    expect(uploadedPerson.personGroupId).not.toBe(memberConflictPerson.personGroupId);
     expect(uploadedPerson.identityId).not.toBe(targetIdentity.id);
     expect(uploadedLinks).toEqual([
       { assetFaceId: uploadedFaceId, identityId: uploadedPerson.identityId, source: 'owner-person' },
     ]);
     expect(targetProfiles).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ id: memberConflictPerson.id, ownerId: fx.member.id, identityId: targetIdentity.id }),
+        expect.objectContaining({
+          personGroupId: memberConflictPerson.personGroupId,
+          ownerId: fx.member.id,
+          identityId: targetIdentity.id,
+        }),
       ]),
     );
-    expect(targetProfiles.map((profile) => profile.id)).not.toContain(uploadedPerson.id);
+    expect(targetProfiles.map((profile) => profile.personGroupId)).not.toContain(uploadedPerson.personGroupId);
   });
 
   it('repeated recognition of an already assigned face preserves one person and one identity link', async () => {
@@ -829,15 +897,15 @@ describe('People identity RBAC projection', () => {
     const readState = async () => {
       const assignedPerson = await fx.ctx.database
         .selectFrom('asset_face')
-        .innerJoin('person', 'person.id', 'asset_face.personId')
-        .select(['person.id as personId', 'person.identityId as identityId'])
+        .innerJoin('person', 'person.personGroupId', 'asset_face.personGroupId')
+        .select(['person.personGroupId as personId', personIdentityId().as('identityId')])
         .where('asset_face.id', '=', uploadedFaceId)
         .executeTakeFirstOrThrow();
       const memberPeople = await fx.ctx.database
         .selectFrom('person')
-        .select(['id', 'identityId'])
+        .select(['personGroupId', personIdentityId().as('identityId')])
         .where('ownerId', '=', fx.member.id)
-        .orderBy('id')
+        .orderBy('personGroupId')
         .execute();
       const faceLinks = await fx.ctx.database
         .selectFrom('face_identity_face')
@@ -868,7 +936,7 @@ describe('People identity RBAC projection', () => {
     ]);
   });
 
-  it('reconciles a late member local person against linked-library space evidence', async () => {
+  it('reconciles a late member local person once one of their matching photos is in the space', async () => {
     const fx = await createLinkedLibraryIdentityFixture({ memberInitiallyJoined: false });
     const embeddingRow = await fx.ctx.database
       .selectFrom('face_search')
@@ -884,12 +952,72 @@ describe('People identity RBAC projection', () => {
       ownerId: fx.member.id,
       visibility: AssetVisibility.Timeline,
     });
-    const { result: memberFace } = await fx.ctx.newAssetFace({ assetId: memberAsset.id, personId: memberPerson.id });
+    const { result: memberFace } = await fx.ctx.newAssetFace({
+      assetId: memberAsset.id,
+      personGroupId: memberPerson.personGroupId,
+    });
     await fx.ctx.database
       .insertInto('face_search')
       .values({ faceId: memberFace, embedding: embeddingRow.embedding })
       .execute();
-    const memberIdentity = await fx.faceIdentityRepository.ensurePersonIdentity(memberPerson.id);
+    const memberIdentity = await fx.faceIdentityRepository.ensurePersonIdentity(memberPerson.personGroupId);
+    await fx.faceIdentityRepository.linkFace({
+      assetFaceId: memberFace,
+      identityId: memberIdentity.id,
+      source: 'owner-person',
+    });
+    await fx.ctx.newSharedSpaceAsset({ spaceId: fx.space.id, assetId: memberAsset.id, addedById: fx.member.id });
+    await fx.sharedSpaceService.handleSharedSpaceFaceMatch({ spaceId: fx.space.id, assetId: memberAsset.id });
+
+    await fx.sharedSpaceService.addMember(authFor(fx.source), fx.space.id, {
+      userId: fx.member.id,
+      role: SharedSpaceRole.Viewer,
+    });
+    await fx.sharedSpaceService.handleSharedSpaceIdentityReconciliation({
+      spaceId: fx.space.id,
+      userId: fx.member.id,
+    });
+
+    const result = await fx.personService.getAll(authFor(fx.member), {
+      withHidden: false,
+      withSharedSpaces: true,
+      page: 1,
+      size: 50,
+    } as any);
+
+    expect(result.people).toEqual([
+      expect.objectContaining({
+        primaryProfile: { type: 'user-person', id: memberPerson.personGroupId },
+        numberOfAssets: 2,
+      }),
+    ]);
+  });
+
+  it('does not join a late member whose matching photos are all private (#1317)', async () => {
+    const fx = await createLinkedLibraryIdentityFixture({ memberInitiallyJoined: false });
+    const embeddingRow = await fx.ctx.database
+      .selectFrom('face_search')
+      .select('embedding')
+      .where('faceId', '=', fx.face.faceId)
+      .executeTakeFirstOrThrow();
+
+    const { result: memberPerson } = await fx.ctx.newPerson({
+      ownerId: fx.member.id,
+      name: 'Member Private Name',
+    });
+    const { asset: memberAsset } = await fx.ctx.newAsset({
+      ownerId: fx.member.id,
+      visibility: AssetVisibility.Timeline,
+    });
+    const { result: memberFace } = await fx.ctx.newAssetFace({
+      assetId: memberAsset.id,
+      personGroupId: memberPerson.personGroupId,
+    });
+    await fx.ctx.database
+      .insertInto('face_search')
+      .values({ faceId: memberFace, embedding: embeddingRow.embedding })
+      .execute();
+    const memberIdentity = await fx.faceIdentityRepository.ensurePersonIdentity(memberPerson.personGroupId);
     await fx.faceIdentityRepository.linkFace({
       assetFaceId: memberFace,
       identityId: memberIdentity.id,
@@ -912,12 +1040,18 @@ describe('People identity RBAC projection', () => {
       size: 50,
     } as any);
 
-    expect(result.people).toEqual([
-      expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: memberPerson.id },
-        numberOfAssets: 2,
-      }),
-    ]);
+    // The member sees their own person and the space person separately; their private photos never joined
+    // the space identity.
+    expect(result.people).toHaveLength(2);
+    expect(result.people).toContainEqual(
+      expect.objectContaining({ primaryProfile: { type: 'user-person', id: memberPerson.personGroupId } }),
+    );
+    const memberIdentityAfter = await fx.ctx.database
+      .selectFrom('person_identity')
+      .select('identityId')
+      .where('personGroupId', '=', memberPerson.personGroupId)
+      .executeTakeFirstOrThrow();
+    expect(memberIdentityAfter.identityId).toBe(memberIdentity.id);
   });
 
   // Count-invariance: searchFaces caps at numResults:2, so 1/2/3/5 photos of the member's one person
@@ -953,7 +1087,7 @@ describe('People identity RBAC projection', () => {
       } as any);
       expect(result.people).toEqual([
         expect.objectContaining({
-          primaryProfile: { type: 'user-person', id: memberPerson.id },
+          primaryProfile: { type: 'user-person', id: memberPerson.personGroupId },
           numberOfAssets: photoCount + 1,
         }),
       ]);
@@ -977,12 +1111,12 @@ describe('People identity RBAC projection', () => {
     // Neither person was merged into the space identity — both keep their own identity untouched.
     const rows = await fx.ctx.database
       .selectFrom('person')
-      .select(['id', 'identityId'])
-      .where('id', 'in', [a.person.id, b.person.id])
+      .select(['personGroupId', personIdentityId().as('identityId')])
+      .where('personGroupId', 'in', [a.person.personGroupId, b.person.personGroupId])
       .execute();
-    const byId = new Map(rows.map((r) => [r.id, r.identityId]));
-    expect(byId.get(a.person.id)).toBe(a.identityId);
-    expect(byId.get(b.person.id)).toBe(b.identityId);
+    const byId = new Map(rows.map((r) => [r.personGroupId, r.identityId]));
+    expect(byId.get(a.person.personGroupId)).toBe(a.identityId);
+    expect(byId.get(b.person.personGroupId)).toBe(b.identityId);
   });
 
   // End-to-end self-heal: the nightly sweep queues space-level reconciliation (no per-user
@@ -1014,7 +1148,7 @@ describe('People identity RBAC projection', () => {
     } as any);
     expect(result.people).toEqual([
       expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: memberPerson.id },
+        primaryProfile: { type: 'user-person', id: memberPerson.personGroupId },
         numberOfAssets: 3,
       }),
     ]);
@@ -1184,20 +1318,16 @@ describe('People identity RBAC projection', () => {
     const { user: owner } = await ctx.newUser();
     const { result: person } = await ctx.newPerson({ ownerId: owner.id, name: 'Ten Space Source' });
     const { asset } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Timeline });
-    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
     await ctx.database.insertInto('face_search').values({ faceId, embedding: newEmbedding() }).execute();
-    const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+    const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
     await faceIdentityRepository.linkFace({ assetFaceId: faceId, identityId: identity.id, source: 'owner-person' });
     const staleIdentity = await ctx.database
       .insertInto('face_identity')
       .values({ type: 'person' })
       .returningAll()
       .executeTakeFirstOrThrow();
-    await ctx.database
-      .updateTable('person')
-      .set({ identityId: staleIdentity.id })
-      .where('id', '=', person.id)
-      .execute();
+    await updatePersonForTest(ctx.database, person.personGroupId, { identityId: staleIdentity.id });
 
     const spaces = [];
     for (let index = 0; index < 10; index++) {
@@ -1267,7 +1397,7 @@ describe('People identity RBAC projection', () => {
       }),
     ]);
 
-    await sut.update(factory.auth({ user: owner }), face.person.id, { name: 'Renamed Source Person' });
+    await sut.update(factory.auth({ user: owner }), face.person.personGroupId, { name: 'Renamed Source Person' });
     await sharedSpaceService.backfillSpacePersonMetadata({ identityId: face.identity.id, limit: 1000 });
 
     const afterRename = await sut.getAll(factory.auth({ user: invitee }), {
@@ -1310,9 +1440,9 @@ describe('People identity RBAC projection', () => {
     } as any);
     expect(beforeInvite.people).toEqual([
       expect.objectContaining({
-        id: inviteeFace.person.id,
+        id: inviteeFace.person.personGroupId,
         name: 'Invitee Private Name',
-        primaryProfile: { type: 'user-person', id: inviteeFace.person.id },
+        primaryProfile: { type: 'user-person', id: inviteeFace.person.personGroupId },
       }),
     ]);
     expect(JSON.stringify(beforeInvite)).not.toContain('Owner Name');
@@ -1329,9 +1459,9 @@ describe('People identity RBAC projection', () => {
     expect(afterInvite.people).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          id: inviteeFace.person.id,
+          id: inviteeFace.person.personGroupId,
           name: 'Invitee Private Name',
-          primaryProfile: { type: 'user-person', id: inviteeFace.person.id },
+          primaryProfile: { type: 'user-person', id: inviteeFace.person.personGroupId },
         }),
         expect.objectContaining({
           name: 'Owner Name',
@@ -1358,14 +1488,14 @@ describe('People identity RBAC projection', () => {
     expect(people.people.filter((person) => person.type === 'person')).toHaveLength(1);
     expect(people.people[0]).toEqual(
       expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: fixture.memberPerson.id },
+        primaryProfile: { type: 'user-person', id: fixture.memberPerson.personGroupId },
         numberOfAssets: 2,
       }),
     );
   });
 
   it('shows a late member the accessible space person without creating a local profile', async () => {
-    const fixture = await setupJoinAfterDuplicatesFixture();
+    const fixture = await setupJoinAfterDuplicatesFixture({ memberPhotoShared: false });
     const { ctx, personService, sharedSpaceService, space } = fixture;
     const { user: lateMember } = await ctx.newUser();
 
@@ -1383,7 +1513,7 @@ describe('People identity RBAC projection', () => {
     } as any);
     const localRows = await ctx.database
       .selectFrom('person')
-      .select('id')
+      .select('personGroupId')
       .where('ownerId', '=', lateMember.id)
       .execute();
 
@@ -1396,7 +1526,7 @@ describe('People identity RBAC projection', () => {
     ]);
   });
 
-  it('links a post-join private upload with no prior local profile without changing existing members', async () => {
+  it('does not join a post-join private upload to the space identity, and leaves existing members unchanged', async () => {
     const fixture = await setupJoinAfterDuplicatesFixture();
     const { ctx, personService, sharedSpaceService, faceIdentityRepository, space } = fixture;
     const { user: uploader } = await ctx.newUser();
@@ -1412,27 +1542,23 @@ describe('People identity RBAC projection', () => {
       role: SharedSpaceRole.Viewer,
     });
 
-    const { asset } = await ctx.newAsset({ ownerId: uploader.id, visibility: AssetVisibility.Timeline });
-    const { result: uploadedFaceId } = await ctx.newAssetFace({ assetId: asset.id });
-    await ctx.database
-      .insertInto('face_search')
-      .values({ faceId: uploadedFaceId, embedding: embeddingRow.embedding })
-      .execute();
-
-    await personService.handleRecognizeFaces({ id: uploadedFaceId });
+    const uploadedFaceIds: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const { asset } = await ctx.newAsset({ ownerId: uploader.id, visibility: AssetVisibility.Timeline });
+      const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id });
+      await ctx.database.insertInto('face_search').values({ faceId, embedding: embeddingRow.embedding }).execute();
+      uploadedFaceIds.push(faceId);
+    }
+    for (const id of uploadedFaceIds) {
+      await personService.handleRecognizeFaces({ id });
+    }
 
     const uploadedPerson = await ctx.database
       .selectFrom('asset_face')
-      .innerJoin('person', 'person.id', 'asset_face.personId')
-      .select(['person.id', 'person.identityId'])
-      .where('asset_face.id', '=', uploadedFaceId)
+      .innerJoin('person', 'person.personGroupId', 'asset_face.personGroupId')
+      .select(['person.personGroupId', personIdentityId().as('identityId')])
+      .where('asset_face.id', '=', uploadedFaceIds[0])
       .executeTakeFirstOrThrow();
-    const uploaderPeople = await personService.getAll(authFor(uploader), {
-      withHidden: false,
-      withSharedSpaces: true,
-      page: 1,
-      size: 50,
-    } as any);
     const ownerPeople = await personService.getAll(authFor(fixture.owner), {
       withHidden: false,
       withSharedSpaces: true,
@@ -1445,26 +1571,19 @@ describe('People identity RBAC projection', () => {
       page: 1,
       size: 50,
     } as any);
-    const targetIdentity = await faceIdentityRepository.ensurePersonIdentity(fixture.ownerPerson.id);
+    const targetIdentity = await faceIdentityRepository.ensurePersonIdentity(fixture.ownerPerson.personGroupId);
 
-    expect(uploaderPeople.people).toHaveLength(1);
-    expect(uploaderPeople.people[0]).toEqual(
-      expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: uploadedPerson.id },
-        numberOfAssets: 2,
-      }),
-    );
+    expect(uploadedPerson.identityId).not.toBe(targetIdentity.id);
     expect(ownerPeople.people).toEqual([
-      expect.objectContaining({ primaryProfile: { type: 'user-person', id: fixture.ownerPerson.id } }),
+      expect.objectContaining({ primaryProfile: { type: 'user-person', id: fixture.ownerPerson.personGroupId } }),
     ]);
     expect(memberPeople.people).toEqual([
-      expect.objectContaining({ primaryProfile: { type: 'user-person', id: fixture.memberPerson.id } }),
+      expect.objectContaining({ primaryProfile: { type: 'user-person', id: fixture.memberPerson.personGroupId } }),
     ]);
-    expect(uploadedPerson.identityId).toBe(targetIdentity.id);
   });
 
   it('keeps one visible person when a post-join upload is added to the space', async () => {
-    const fixture = await setupJoinAfterDuplicatesFixture();
+    const fixture = await setupJoinAfterDuplicatesFixture({ memberPhotoShared: false });
     const { ctx, personService, sharedSpaceService, space } = fixture;
     const { user: uploader } = await ctx.newUser();
     const embeddingRow = await ctx.database
@@ -1513,9 +1632,12 @@ describe('People identity RBAC projection', () => {
 
     const { result: ownerPerson } = await ctx.newPerson({ ownerId: owner.id, name: 'Owner Shared Name' });
     const { asset: spaceAsset } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Timeline });
-    const { result: ownerFace } = await ctx.newAssetFace({ assetId: spaceAsset.id, personId: ownerPerson.id });
+    const { result: ownerFace } = await ctx.newAssetFace({
+      assetId: spaceAsset.id,
+      personGroupId: ownerPerson.personGroupId,
+    });
     await ctx.database.insertInto('face_search').values({ faceId: ownerFace, embedding }).execute();
-    const ownerIdentity = await faceIdentityRepository.ensurePersonIdentity(ownerPerson.id);
+    const ownerIdentity = await faceIdentityRepository.ensurePersonIdentity(ownerPerson.personGroupId);
     await faceIdentityRepository.linkFace({
       assetFaceId: ownerFace,
       identityId: ownerIdentity.id,
@@ -1532,10 +1654,12 @@ describe('People identity RBAC projection', () => {
     });
     const { result: existingMemberFace } = await ctx.newAssetFace({
       assetId: existingMemberAsset.id,
-      personId: existingMemberPerson.id,
+      personGroupId: existingMemberPerson.personGroupId,
     });
     await ctx.database.insertInto('face_search').values({ faceId: existingMemberFace, embedding }).execute();
-    const existingMemberIdentity = await faceIdentityRepository.ensurePersonIdentity(existingMemberPerson.id);
+    const existingMemberIdentity = await faceIdentityRepository.ensurePersonIdentity(
+      existingMemberPerson.personGroupId,
+    );
     await faceIdentityRepository.linkFace({
       assetFaceId: existingMemberFace,
       identityId: existingMemberIdentity.id,
@@ -1557,10 +1681,10 @@ describe('People identity RBAC projection', () => {
     });
     const { result: lateMemberFace } = await ctx.newAssetFace({
       assetId: lateMemberAsset.id,
-      personId: lateMemberPerson.id,
+      personGroupId: lateMemberPerson.personGroupId,
     });
     await ctx.database.insertInto('face_search').values({ faceId: lateMemberFace, embedding }).execute();
-    const lateMemberIdentity = await faceIdentityRepository.ensurePersonIdentity(lateMemberPerson.id);
+    const lateMemberIdentity = await faceIdentityRepository.ensurePersonIdentity(lateMemberPerson.personGroupId);
     await faceIdentityRepository.linkFace({
       assetFaceId: lateMemberFace,
       identityId: lateMemberIdentity.id,
@@ -1571,6 +1695,8 @@ describe('People identity RBAC projection', () => {
     await ctx.newSharedSpaceMember({ spaceId: space.id, userId: owner.id, role: SharedSpaceRole.Owner });
     await ctx.newSharedSpaceMember({ spaceId: space.id, userId: existingMember.id, role: SharedSpaceRole.Viewer });
     await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: spaceAsset.id, addedById: owner.id });
+    // #1317: the late member is joined on a photo of theirs the space can see.
+    await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: lateMemberAsset.id, addedById: lateMember.id });
 
     await expect(sharedSpaceService.getSpacePeople(authFor(owner), space.id)).resolves.toEqual([]);
 
@@ -1590,7 +1716,7 @@ describe('People identity RBAC projection', () => {
       expect.objectContaining({
         people: [
           expect.objectContaining({
-            primaryProfile: { type: 'user-person', id: ownerPerson.id },
+            primaryProfile: { type: 'user-person', id: ownerPerson.personGroupId },
           }),
         ],
       }),
@@ -1606,7 +1732,7 @@ describe('People identity RBAC projection', () => {
       expect.objectContaining({
         people: [
           expect.objectContaining({
-            primaryProfile: { type: 'user-person', id: existingMemberPerson.id },
+            primaryProfile: { type: 'user-person', id: existingMemberPerson.personGroupId },
           }),
         ],
       }),
@@ -1643,21 +1769,22 @@ describe('People identity RBAC projection', () => {
       size: 50,
     } as any);
 
+    // Counts include the late member's photo, which is in the space (#1317).
     expect(ownerPeople.people).toEqual([
       expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: ownerPerson.id },
-        numberOfAssets: 1,
+        primaryProfile: { type: 'user-person', id: ownerPerson.personGroupId },
+        numberOfAssets: 2,
       }),
     ]);
     expect(existingMemberPeople.people).toEqual([
       expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: existingMemberPerson.id },
-        numberOfAssets: 2,
+        primaryProfile: { type: 'user-person', id: existingMemberPerson.personGroupId },
+        numberOfAssets: 3,
       }),
     ]);
     expect(lateMemberPeople.people).toEqual([
       expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: lateMemberPerson.id },
+        primaryProfile: { type: 'user-person', id: lateMemberPerson.personGroupId },
         numberOfAssets: 2,
       }),
     ]);
@@ -1680,7 +1807,7 @@ describe('People identity RBAC projection', () => {
     expect(people.people.filter((person) => person.type === 'person')).toHaveLength(1);
     expect(people.people[0]).toEqual(
       expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: fixture.memberPerson.id },
+        primaryProfile: { type: 'user-person', id: fixture.memberPerson.personGroupId },
         numberOfAssets: 2,
       }),
     );
@@ -1707,7 +1834,7 @@ describe('People identity RBAC projection', () => {
     } as any);
     expect(result.people).toEqual([
       expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: fixture.memberPerson.id },
+        primaryProfile: { type: 'user-person', id: fixture.memberPerson.personGroupId },
         numberOfAssets: 1,
       }),
     ]);
@@ -1727,7 +1854,7 @@ describe('People identity RBAC projection', () => {
       }),
     ]);
 
-    expect(results.every((result) => result.status === 'fulfilled')).toBe(true);
+    expect(results.filter((result) => result.status === 'rejected')).toEqual([]);
 
     const people = await fixture.personService.getAll(fixture.memberAuth, {
       withHidden: false,
@@ -1738,14 +1865,14 @@ describe('People identity RBAC projection', () => {
     expect(people.people.filter((person) => person.type === 'person')).toHaveLength(1);
     expect(people.people[0]).toEqual(
       expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: fixture.memberPerson.id },
+        primaryProfile: { type: 'user-person', id: fixture.memberPerson.personGroupId },
         numberOfAssets: 2,
       }),
     );
   });
 
   it('keeps timeline-disabled space evidence out of global people while explicit space people still resolve', async () => {
-    const fixture = await setupJoinAfterDuplicatesFixture({ showInTimeline: false });
+    const fixture = await setupJoinAfterDuplicatesFixture({ showInTimeline: false, memberPhotoShared: false });
 
     const globalPeople = await fixture.personService.getAll(fixture.memberAuth, {
       withHidden: false,
@@ -1784,7 +1911,7 @@ describe('People identity RBAC projection', () => {
 
     expect(result.people).toEqual([
       expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: fixture.memberPerson.id },
+        primaryProfile: { type: 'user-person', id: fixture.memberPerson.personGroupId },
         numberOfAssets: 1,
       }),
     ]);
@@ -1818,7 +1945,7 @@ describe('People identity RBAC projection', () => {
     expect(result.people.filter((person) => person.type === 'person')).toHaveLength(1);
     expect(result.people[0]).toEqual(
       expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: fixture.memberPerson.id },
+        primaryProfile: { type: 'user-person', id: fixture.memberPerson.personGroupId },
         numberOfAssets: 2,
       }),
     );
@@ -1846,7 +1973,7 @@ describe('People identity RBAC projection', () => {
     expect(result.people.filter((person) => person.type === 'person')).toHaveLength(1);
     expect(result.people[0]).toEqual(
       expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: fixture.memberPerson.id },
+        primaryProfile: { type: 'user-person', id: fixture.memberPerson.personGroupId },
         numberOfAssets: 2,
       }),
     );
@@ -1859,18 +1986,30 @@ describe('People identity RBAC projection', () => {
       spaceId: fixture.space.id,
       userId: fixture.member.id,
     });
+    // The member's shared photo gave them a space person too; reconciliation folded the two into one. Which of the
+    // two survives is a tie-break, so take the survivor rather than the fixture's original row.
+    const survivor = await fixture.ctx.database
+      .selectFrom('shared_space_person')
+      .select(['id'])
+      .where('spaceId', '=', fixture.space.id)
+      .executeTakeFirstOrThrow();
     await fixture.ctx.database
       .updateTable('shared_space_person')
       .set({ representativeFaceId: null, representativeFaceSource: 'auto' })
-      .where('id', '=', fixture.spacePerson.id)
+      .where('id', '=', survivor.id)
       .execute();
     await fixture.sharedSpaceService.handleSharedSpacePersonDedup({ spaceId: fixture.space.id });
 
     const repaired = await fixture.ctx.database
       .selectFrom('shared_space_person')
       .select(['representativeFaceId'])
-      .where('id', '=', fixture.spacePerson.id)
+      .where('id', '=', survivor.id)
       .executeTakeFirstOrThrow();
+    const poolFaceIds = await fixture.ctx.database
+      .selectFrom('shared_space_person_face')
+      .select('assetFaceId')
+      .where('personId', '=', survivor.id)
+      .execute();
     const result = await fixture.personService.getAll(fixture.memberAuth, {
       withHidden: false,
       withSharedSpaces: true,
@@ -1878,10 +2017,10 @@ describe('People identity RBAC projection', () => {
       size: 50,
     } as any);
 
-    expect(repaired.representativeFaceId).toBe(fixture.spacePerson.representativeFaceId);
+    expect(poolFaceIds.map(({ assetFaceId }) => assetFaceId)).toContain(repaired.representativeFaceId);
     expect(result.people).toEqual([
       expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: fixture.memberPerson.id },
+        primaryProfile: { type: 'user-person', id: fixture.memberPerson.personGroupId },
         numberOfAssets: 2,
       }),
     ]);
@@ -1898,7 +2037,7 @@ describe('People identity RBAC projection', () => {
     const { user: member } = await ctx.newUser();
     try {
       const { result: ownerPerson } = await ctx.newPerson({ ownerId: owner.id, name: 'Alejandra' });
-      const ownerIdentity = await faceIdentityRepository.ensurePersonIdentity(ownerPerson.id);
+      const ownerIdentity = await faceIdentityRepository.ensurePersonIdentity(ownerPerson.personGroupId);
 
       const { space } = await ctx.newSharedSpace({ createdById: owner.id, faceRecognitionEnabled: true });
       await ctx.newSharedSpaceMember({ spaceId: space.id, userId: owner.id, role: SharedSpaceRole.Owner });
@@ -1910,7 +2049,10 @@ describe('People identity RBAC projection', () => {
       for (let index = 0; index < 3; index++) {
         const { asset } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Timeline });
         await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
-        const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: ownerPerson.id });
+        const { result: faceId } = await ctx.newAssetFace({
+          assetId: asset.id,
+          personGroupId: ownerPerson.personGroupId,
+        });
         await ctx.database
           .insertInto('face_search')
           .values({ faceId, embedding: axisEmbedding('first') })
@@ -1925,7 +2067,10 @@ describe('People identity RBAC projection', () => {
       // The contaminated representative face: axis-B.
       const { asset: repAsset } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Timeline });
       await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: repAsset.id, addedById: owner.id });
-      const { result: repFaceId } = await ctx.newAssetFace({ assetId: repAsset.id, personId: ownerPerson.id });
+      const { result: repFaceId } = await ctx.newAssetFace({
+        assetId: repAsset.id,
+        personGroupId: ownerPerson.personGroupId,
+      });
       await ctx.database
         .insertInto('face_search')
         .values({ faceId: repFaceId, embedding: axisEmbedding('second') })
@@ -1956,9 +2101,12 @@ describe('People identity RBAC projection', () => {
 
       // The member's local identity is a DIFFERENT person whose face sits on axis-B (matching the rep).
       const { result: memberPerson } = await ctx.newPerson({ ownerId: member.id, name: 'Karina' });
-      const memberIdentity = await faceIdentityRepository.ensurePersonIdentity(memberPerson.id);
+      const memberIdentity = await faceIdentityRepository.ensurePersonIdentity(memberPerson.personGroupId);
       const { asset: memberAsset } = await ctx.newAsset({ ownerId: member.id, visibility: AssetVisibility.Timeline });
-      const { result: memberFaceId } = await ctx.newAssetFace({ assetId: memberAsset.id, personId: memberPerson.id });
+      const { result: memberFaceId } = await ctx.newAssetFace({
+        assetId: memberAsset.id,
+        personGroupId: memberPerson.personGroupId,
+      });
       await ctx.database
         .insertInto('face_search')
         .values({ faceId: memberFaceId, embedding: axisEmbedding('second') })
@@ -1978,8 +2126,8 @@ describe('People identity RBAC projection', () => {
         .executeTakeFirstOrThrow();
       const memberPersonRow = await ctx.database
         .selectFrom('person')
-        .select('identityId')
-        .where('id', '=', memberPerson.id)
+        .select(personIdentityId().as('identityId'))
+        .where('personGroupId', '=', memberPerson.personGroupId)
         .executeTakeFirstOrThrow();
 
       // The member's face and person stay on their own identity — no cross-person fusion.
@@ -1991,16 +2139,16 @@ describe('People identity RBAC projection', () => {
   });
 
   it('does not re-queue the backfill job after the repair guard refuses a face (no infinite loop)', async () => {
-    const { ctx, sut, faceIdentityRepository } = setup();
-    const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+    const { ctx, faceIdentityRepository } = setup();
+    const jobs = ctx.getMock(JobRepository);
     const { user } = await ctx.newUser();
     try {
       // Person A: a clean axis-A cluster.
       const { person: personA } = await ctx.newPerson({ ownerId: user.id });
-      const identityA = await faceIdentityRepository.ensurePersonIdentity(personA.id);
+      const identityA = await faceIdentityRepository.ensurePersonIdentity(personA.personGroupId);
       for (let index = 0; index < 3; index++) {
         const { asset } = await ctx.newAsset({ ownerId: user.id });
-        const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: personA.id });
+        const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: personA.personGroupId });
         await ctx.database
           .insertInto('face_search')
           .values({ faceId, embedding: axisEmbedding('first') })
@@ -2013,9 +2161,12 @@ describe('People identity RBAC projection', () => {
       }
       // Person B owns an axis-B face corruptly linked to A's identity — the repair guard will refuse it.
       const { person: personB } = await ctx.newPerson({ ownerId: user.id });
-      await faceIdentityRepository.ensurePersonIdentity(personB.id);
+      await faceIdentityRepository.ensurePersonIdentity(personB.personGroupId);
       const { asset } = await ctx.newAsset({ ownerId: user.id });
-      const { result: corruptFaceId } = await ctx.newAssetFace({ assetId: asset.id, personId: personB.id });
+      const { result: corruptFaceId } = await ctx.newAssetFace({
+        assetId: asset.id,
+        personGroupId: personB.personGroupId,
+      });
       await ctx.database
         .insertInto('face_search')
         .values({ faceId: corruptFaceId, embedding: axisEmbedding('second') })
@@ -2027,7 +2178,7 @@ describe('People identity RBAC projection', () => {
       });
 
       jobs.queue.mockClear();
-      await sut.handleFaceIdentityBackfill({});
+      await ctx.getService(FaceIdentityMaintenanceService).handleFaceIdentityBackfill({});
 
       // Without the realign, the refused face would leave permanent backfill work and handleFaceIdentityBackfill
       // would re-queue itself (continuationId toggle) forever.
@@ -2061,7 +2212,7 @@ describe('People identity RBAC projection', () => {
     expect(result.people.filter((person) => person.type === 'person')).toHaveLength(1);
     expect(result.people[0]).toEqual(
       expect.objectContaining({
-        primaryProfile: { type: 'user-person', id: fixture.memberPerson.id },
+        primaryProfile: { type: 'user-person', id: fixture.memberPerson.personGroupId },
         numberOfAssets: 1,
       }),
     );
@@ -2136,10 +2287,10 @@ describe('People identity RBAC projection', () => {
 
     expect(result.people).toEqual([
       expect.objectContaining({
-        id: inviteeFace.person.id,
+        id: inviteeFace.person.personGroupId,
         name: 'Invitee Private Name',
-        primaryProfile: { type: 'user-person', id: inviteeFace.person.id },
-        filterId: `person:${inviteeFace.person.id}`,
+        primaryProfile: { type: 'user-person', id: inviteeFace.person.personGroupId },
+        filterId: `person:${inviteeFace.person.personGroupId}`,
       }),
     ]);
   });
@@ -2175,8 +2326,8 @@ describe('People identity RBAC projection', () => {
     const { person } = await ctx.newPerson({ ownerId: user.id, name: '' });
     const { asset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
     await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: user.id });
-    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
-    const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
+    const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
     await faceIdentityRepository.linkFace({ assetFaceId: faceId, identityId: identity.id, source: 'owner-person' });
     const spacePerson = await ctx.database
       .insertInto('shared_space_person')
@@ -2199,9 +2350,9 @@ describe('People identity RBAC projection', () => {
 
       expect(result.people).toEqual([
         {
-          id: `person:${person.id}`,
+          id: `person:${person.personGroupId}`,
           name: 'Shared Name',
-          primaryProfile: { type: 'user-person', id: person.id },
+          primaryProfile: { type: 'user-person', id: person.personGroupId },
         },
       ]);
     } finally {
@@ -2227,8 +2378,8 @@ describe('People identity RBAC projection', () => {
     await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
     const { album } = await ctx.newAlbum({ ownerId: member.id });
     await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
-    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
-    const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
+    const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
     await faceIdentityRepository.linkFace({ assetFaceId: faceId, identityId: identity.id, source: 'owner-person' });
     const spacePerson = await ctx.database
       .insertInto('shared_space_person')
@@ -2302,7 +2453,7 @@ describe('People identity RBAC projection', () => {
     await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
     const { album } = await ctx.newAlbum({ ownerId: member.id });
     await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
-    const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+    const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
     const spacePerson = await ctx.database
       .insertInto('shared_space_person')
       .values({
@@ -2344,7 +2495,11 @@ describe('People identity RBAC projection', () => {
       withSharedSpaces: true,
       personIds: [token],
     });
-    const globalAssets = await searchService.searchMetadata(auth, { withSharedSpaces: true, personIds: [token] });
+    const globalAssets = await searchService.searchMetadata(auth, {
+      size: 250,
+      withSharedSpaces: true,
+      personIds: [token],
+    });
     const globalMapMarkers = await sharedSpaceService.getFilteredMapMarkers(auth, {
       withSharedSpaces: true,
       personIds: [token],
@@ -2359,7 +2514,11 @@ describe('People identity RBAC projection', () => {
       albumId: album.id,
       personIds: [token],
     });
-    const albumAssets = await searchService.searchMetadata(auth, { albumIds: [album.id], personIds: [token] });
+    const albumAssets = await searchService.searchMetadata(auth, {
+      size: 250,
+      albumIds: [album.id],
+      personIds: [token],
+    });
 
     expect(globalPeople.people).toEqual([
       expect.objectContaining({
@@ -2432,7 +2591,7 @@ describe('People identity RBAC projection', () => {
       .execute();
     const { album } = await ctx.newAlbum({ ownerId: member.id });
     await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
-    const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+    const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
     const spacePerson = await ctx.database
       .insertInto('shared_space_person')
       .values({
@@ -2469,7 +2628,11 @@ describe('People identity RBAC projection', () => {
       name: 'Legacy Library',
       withSharedSpaces: true,
     });
-    const globalAssets = await searchService.searchMetadata(auth, { withSharedSpaces: true, personIds: [token] });
+    const globalAssets = await searchService.searchMetadata(auth, {
+      size: 250,
+      withSharedSpaces: true,
+      personIds: [token],
+    });
     const globalMapMarkers = await sharedSpaceService.getFilteredMapMarkers(auth, {
       withSharedSpaces: true,
       personIds: [token],
@@ -2479,7 +2642,11 @@ describe('People identity RBAC projection', () => {
       personIds: [spacePerson.id],
     });
     const albumFilters = await searchService.getFilterSuggestions(auth, { albumId: album.id });
-    const albumAssets = await searchService.searchMetadata(auth, { albumIds: [album.id], personIds: [token] });
+    const albumAssets = await searchService.searchMetadata(auth, {
+      size: 250,
+      albumIds: [album.id],
+      personIds: [token],
+    });
 
     expect(globalPeople.people).toEqual([
       expect.objectContaining({
@@ -2532,6 +2699,7 @@ describe('People identity RBAC projection', () => {
     } as any);
     const hiddenFilters = await searchService.getFilterSuggestions(nonMemberAuth, { withSharedSpaces: true });
     const hiddenAssets = await searchService.searchMetadata(nonMemberAuth, {
+      size: 250,
       withSharedSpaces: true,
       personIds: [token],
     });
@@ -2543,9 +2711,9 @@ describe('People identity RBAC projection', () => {
   });
 
   it('identity backfill queues targeted projection jobs and materializes selected-space faces', async () => {
-    const { ctx, sut, faceIdentityRepository } = setup();
+    const { ctx, faceIdentityRepository } = setup();
     const { sut: sharedSpaceService } = setupSharedSpace();
-    const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+    const jobs = ctx.getMock(JobRepository);
     const { user: owner } = await ctx.newUser();
     const { user: member } = await ctx.newUser();
     try {
@@ -2554,12 +2722,12 @@ describe('People identity RBAC projection', () => {
       await ctx.newSharedSpaceMember({ spaceId: space.id, userId: member.id, role: SharedSpaceRole.Viewer });
       const { person } = await ctx.newPerson({ ownerId: owner.id, identityId: null, name: 'Legacy Alice' });
       const { asset } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Timeline });
-      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
       await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
 
       await expect(faceIdentityRepository.hasBackfillWork()).resolves.toBe(true);
 
-      await sut.handleFaceIdentityBackfill({ stage: 'person' });
+      await ctx.getService(FaceIdentityMaintenanceService).handleFaceIdentityBackfill({ stage: 'person' });
 
       const queuedTargetJobs = jobs.queueAll.mock.calls.flatMap(([items]) => items);
       expect(queuedTargetJobs).toEqual([
@@ -2582,8 +2750,8 @@ describe('People identity RBAC projection', () => {
         .execute();
       const updatedPerson = await ctx.database
         .selectFrom('person')
-        .select('identityId')
-        .where('id', '=', person.id)
+        .select(personIdentityId().as('identityId'))
+        .where('personGroupId', '=', person.personGroupId)
         .executeTakeFirstOrThrow();
 
       expect(selectedFaces).toEqual([
@@ -2600,14 +2768,14 @@ describe('People identity RBAC projection', () => {
   });
 
   it('identity backfill materializes one selected-space assignment per enabled space for the same photo', async () => {
-    const { ctx, sut, faceIdentityRepository } = setup();
+    const { ctx, faceIdentityRepository } = setup();
     const { sut: sharedSpaceService } = setupSharedSpace();
-    const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+    const jobs = ctx.getMock(JobRepository);
     const { user: owner } = await ctx.newUser();
     try {
       const { person } = await ctx.newPerson({ ownerId: owner.id, identityId: null, name: 'Shared Alice' });
       const { asset } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Timeline });
-      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
       const enabledSpaces = [];
       for (let index = 0; index < 10; index++) {
         const { space } = await ctx.newSharedSpace({ createdById: owner.id, faceRecognitionEnabled: true });
@@ -2622,7 +2790,7 @@ describe('People identity RBAC projection', () => {
       await ctx.newSharedSpaceMember({ spaceId: disabledSpace.id, userId: owner.id, role: SharedSpaceRole.Owner });
       await ctx.newSharedSpaceAsset({ spaceId: disabledSpace.id, assetId: asset.id, addedById: owner.id });
 
-      await sut.handleFaceIdentityBackfill({ stage: 'person' });
+      await ctx.getService(FaceIdentityMaintenanceService).handleFaceIdentityBackfill({ stage: 'person' });
 
       const queuedTargetJobs = jobs.queueAll.mock.calls.flatMap(([items]) => items);
       const expectedJobs = enabledSpaces
@@ -2656,9 +2824,9 @@ describe('People identity RBAC projection', () => {
   });
 
   it('delays page-one projection fanout until the final identity backfill page', async () => {
-    const { ctx, sut, faceIdentityRepository } = setup();
+    const { ctx, faceIdentityRepository } = setup();
     const { sut: sharedSpaceService } = setupSharedSpace();
-    const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+    const jobs = ctx.getMock(JobRepository);
     await ctx.database.deleteFrom('user').execute();
     const { user: owner } = await ctx.newUser();
     try {
@@ -2668,10 +2836,13 @@ describe('People identity RBAC projection', () => {
       const second = await ctx.newPerson({ ownerId: owner.id, identityId: null, name: 'Page Two Alice' });
       const { asset: firstAsset } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Timeline });
       const { asset: secondAsset } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Timeline });
-      const { assetFace: firstFace } = await ctx.newAssetFace({ assetId: firstAsset.id, personId: first.person.id });
+      const { assetFace: firstFace } = await ctx.newAssetFace({
+        assetId: firstAsset.id,
+        personGroupId: first.person.personGroupId,
+      });
       const { assetFace: secondFace } = await ctx.newAssetFace({
         assetId: secondAsset.id,
-        personId: second.person.id,
+        personGroupId: second.person.personGroupId,
       });
       await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: firstAsset.id, addedById: owner.id });
       await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: secondAsset.id, addedById: owner.id });
@@ -2691,7 +2862,9 @@ describe('People identity RBAC projection', () => {
         firstPageAffectedAssets,
       );
 
-      await sut.handleFaceIdentityBackfill({ stage: 'person', cursor: firstPage.nextCursor });
+      await ctx
+        .getService(FaceIdentityMaintenanceService)
+        .handleFaceIdentityBackfill({ stage: 'person', cursor: firstPage.nextCursor });
 
       const queuedTargetJobs = jobs.queueAll.mock.calls.flatMap(([items]) => items);
       expect(queuedTargetJobs).toEqual(
@@ -2720,9 +2893,9 @@ describe('People identity RBAC projection', () => {
   });
 
   it('identity backfill materializes once when an asset is both directly added and linked by library', async () => {
-    const { ctx, sut, faceIdentityRepository } = setup();
+    const { ctx, faceIdentityRepository } = setup();
     const { sut: sharedSpaceService } = setupSharedSpace();
-    const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+    const jobs = ctx.getMock(JobRepository);
     const { user: owner } = await ctx.newUser();
     try {
       const { library } = await ctx.newLibrary({ ownerId: owner.id });
@@ -2734,11 +2907,11 @@ describe('People identity RBAC projection', () => {
         libraryId: library.id,
         visibility: AssetVisibility.Timeline,
       });
-      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
       await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
       await ctx.newSharedSpaceLibrary({ spaceId: space.id, libraryId: library.id, addedById: owner.id });
 
-      await sut.handleFaceIdentityBackfill({ stage: 'person' });
+      await ctx.getService(FaceIdentityMaintenanceService).handleFaceIdentityBackfill({ stage: 'person' });
 
       const queuedTargetJobs = jobs.queueAll.mock.calls.flatMap(([items]) => items);
       expect(queuedTargetJobs).toEqual([
@@ -2822,8 +2995,8 @@ describe('People identity RBAC projection', () => {
   });
 
   it('identity backfill uses targeted projection for EXIF-imported face evidence', async () => {
-    const { ctx, sut, faceIdentityRepository } = setup();
-    const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+    const { ctx, faceIdentityRepository } = setup();
+    const jobs = ctx.getMock(JobRepository);
     const { user: owner } = await ctx.newUser();
     try {
       const { space } = await ctx.newSharedSpace({ createdById: owner.id, faceRecognitionEnabled: true });
@@ -2831,9 +3004,9 @@ describe('People identity RBAC projection', () => {
       const { person } = await ctx.newPerson({ ownerId: owner.id, identityId: null, name: 'Imported Alice' });
       const { asset } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Timeline });
       await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
-      await ctx.newAssetFace({ assetId: asset.id, personId: person.id, sourceType: SourceType.Exif });
+      await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId, sourceType: SourceType.Exif });
 
-      await sut.handleFaceIdentityBackfill({ stage: 'person' });
+      await ctx.getService(FaceIdentityMaintenanceService).handleFaceIdentityBackfill({ stage: 'person' });
 
       const queuedTargetJobs = jobs.queueAll.mock.calls.flatMap(([items]) => items);
       expect(queuedTargetJobs).toEqual([
@@ -2849,24 +3022,22 @@ describe('People identity RBAC projection', () => {
   it('force recognition still rebuilds shared-space projections through full-space jobs', async () => {
     const { ctx, sut, faceIdentityRepository } = setup();
     const { sut: sharedSpaceService, jobs: sharedJobs } = setupSharedSpace();
-    const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+    const jobs = ctx.getMock(JobRepository);
     jobs.waitForQueueCompletion.mockResolvedValue();
     jobs.empty.mockResolvedValue();
-    jobs.getJobCounts.mockResolvedValue({ active: 0, waiting: 0, delayed: 0, paused: 0, failed: 0, completed: 0 });
-    ctx
-      .getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository)
-      .set.mockResolvedValue();
+    jobs.getJobCounts.mockResolvedValue({ active: 0, waiting: 0, delayed: 0, failed: 0, completed: 0 });
+    ctx.getMock(SystemMetadataRepository).set.mockResolvedValue();
     await ctx.database.deleteFrom('user').execute();
     const { user: owner } = await ctx.newUser();
     try {
       const { space } = await ctx.newSharedSpace({ createdById: owner.id, faceRecognitionEnabled: true });
       await ctx.newSharedSpaceMember({ spaceId: space.id, userId: owner.id, role: SharedSpaceRole.Owner });
       const { person } = await ctx.newPerson({ ownerId: owner.id, name: 'EXIF Alice' });
-      const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+      const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
       const { asset } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Timeline });
       const { assetFace } = await ctx.newAssetFace({
         assetId: asset.id,
-        personId: person.id,
+        personGroupId: person.personGroupId,
         sourceType: SourceType.Exif,
       });
       await faceIdentityRepository.linkFace({
@@ -2935,9 +3106,9 @@ describe('People identity RBAC projection', () => {
         .where('userId', '=', source.id)
         .execute();
       const { person: sourcePerson } = await ctx.newPerson({ ownerId: source.id, name: 'Source Alice' });
-      const identity = await faceIdentityRepository.ensurePersonIdentity(sourcePerson.id);
+      const identity = await faceIdentityRepository.ensurePersonIdentity(sourcePerson.personGroupId);
       const { asset } = await ctx.newAsset({ ownerId: source.id, visibility: AssetVisibility.Timeline });
-      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: sourcePerson.id });
+      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: sourcePerson.personGroupId });
       await faceIdentityRepository.linkFace({
         assetFaceId: assetFace.id,
         identityId: identity.id,
@@ -2952,7 +3123,7 @@ describe('People identity RBAC projection', () => {
           name: 'Source Alice',
           nameSource: 'inherited',
           nameSourceProfileType: 'user-person',
-          nameSourceProfileId: sourcePerson.id,
+          nameSourceProfileId: sourcePerson.personGroupId,
           representativeFaceId: assetFace.id,
           type: 'person',
         })
@@ -3003,7 +3174,7 @@ describe('People identity RBAC projection', () => {
     const { user: viewer } = await ctx.newUser();
     try {
       const { person: personalPerson } = await ctx.newPerson({ ownerId: owner.id, name: 'Owner Alice' });
-      const identity = await faceIdentityRepository.ensurePersonIdentity(personalPerson.id);
+      const identity = await faceIdentityRepository.ensurePersonIdentity(personalPerson.personGroupId);
       const { space: sourceSpace } = await ctx.newSharedSpace({ createdById: owner.id, faceRecognitionEnabled: true });
       const { space: targetSpace } = await ctx.newSharedSpace({ createdById: owner.id, faceRecognitionEnabled: true });
       await ctx.newSharedSpaceMember({ spaceId: sourceSpace.id, userId: owner.id, role: SharedSpaceRole.Owner });
@@ -3022,7 +3193,7 @@ describe('People identity RBAC projection', () => {
       });
       const { assetFace: targetFace } = await ctx.newAssetFace({
         assetId: targetAsset.id,
-        personId: personalPerson.id,
+        personGroupId: personalPerson.personGroupId,
       });
       await faceIdentityRepository.linkFace({
         assetFaceId: targetFace.id,
@@ -3094,8 +3265,8 @@ describe('People identity RBAC projection', () => {
     await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
     const { album } = await ctx.newAlbum({ ownerId: member.id });
     await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
-    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
-    const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
+    const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
     await faceIdentityRepository.linkFace({ assetFaceId: faceId, identityId: identity.id, source: 'owner-person' });
     const spacePerson = await ctx.database
       .insertInto('shared_space_person')
@@ -3122,12 +3293,12 @@ describe('People identity RBAC projection', () => {
       albumId: album.id,
       personIds: [`space-person:${spacePerson.id}`],
     });
-    const albumAssetsHidden = await sut.searchMetadata(auth, { albumIds: [album.id] });
+    const albumAssetsHidden = await sut.searchMetadata(auth, { size: 250, albumIds: [album.id] });
     const albumStatsHidden = await sut.searchStatistics(auth, { albumIds: [album.id] });
     const albumRandomHidden = await sut.searchRandom(auth, { albumIds: [album.id], size: 10 });
-    const albumLargeHidden = await sut.searchLargeAssets(auth, { albumIds: [album.id], minFileSize: 1 });
+    const albumLargeHidden = await sut.searchLargeAssets(auth, { size: 250, albumIds: [album.id], minFileSize: 1 });
     const explicitSpaceFilters = await sut.getFilterSuggestions(auth, { spaceId: space.id });
-    const explicitSpaceAssets = await sut.searchMetadata(auth, { spaceId: space.id });
+    const explicitSpaceAssets = await sut.searchMetadata(auth, { size: 250, spaceId: space.id });
 
     expect(albumFiltersHidden.people).toEqual([]);
     expect(albumCitiesHidden).toEqual([]);
@@ -3155,10 +3326,10 @@ describe('People identity RBAC projection', () => {
       albumId: album.id,
       personIds: [`space-person:${spacePerson.id}`],
     });
-    const albumAssetsVisible = await sut.searchMetadata(auth, { albumIds: [album.id] });
+    const albumAssetsVisible = await sut.searchMetadata(auth, { size: 250, albumIds: [album.id] });
     const albumStatsVisible = await sut.searchStatistics(auth, { albumIds: [album.id] });
     const albumRandomVisible = await sut.searchRandom(auth, { albumIds: [album.id], size: 10 });
-    const albumLargeVisible = await sut.searchLargeAssets(auth, { albumIds: [album.id], minFileSize: 1 });
+    const albumLargeVisible = await sut.searchLargeAssets(auth, { size: 250, albumIds: [album.id], minFileSize: 1 });
 
     expect(albumFiltersVisible.people).toEqual([
       {
@@ -3189,9 +3360,9 @@ describe('People identity RBAC projection', () => {
       albumId: album.id,
       personIds: [token],
     });
-    const assetsHidden = await fx.searchService.searchMetadata(auth, { albumIds: [album.id] });
+    const assetsHidden = await fx.searchService.searchMetadata(auth, { size: 250, albumIds: [album.id] });
     const statsHidden = await fx.searchService.searchStatistics(auth, { albumIds: [album.id] });
-    const explicitSpaceAssets = await fx.searchService.searchMetadata(auth, { spaceId: fx.space.id });
+    const explicitSpaceAssets = await fx.searchService.searchMetadata(auth, { size: 250, spaceId: fx.space.id });
 
     expect(filtersHidden.people).toEqual([]);
     expect(citiesHidden).toEqual([]);
@@ -3208,7 +3379,7 @@ describe('People identity RBAC projection', () => {
       albumId: album.id,
       personIds: [token],
     });
-    const assetsVisible = await fx.searchService.searchMetadata(auth, { albumIds: [album.id] });
+    const assetsVisible = await fx.searchService.searchMetadata(auth, { size: 250, albumIds: [album.id] });
     const statsVisible = await fx.searchService.searchStatistics(auth, { albumIds: [album.id] });
 
     expect(filtersVisible.people).toEqual([
@@ -3237,8 +3408,8 @@ describe('People identity RBAC projection', () => {
     await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
     const { album } = await ctx.newAlbum({ ownerId: member.id });
     await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
-    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
-    const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
+    const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
     await faceIdentityRepository.linkFace({ assetFaceId: faceId, identityId: identity.id, source: 'owner-person' });
     const spacePerson = await ctx.database
       .insertInto('shared_space_person')
@@ -3258,6 +3429,7 @@ describe('People identity RBAC projection', () => {
     await setSpaceTimeline(ctx, { spaceId: space.id, userId: member.id, showInTimeline: false });
 
     const hidden = await sut.searchMetadata(authFor(member), {
+      size: 250,
       albumIds: [album.id],
       personIds: [`space-person:${spacePerson.id}`],
     });
@@ -3287,8 +3459,8 @@ describe('People identity RBAC projection', () => {
     const { album } = await ctx.newAlbum({ ownerId: spaceMember.id });
     await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
     await ctx.newAlbumUser({ albumId: album.id, userId: albumViewer.id });
-    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
-    const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
+    const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
     await faceIdentityRepository.linkFace({ assetFaceId: faceId, identityId: identity.id, source: 'owner-person' });
     const spacePerson = await ctx.database
       .insertInto('shared_space_person')
@@ -3307,7 +3479,7 @@ describe('People identity RBAC projection', () => {
       .execute();
 
     const filters = await sut.getFilterSuggestions(authFor(albumViewer), { albumId: album.id });
-    const metadata = await sut.searchMetadata(authFor(albumViewer), { albumIds: [album.id] });
+    const metadata = await sut.searchMetadata(authFor(albumViewer), { size: 250, albumIds: [album.id] });
     const cities = await sut.getSearchSuggestions(authFor(albumViewer), {
       type: SearchSuggestionType.CITY,
       albumId: album.id,
@@ -3336,7 +3508,7 @@ describe('People identity RBAC projection', () => {
     await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
     // member has NOT hidden the space from their timeline (default = shown)
 
-    const shown = await sut.searchMetadata(authFor(member), { albumIds: [album.id] });
+    const shown = await sut.searchMetadata(authFor(member), { size: 250, albumIds: [album.id] });
 
     expect(shown.assets.items).toHaveLength(1);
     expect(shown.assets.items[0].id).toBe(asset.id);
@@ -3355,8 +3527,8 @@ describe('People identity RBAC projection', () => {
     const { result: person } = await ctx.newPerson({ ownerId: owner.id, name: 'Viewer Scoped Name' });
     const { asset } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Timeline });
     await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
-    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
-    const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+    const { result: faceId } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
+    const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
     await faceIdentityRepository.linkFace({ assetFaceId: faceId, identityId: identity.id, source: 'owner-person' });
     const spacePerson = await ctx.database
       .insertInto('shared_space_person')
@@ -3410,8 +3582,9 @@ describe('People identity RBAC projection', () => {
     await sharedSpaceService.updateMemberTimeline(auth, space.id, { showInTimeline: false });
 
     const filtered = await searchService.searchMetadata(auth, {
+      size: 250,
       withSharedSpaces: true,
-      personIds: [`person:${memberFace.person.id}`],
+      personIds: [`person:${memberFace.person.personGroupId}`],
     });
 
     expect(filtered.assets.items).toEqual([expect.objectContaining({ id: memberFace.asset.id })]);
@@ -3475,8 +3648,8 @@ describe('People identity RBAC projection', () => {
       const fx = await setupRepairFixture(SharedSpaceRole.Viewer);
 
       await expect(
-        fx.sut.mergeScopedPeople(factory.auth({ user: fx.actor }), {
-          target: { type: 'person', id: fx.actorPerson.id },
+        fx.ctx.getService(GalleryPeopleService).mergeScopedPeople(factory.auth({ user: fx.actor }), {
+          target: { type: 'person', id: fx.actorPerson.personGroupId },
           sources: [{ type: 'space-person', id: fx.spacePerson.id, spaceId: fx.space.id }],
         }),
       ).rejects.toBeInstanceOf(BadRequestException);
@@ -3487,8 +3660,8 @@ describe('People identity RBAC projection', () => {
       async (role) => {
         const fx = await setupRepairFixture(role);
 
-        await fx.sut.mergeScopedPeople(factory.auth({ user: fx.actor }), {
-          target: { type: 'person', id: fx.actorPerson.id },
+        await fx.ctx.getService(GalleryPeopleService).mergeScopedPeople(factory.auth({ user: fx.actor }), {
+          target: { type: 'person', id: fx.actorPerson.personGroupId },
           sources: [{ type: 'space-person', id: fx.spacePerson.id, spaceId: fx.space.id }],
         });
 
@@ -3506,7 +3679,7 @@ describe('People identity RBAC projection', () => {
       await fx.ctx.database
         .updateTable('person')
         .set({ name: 'Actor Alice', birthDate: '1990-01-01' })
-        .where('id', '=', fx.actorPerson.id)
+        .where('personGroupId', '=', fx.actorPerson.personGroupId)
         .execute();
       await fx.ctx.database
         .updateTable('shared_space_person')
@@ -3523,8 +3696,8 @@ describe('People identity RBAC projection', () => {
         .where('id', '=', fx.spacePerson.id)
         .execute();
 
-      await fx.sut.mergeScopedPeople(factory.auth({ user: fx.actor }), {
-        target: { type: 'person', id: fx.actorPerson.id },
+      await fx.ctx.getService(GalleryPeopleService).mergeScopedPeople(factory.auth({ user: fx.actor }), {
+        target: { type: 'person', id: fx.actorPerson.personGroupId },
         sources: [{ type: 'space-person', id: fx.spacePerson.id, spaceId: fx.space.id }],
       });
 
@@ -3562,10 +3735,10 @@ describe('People identity RBAC projection', () => {
           name: 'Actor Alice',
           nameSource: 'inherited',
           nameSourceProfileType: 'user-person',
-          nameSourceProfileId: fx.actorPerson.id,
+          nameSourceProfileId: fx.actorPerson.personGroupId,
           birthDateSource: 'inherited',
           birthDateSourceProfileType: 'user-person',
-          birthDateSourceProfileId: fx.actorPerson.id,
+          birthDateSourceProfileId: fx.actorPerson.personGroupId,
         }),
       );
       expect(updatedSpacePerson.nameSourceProfileId).not.toBe(fx.spacePerson.id);
@@ -3579,7 +3752,7 @@ describe('People identity RBAC projection', () => {
       await fx.ctx.database
         .updateTable('person')
         .set({ name: 'Actor Alice', birthDate: '1990-01-01' })
-        .where('id', '=', fx.actorPerson.id)
+        .where('personGroupId', '=', fx.actorPerson.personGroupId)
         .execute();
       await fx.ctx.database
         .updateTable('shared_space_person')
@@ -3587,11 +3760,11 @@ describe('People identity RBAC projection', () => {
           name: 'Old Actor Alice',
           nameSource: 'inherited',
           nameSourceProfileType: 'user-person',
-          nameSourceProfileId: fx.actorPerson.id,
+          nameSourceProfileId: fx.actorPerson.personGroupId,
           birthDate: '1990-01-01',
           birthDateSource: 'inherited',
           birthDateSourceProfileType: 'user-person',
-          birthDateSourceProfileId: fx.actorPerson.id,
+          birthDateSourceProfileId: fx.actorPerson.personGroupId,
         })
         .where('id', '=', fx.spacePerson.id)
         .execute();
@@ -3619,8 +3792,8 @@ describe('People identity RBAC projection', () => {
         .executeTakeFirstOrThrow();
       const targetPerson = await fx.ctx.database
         .selectFrom('person')
-        .select('identityId')
-        .where('id', '=', fx.actorPerson.id)
+        .select(personIdentityId().as('identityId'))
+        .where('personGroupId', '=', fx.actorPerson.personGroupId)
         .executeTakeFirstOrThrow();
 
       expect(detached.identityId).toBe(newIdentityId);
@@ -3640,11 +3813,11 @@ describe('People identity RBAC projection', () => {
     it('user cannot repair a personal profile they do not own', async () => {
       const fx = await setupRepairFixture(SharedSpaceRole.Editor);
       const { person: otherPerson } = await fx.ctx.newPerson({ ownerId: fx.otherUser.id });
-      await fx.faceIdentityRepository.ensurePersonIdentity(otherPerson.id);
+      await fx.faceIdentityRepository.ensurePersonIdentity(otherPerson.personGroupId);
 
       await expect(
-        fx.sut.mergeScopedPeople(factory.auth({ user: fx.actor }), {
-          target: { type: 'person', id: otherPerson.id },
+        fx.ctx.getService(GalleryPeopleService).mergeScopedPeople(factory.auth({ user: fx.actor }), {
+          target: { type: 'person', id: otherPerson.personGroupId },
           sources: [{ type: 'space-person', id: fx.spacePerson.id, spaceId: fx.space.id }],
         }),
       ).rejects.toBeInstanceOf(BadRequestException);
@@ -3655,8 +3828,8 @@ describe('People identity RBAC projection', () => {
       const { user: admin } = await fx.ctx.newUser({ isAdmin: true });
 
       await expect(
-        fx.sut.mergeScopedPeople(factory.auth({ user: admin }), {
-          target: { type: 'person', id: fx.actorPerson.id },
+        fx.ctx.getService(GalleryPeopleService).mergeScopedPeople(factory.auth({ user: admin }), {
+          target: { type: 'person', id: fx.actorPerson.personGroupId },
           sources: [{ type: 'space-person', id: fx.spacePerson.id, spaceId: fx.space.id }],
         }),
       ).rejects.toBeInstanceOf(BadRequestException);
@@ -3672,10 +3845,8 @@ describe('People identity RBAC projection', () => {
     // this now succeeds even with the cross-owner toggle off and even though the actor cannot repair
     // the viewer-only space. The old "inaccessible attached profiles" hard block no longer exists.
     it('re-points another owner’s person and a space profile the actor cannot repair, since neither is collapsed', async () => {
-      const { ctx, sut, faceIdentityRepository } = setup();
-      const metadata = ctx.getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(
-        SystemMetadataRepository,
-      );
+      const { ctx, faceIdentityRepository } = setup();
+      const metadata = ctx.getMock(SystemMetadataRepository);
       metadata.get.mockResolvedValue({
         server: { mergePeopleAcrossOwners: false },
         machineLearning: { facialRecognition: { minFaces: 1 } },
@@ -3687,7 +3858,7 @@ describe('People identity RBAC projection', () => {
 
       // Actor's own person -> target identity (resolvable).
       const { person: actorPerson } = await ctx.newPerson({ ownerId: actor.id, name: 'Actor Alice' });
-      const targetIdentity = await faceIdentityRepository.ensurePersonIdentity(actorPerson.id);
+      const targetIdentity = await faceIdentityRepository.ensurePersonIdentity(actorPerson.personGroupId);
 
       // A space the actor can repair (Editor) surfaces the source as a space-person the actor resolves.
       const { space: accessibleSpace } = await ctx.newSharedSpace({ createdById: stranger.id });
@@ -3712,14 +3883,10 @@ describe('People identity RBAC projection', () => {
         .returningAll()
         .executeTakeFirstOrThrow();
       const { person: otherOwnerPerson } = await ctx.newPerson({ ownerId: otherOwner.id, name: 'Ada' });
-      await ctx.database
-        .updateTable('person')
-        .set({ identityId: sourceIdentity.id })
-        .where('id', '=', otherOwnerPerson.id)
-        .execute();
+      await updatePersonForTest(ctx.database, otherOwnerPerson.personGroupId, { identityId: sourceIdentity.id });
 
-      await sut.mergeScopedPeople(factory.auth({ user: actor }), {
-        target: { type: 'person', id: actorPerson.id },
+      await ctx.getService(GalleryPeopleService).mergeScopedPeople(factory.auth({ user: actor }), {
+        target: { type: 'person', id: actorPerson.personGroupId },
         sources: [{ type: 'space-person', id: sourceSpacePerson.id, spaceId: accessibleSpace.id }],
       });
 
@@ -3728,8 +3895,8 @@ describe('People identity RBAC projection', () => {
       // are never gated — not even by the (here, disabled) cross-owner toggle.
       const otherOwnerPersonAfter = await ctx.database
         .selectFrom('person')
-        .select('identityId')
-        .where('id', '=', otherOwnerPerson.id)
+        .select(personIdentityId().as('identityId'))
+        .where('personGroupId', '=', otherOwnerPerson.personGroupId)
         .executeTakeFirstOrThrow();
       expect(otherOwnerPersonAfter.identityId).toBe(targetIdentity.id);
 
@@ -3754,18 +3921,16 @@ describe('People identity RBAC projection', () => {
       mergePeopleAcrossOwners?: boolean;
     }) => {
       const { ctx, sut, faceIdentityRepository } = setup();
-      ctx
-        .getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository)
-        .get.mockResolvedValue({
-          server: { mergePeopleAcrossOwners: options.mergePeopleAcrossOwners ?? true },
-          machineLearning: { facialRecognition: { minFaces: 1 } },
-        } as any);
+      ctx.getMock(SystemMetadataRepository).get.mockResolvedValue({
+        server: { mergePeopleAcrossOwners: options.mergePeopleAcrossOwners ?? true },
+        machineLearning: { facialRecognition: { minFaces: 1 } },
+      } as any);
 
       const { user: actor } = await ctx.newUser();
       const { user: stranger } = await ctx.newUser();
 
       const { person: actorPerson } = await ctx.newPerson({ ownerId: actor.id, name: 'Actor Alice' });
-      const targetIdentity = await faceIdentityRepository.ensurePersonIdentity(actorPerson.id);
+      const targetIdentity = await faceIdentityRepository.ensurePersonIdentity(actorPerson.personGroupId);
 
       // A space the actor edits surfaces the resolvable source.
       const { space: accessibleSpace } = await ctx.newSharedSpace({ createdById: stranger.id });
@@ -3800,8 +3965,8 @@ describe('People identity RBAC projection', () => {
       fx: Awaited<ReturnType<typeof setupFanOutSpaceCollapse>>,
       confirmCrossOwner?: boolean,
     ) =>
-      fx.sut.mergeScopedPeople(factory.auth({ user: fx.actor }), {
-        target: { type: 'person', id: fx.actorPerson.id },
+      fx.ctx.getService(GalleryPeopleService).mergeScopedPeople(factory.auth({ user: fx.actor }), {
+        target: { type: 'person', id: fx.actorPerson.personGroupId },
         sources: [{ type: 'space-person', id: fx.sourceSpacePerson.id, spaceId: fx.accessibleSpace.id }],
         ...(confirmCrossOwner && { confirmCrossOwner: true }),
       });
@@ -3822,7 +3987,7 @@ describe('People identity RBAC projection', () => {
 
         // Nothing destroyed: the fan-out space still has both profiles, the source still on its own identity.
         const { count } = await spaceProfileCount(fx.ctx, fx.fanOutSourceProfile.spaceId);
-        expect(Number(count)).toBe(2);
+        expect(count).toBe(2);
         const sourceAfter = await fx.ctx.database
           .selectFrom('shared_space_person')
           .select('identityId')
@@ -3839,7 +4004,7 @@ describe('People identity RBAC projection', () => {
 
       // Unconfirmed: still nothing destroyed.
       const { count } = await spaceProfileCount(fx.ctx, fx.fanOutSourceProfile.spaceId);
-      expect(Number(count)).toBe(2);
+      expect(count).toBe(2);
     });
 
     it('commits a fan-out collapse in an un-editable space once the toggle is on and the merge is confirmed', async () => {
@@ -3849,7 +4014,7 @@ describe('People identity RBAC projection', () => {
 
       // The collapse committed: the fan-out space is down to one profile, on the surviving identity.
       const { count } = await spaceProfileCount(fx.ctx, fx.fanOutSourceProfile.spaceId);
-      expect(Number(count)).toBe(1);
+      expect(count).toBe(1);
     });
 
     it.each([SharedSpaceRole.Owner, SharedSpaceRole.Editor])(
@@ -3861,7 +4026,7 @@ describe('People identity RBAC projection', () => {
 
         // The collapse committed: the fan-out space is down to one profile, on the surviving identity.
         const { count } = await spaceProfileCount(fx.ctx, fx.fanOutSourceProfile.spaceId);
-        expect(Number(count)).toBe(1);
+        expect(count).toBe(1);
       },
     );
 
@@ -3870,19 +4035,17 @@ describe('People identity RBAC projection', () => {
     // blocked while the toggle is off (#733 review P1).
     it('blocks the classic person merge when its fan-out would collapse an un-editable space and the toggle is off', async () => {
       const { ctx, sut, faceIdentityRepository } = setup();
-      ctx
-        .getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository)
-        .get.mockResolvedValue({
-          server: { mergePeopleAcrossOwners: false },
-          machineLearning: { facialRecognition: { minFaces: 1 } },
-        } as any);
+      ctx.getMock(SystemMetadataRepository).get.mockResolvedValue({
+        server: { mergePeopleAcrossOwners: false },
+        machineLearning: { facialRecognition: { minFaces: 1 } },
+      } as any);
 
       const { user: actor } = await ctx.newUser();
       const { user: stranger } = await ctx.newUser();
       const { person: personA } = await ctx.newPerson({ ownerId: actor.id, name: 'A' });
-      const identityT = await faceIdentityRepository.ensurePersonIdentity(personA.id);
+      const identityT = await faceIdentityRepository.ensurePersonIdentity(personA.personGroupId);
       const { person: personB } = await ctx.newPerson({ ownerId: actor.id, name: 'B' });
-      const identityS = await faceIdentityRepository.ensurePersonIdentity(personB.id);
+      const identityS = await faceIdentityRepository.ensurePersonIdentity(personB.personGroupId);
 
       const { space: viewerSpace } = await ctx.newSharedSpace({ createdById: stranger.id });
       await ctx.newSharedSpaceMember({ spaceId: viewerSpace.id, userId: stranger.id, role: SharedSpaceRole.Owner });
@@ -3896,7 +4059,7 @@ describe('People identity RBAC projection', () => {
         .execute();
 
       await expect(
-        sut.mergePerson(factory.auth({ user: actor }), personA.id, { ids: [personB.id] }),
+        sut.mergePerson(factory.auth({ user: actor }), personA.personGroupId, { ids: [personB.personGroupId] }),
       ).rejects.toBeInstanceOf(ForbiddenException);
     });
 
@@ -3945,7 +4108,7 @@ describe('People identity RBAC projection', () => {
         .select((eb) => eb.fn.countAll<number>().as('count'))
         .where('spaceId', '=', viewerSpace.id)
         .executeTakeFirstOrThrow();
-      expect(Number(count)).toBe(2);
+      expect(count).toBe(2);
     });
   });
 });

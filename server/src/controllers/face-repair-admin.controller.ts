@@ -1,27 +1,39 @@
-import { Body, Controller, Delete, Get, Next, Param, ParseUUIDPipe, Post, Query, Res } from '@nestjs/common';
-import { ApiTags } from '@nestjs/swagger';
-import { NextFunction, Response } from 'express';
-import { Endpoint, HistoryBuilder } from 'src/decorators';
-import { AuthDto } from 'src/dtos/auth.dto';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpStatus,
+  Next,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Query,
+  Res,
+} from '@nestjs/common';
+import { ApiResponse, ApiTags } from '@nestjs/swagger';
+import type { NextFunction, Response } from 'express';
+import { Endpoint, HistoryBuilder } from 'src/decorators.js';
+import type { AuthDto } from 'src/dtos/auth.dto.js';
 import {
   FaceRepairClusterFacesRequestDto,
   FaceRepairClusterFacesResponseDto,
   FaceRepairDeclineCreatedDto,
   FaceRepairDeclineListDto,
-  FaceRepairDeclineRemovedDto,
   FaceRepairDeclineRemoveRequestDto,
+  FaceRepairDeclineRemovedDto,
   FaceRepairDeclineRequestDto,
   FaceRepairOwnerPeopleQueryDto,
   FaceRepairOwnerPeopleResponseDto,
-  FaceRepairOwnerPersonCreatedResponseDto,
   FaceRepairOwnerPersonCreateRequestDto,
+  FaceRepairOwnerPersonCreatedResponseDto,
   FaceRepairPersonFacesDto,
   FaceRepairPersonMetadataResponseDto,
   FaceRepairRequestDto,
   FaceRepairResolutionsListDto,
   FaceRepairResolutionsQueryDto,
-  FaceRepairResolutionsRemovedDto,
   FaceRepairResolutionsRemoveRequestDto,
+  FaceRepairResolutionsRemovedDto,
   FaceRepairResolveRequestDto,
   FaceRepairResolveResponseDto,
   FaceRepairResponseDto,
@@ -30,12 +42,12 @@ import {
   FaceRepairScanTriggerRequestDto,
   FaceRepairScanTriggerResponseDto,
   FaceRepairUnconfirmRequestDto,
-} from 'src/dtos/face-repair.dto';
-import { ApiTag } from 'src/enum';
-import { Auth, Authenticated, FileResponse } from 'src/middleware/auth.guard';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { FaceRepairService } from 'src/services/face-repair.service';
-import { sendFile } from 'src/utils/file';
+} from 'src/dtos/face-repair.dto.js';
+import { ApiTag } from 'src/enum.js';
+import { Auth, Authenticated, FileResponse } from 'src/middleware/auth.guard.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { FaceRepairService } from 'src/services/face-repair.service.js';
+import { sendFile } from 'src/utils/file.js';
 
 @ApiTags(ApiTag.Faces)
 @Controller('admin/face-repair')
@@ -67,9 +79,23 @@ export class FaceRepairAdminController {
 
   @Get('scan/latest')
   @Authenticated({ admin: true })
+  @ApiResponse({ status: 200, description: 'The latest face-repair scan', type: FaceRepairScanStatusDto })
+  @ApiResponse({ status: 204, description: 'This instance has never run a face-repair scan' })
   @Endpoint({ summary: 'Get the latest face-repair scan', history: new HistoryBuilder().added('v1') })
-  getLatestScan(): Promise<FaceRepairScanStatusDto | null> {
-    return this.service.getLatestScanStatus() as Promise<FaceRepairScanStatusDto | null>;
+  async getLatestScan(
+    @Auth() auth: AuthDto,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<FaceRepairScanStatusDto | undefined> {
+    const scan = (await this.service.getLatestScanStatus(auth.user.id)) as FaceRepairScanStatusDto | null;
+    if (!scan) {
+      // A fresh instance has never scanned. Returning `null` made Nest emit a 200 with an empty body and
+      // no content-type, which immich-31006's `jsonOnly` fetch guard now rejects as a malformed response —
+      // the admin console then rendered its load-error state instead of the first-run empty state.
+      // 204 is the honest representation of "no scan yet", and the guard passes it through untouched.
+      res.status(HttpStatus.NO_CONTENT);
+      return;
+    }
+    return scan;
   }
 
   @Get('scan/defaults')
@@ -85,7 +111,11 @@ export class FaceRepairAdminController {
   getFaceRepairPersonFaces(
     @Param('personId', new ParseUUIDPipe({ version: '4' })) personId: string,
   ): Promise<FaceRepairPersonFacesDto> {
-    return this.service.getPersonFlaggedFaces(personId) as Promise<FaceRepairPersonFacesDto>;
+    // #1061: the service keeps localDateTime as a Date (repository/DB shape); the DTO schema declares it a
+    // string (serialized over the wire). The array-of-objects shape defeats the direct cast's "sufficient
+    // overlap" check the way the scalar fields on FaceRepairScanStatusDto do not, so route through unknown
+    // like getFaceRepairDeclines below.
+    return this.service.getPersonFlaggedFaces(personId) as unknown as Promise<FaceRepairPersonFacesDto>;
   }
 
   @Post('scan/person/:personId/cluster-faces')
@@ -98,7 +128,11 @@ export class FaceRepairAdminController {
     @Param('personId', new ParseUUIDPipe({ version: '4' })) personId: string,
     @Body() dto: FaceRepairClusterFacesRequestDto,
   ): Promise<FaceRepairClusterFacesResponseDto> {
-    return this.service.getClusterFaces(personId, dto) as Promise<FaceRepairClusterFacesResponseDto>;
+    // #1061: same Date-vs-string split as getFaceRepairPersonFaces above — the service keeps localDateTime
+    // as a Date (repository/DB shape), the DTO schema declares it a string (serialized over the wire), and
+    // that mismatch sitting inside the `faces` array element defeats the direct cast's "sufficient overlap"
+    // check the way scalar fields do not. Route through unknown like getFaceRepairDeclines below.
+    return this.service.getClusterFaces(personId, dto) as unknown as Promise<FaceRepairClusterFacesResponseDto>;
   }
 
   // Slice 3 (manual face review): the manual review page has no scan to read personName/ownerId off. Does not
@@ -108,9 +142,10 @@ export class FaceRepairAdminController {
   @Authenticated({ admin: true })
   @Endpoint({ summary: 'Get a person for manual review', history: new HistoryBuilder().added('v1') })
   getFaceRepairPersonMetadata(
+    @Auth() auth: AuthDto,
     @Param('personId', new ParseUUIDPipe({ version: '4' })) personId: string,
   ): Promise<FaceRepairPersonMetadataResponseDto> {
-    return this.service.getPersonMetadata(personId) as Promise<FaceRepairPersonMetadataResponseDto>;
+    return this.service.getPersonMetadata(personId, auth.user.id) as Promise<FaceRepairPersonMetadataResponseDto>;
   }
 
   @Post('resolve')
@@ -133,8 +168,8 @@ export class FaceRepairAdminController {
   @Get('decline')
   @Authenticated({ admin: true })
   @Endpoint({ summary: 'List face-repair declines', history: new HistoryBuilder().added('v1') })
-  getFaceRepairDeclines(): Promise<FaceRepairDeclineListDto> {
-    return this.service.listDeclines() as unknown as Promise<FaceRepairDeclineListDto>;
+  getFaceRepairDeclines(@Auth() auth: AuthDto): Promise<FaceRepairDeclineListDto> {
+    return this.service.listDeclines(auth.user.id) as unknown as Promise<FaceRepairDeclineListDto>;
   }
 
   @Delete('decline')
@@ -155,8 +190,11 @@ export class FaceRepairAdminController {
     summary: 'List face-repair resolutions (negative verdicts from both engines)',
     history: new HistoryBuilder().added('v1'),
   })
-  getFaceRepairResolutions(@Query() dto: FaceRepairResolutionsQueryDto): Promise<FaceRepairResolutionsListDto> {
-    return this.service.listResolutions(dto);
+  getFaceRepairResolutions(
+    @Auth() auth: AuthDto,
+    @Query() dto: FaceRepairResolutionsQueryDto,
+  ): Promise<FaceRepairResolutionsListDto> {
+    return this.service.listResolutions(dto, auth.user.id);
   }
 
   @Post('resolutions/remove')
@@ -185,10 +223,11 @@ export class FaceRepairAdminController {
     history: new HistoryBuilder().added('v1'),
   })
   getFaceRepairOwnerPeople(
+    @Auth() auth: AuthDto,
     @Param('ownerId', new ParseUUIDPipe({ version: '4' })) ownerId: string,
     @Query() dto: FaceRepairOwnerPeopleQueryDto,
   ): Promise<FaceRepairOwnerPeopleResponseDto> {
-    return this.service.searchOwnerPeople(ownerId, dto) as Promise<FaceRepairOwnerPeopleResponseDto>;
+    return this.service.searchOwnerPeople(ownerId, dto, auth.user.id) as Promise<FaceRepairOwnerPeopleResponseDto>;
   }
 
   @Post('owner/:ownerId/people')
@@ -217,5 +256,20 @@ export class FaceRepairAdminController {
     @Param('assetFaceId', new ParseUUIDPipe({ version: '4' })) assetFaceId: string,
   ): Promise<void> {
     await sendFile(res, next, () => this.service.getAdminFaceThumbnail(assetFaceId), this.logger);
+  }
+
+  // The source photo behind a face crop (#1061). Admin-gated and face-keyed for exactly the reason the
+  // thumbnail above is: the console repairs clusters in other people's libraries, and the owner-scoped
+  // asset routes enforce Permission.AssetView with no admin bypass, so they would 403 on the main case.
+  @Get('faces/:assetFaceId/preview')
+  @FileResponse()
+  @Authenticated({ admin: true })
+  @Endpoint({ summary: 'Get an admin face-repair source photo', history: new HistoryBuilder().added('v1') })
+  async getFaceRepairFacePreview(
+    @Res() res: Response,
+    @Next() next: NextFunction,
+    @Param('assetFaceId', new ParseUUIDPipe({ version: '4' })) assetFaceId: string,
+  ): Promise<void> {
+    await sendFile(res, next, () => this.service.getAdminFacePreview(assetFaceId), this.logger);
   }
 }

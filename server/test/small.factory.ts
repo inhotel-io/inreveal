@@ -1,3 +1,5 @@
+import { v4, v7 } from 'uuid';
+import { expect } from 'vitest';
 import {
   Activity,
   Album,
@@ -22,15 +24,13 @@ import {
   UserAdmin,
   UserGroup,
   UserGroupMember,
-} from 'src/database';
-import { AuthDto } from 'src/dtos/auth.dto';
-import { AssetEditAction, AssetEditActionItem, MirrorAxis } from 'src/dtos/editing.dto';
-import { QueueStatisticsDto } from 'src/dtos/queue.dto';
-import { AssetFileType, AssetOrder, Permission, SharedSpaceRole, UserMetadataKey, UserStatus } from 'src/enum';
-import { UserMetadataItem } from 'src/types';
-import { UserFactory } from 'test/factories/user.factory';
-import { v4, v7 } from 'uuid';
-import { expect } from 'vitest';
+} from 'src/database.js';
+import { AuthDto } from 'src/dtos/auth.dto.js';
+import { AssetEditAction, AssetEditActionItem, MirrorAxis } from 'src/dtos/editing.dto.js';
+import { QueueStatisticsDto } from 'src/dtos/queue.dto.js';
+import { AssetFileType, AssetOrder, Permission, SharedSpaceRole, UserMetadataKey, UserStatus } from 'src/enum.js';
+import { UserMetadataItem } from 'src/types.js';
+import { UserFactory } from 'test/factories/user.factory.js';
 
 export const newUuid = () => v4();
 export const newUuids = () => Array.from({ length: 100 }, () => 0).map(() => newUuid());
@@ -49,7 +49,7 @@ const authFactory = ({
   user,
 }: {
   apiKey?: Partial<AuthApiKey>;
-  session?: { id?: string; hasElevatedPermission?: boolean; oauthBearerToken?: string | null };
+  session?: { id?: string; hasElevatedPermission?: boolean; explicit?: boolean; oauthBearerToken?: string | null };
   user?: Omit<
     Partial<UserAdmin>,
     'createdAt' | 'updatedAt' | 'deletedAt' | 'fileCreatedAt' | 'fileModifiedAt' | 'localDateTime' | 'profileChangedAt'
@@ -70,6 +70,7 @@ const authFactory = ({
     auth.session = {
       id: session.id ?? newUuid(),
       hasElevatedPermission: session.hasElevatedPermission ?? false,
+      explicit: session.explicit ?? false,
     };
   }
 
@@ -195,6 +196,7 @@ const userFactory = (user: Partial<User> = {}) => ({
 const userAdminFactory = (user: Partial<UserAdmin> = {}) => {
   const {
     id = newUuid(),
+    clusterGroupId = newUuid(),
     name = 'Test User',
     email = 'test@immich.cloud',
     profileImagePath = '',
@@ -206,7 +208,7 @@ const userAdminFactory = (user: Partial<UserAdmin> = {}) => {
     createdAt = newDate(),
     updatedAt = newDate(),
     deletedAt = null,
-    oauthId = '',
+    oauthId = null,
     quotaSizeInBytes = null,
     quotaUsageInBytes = 0,
     status = UserStatus.Active,
@@ -214,6 +216,7 @@ const userAdminFactory = (user: Partial<UserAdmin> = {}) => {
   } = user;
   return {
     id,
+    clusterGroupId,
     name,
     email,
     profileImagePath,
@@ -283,6 +286,8 @@ const versionHistoryFactory = () => ({
   version: '1.123.45',
 });
 
+// gallery-fork: upstream removed this factory in #30772 as unused on their side, but the
+// fork's metadata.service.spec.ts still drives sidecar-write cases through it.
 const assetSidecarWriteFactory = () => {
   const id = newUuid();
   return {
@@ -325,10 +330,12 @@ const assetOcrFactory = (
     textScore?: number;
     text?: string;
     isVisible?: boolean;
+    updatedAt?: Date;
   } = {},
 ) => ({
   id: newUuid(),
   updateId: newUuidV7(),
+  updatedAt: newDate(),
   assetId: newUuid(),
   x1: 0.1,
   y1: 0.2,
@@ -377,7 +384,7 @@ const personFactory = (person?: Partial<Person>): Person => ({
   color: null,
   createdAt: newDate(),
   faceAssetId: null,
-  id: newUuid(),
+  personGroupId: newUuid(),
   identityId: null,
   isFavorite: false,
   isHidden: false,
@@ -391,7 +398,9 @@ const personFactory = (person?: Partial<Person>): Person => ({
   ...person,
 });
 
-const sharedSpaceFactory = (data: Partial<SharedSpace> = {}): SharedSpace => ({
+type SharedSpaceRow = SharedSpace & { editorsCanAddMembers: boolean | null; editorsCanChangeRoles: boolean | null };
+
+const sharedSpaceFactory = (data: Partial<SharedSpaceRow> = {}): SharedSpaceRow => ({
   id: newUuid(),
   name: 'Test Space',
   description: null,
@@ -401,6 +410,8 @@ const sharedSpaceFactory = (data: Partial<SharedSpace> = {}): SharedSpace => ({
   thumbnailCropY: null,
   faceRecognitionEnabled: true,
   petsEnabled: true,
+  editorsCanAddMembers: null,
+  editorsCanChangeRoles: null,
   lastActivityAt: null,
   createdAt: newDate(),
   updatedAt: newDate(),
@@ -416,6 +427,7 @@ const sharedSpaceMemberFactory = (data: Partial<SharedSpaceMember> = {}): Shared
   joinedAt: newDate(),
   showInTimeline: true,
   sharePersonMetadata: true,
+  shareFavorites: false,
   lastViewedAt: null,
   createdAt: newDate(),
   updatedAt: newDate(),
@@ -443,6 +455,8 @@ const sharedSpacePersonFactory = (data: Partial<SharedSpacePerson> = {}): Shared
   isHidden: false,
   type: 'person',
   birthDate: null,
+  nameSetById: null,
+  birthDateSetById: null,
   birthDateSource: 'none',
   birthDateSourceProfileId: null,
   birthDateSourceProfileType: null,
@@ -470,6 +484,7 @@ const sharedSpacePersonAliasFactory = (data: Partial<SharedSpacePersonAlias> = {
   personId: newUuid(),
   userId: newUuid(),
   alias: 'Alias Name',
+  updateId: newUuidV7(),
   ...data,
 });
 
@@ -559,7 +574,7 @@ export const factory = {
     badRequest: (message: any = null) => ({
       message: message ?? expect.anything(),
     }),
-    validationError: (errors?: ReadonlyArray<{ path: ReadonlyArray<string | number>; message: string }>) => ({
+    validationError: (errors?: ReadonlyArray<{ path: ReadonlyArray<string>; message: string }>) => ({
       message: 'Validation failed',
       errors: errors ? expect.arrayContaining(errors.map((e) => expect.objectContaining(e))) : expect.any(Array),
     }),

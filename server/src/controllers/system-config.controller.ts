@@ -1,11 +1,12 @@
-import { Body, Controller, Get, Put } from '@nestjs/common';
+import { Body, Controller, Get, Put, UseInterceptors } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
-import { Endpoint, HistoryBuilder } from 'src/decorators';
-import { SystemConfigDto, SystemConfigTemplateStorageOptionDto } from 'src/dtos/system-config.dto';
-import { ApiTag, Permission } from 'src/enum';
-import { Authenticated } from 'src/middleware/auth.guard';
-import { StorageTemplateService } from 'src/services/storage-template.service';
-import { SystemConfigService } from 'src/services/system-config.service';
+import { Endpoint, HistoryBuilder } from 'src/decorators.js';
+import { AdminConfigDto, ConfigTemplateStorageOptionDto } from 'src/dtos/config.dto.js';
+import { ApiTag, Permission } from 'src/enum.js';
+import { UpstreamConfigBodyInterceptor } from 'src/gallery/middleware/upstream-config-body.interceptor.js';
+import { Authenticated } from 'src/middleware/auth.guard.js';
+import { StorageTemplateService } from 'src/services/storage-template.service.js';
+import { SystemConfigService } from 'src/services/system-config.service.js';
 
 @ApiTags(ApiTag.SystemConfig)
 @Controller('system-config')
@@ -20,10 +21,14 @@ export class SystemConfigController {
   @Endpoint({
     summary: 'Get system configuration',
     description: 'Retrieve the current system configuration.',
-    history: new HistoryBuilder().added('v1').beta('v1').stable('v2'),
+    history: new HistoryBuilder()
+      .added('v1')
+      .beta('v1')
+      .stable('v2')
+      .deprecated('v3.2.0', { replacementId: 'getAdminConfig' }),
   })
-  getConfig(): Promise<SystemConfigDto> {
-    return this.service.getSystemConfig();
+  getConfig(): Promise<AdminConfigDto> {
+    return this.service.getAdminConfig();
   }
 
   @Get('defaults')
@@ -31,10 +36,14 @@ export class SystemConfigController {
   @Endpoint({
     summary: 'Get system configuration defaults',
     description: 'Retrieve the default values for the system configuration.',
-    history: new HistoryBuilder().added('v1').beta('v1').stable('v2'),
+    history: new HistoryBuilder()
+      .added('v1')
+      .beta('v1')
+      .stable('v2')
+      .deprecated('v3.2.0', { replacementId: 'getAdminConfigDefaults' }),
   })
-  getConfigDefaults(): SystemConfigDto {
-    return this.service.getDefaults();
+  getConfigDefaults(): AdminConfigDto {
+    return this.service.getAdminConfigDefaults();
   }
 
   @Put()
@@ -42,10 +51,15 @@ export class SystemConfigController {
   @Endpoint({
     summary: 'Update system configuration',
     description: 'Update the system configuration with a new system configuration.',
-    history: new HistoryBuilder().added('v1').beta('v1').stable('v2'),
+    history: new HistoryBuilder()
+      .added('v1')
+      .beta('v1')
+      .stable('v2')
+      .deprecated('v3.2.0', { replacementId: 'updateAdminConfig' }),
   })
-  updateConfig(@Body() dto: SystemConfigDto): Promise<SystemConfigDto> {
-    return this.service.updateSystemConfig(dto);
+  @UseInterceptors(UpstreamConfigBodyInterceptor)
+  updateConfig(@Body() dto: AdminConfigDto): Promise<AdminConfigDto> {
+    return this.service.updateAdminConfig(dto);
   }
 
   @Get('storage-template-options')
@@ -53,9 +67,13 @@ export class SystemConfigController {
   @Endpoint({
     summary: 'Get storage template options',
     description: 'Retrieve exemplary storage template options.',
-    history: new HistoryBuilder().added('v1').beta('v1').stable('v2'),
+    history: new HistoryBuilder()
+      .added('v1')
+      .beta('v1')
+      .stable('v2')
+      .deprecated('v4.0.0', { replacementId: 'getAdminStorageTemplateOptions' }),
   })
-  getStorageTemplateOptions(): SystemConfigTemplateStorageOptionDto {
+  getStorageTemplateOptions(): ConfigTemplateStorageOptionDto {
     return this.storageTemplateService.getStorageTemplateOptions();
   }
 }

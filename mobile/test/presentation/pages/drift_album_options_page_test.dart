@@ -7,6 +7,7 @@ import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/album/album.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/models/user.model.dart';
@@ -14,14 +15,13 @@ import 'package:immich_mobile/domain/services/remote_album.service.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/domain/services/user.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
 import 'package:immich_mobile/models/auth/auth_state.model.dart';
-import 'package:immich_mobile/presentation/pages/drift_album_options.page.dart';
+import 'package:immich_mobile/presentation/pages/album_options.page.dart';
 import 'package:immich_mobile/providers/auth.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/album.provider.dart';
 import 'package:immich_mobile/providers/user.provider.dart';
-import 'package:immich_mobile/repositories/drift_album_api_repository.dart';
+import 'package:immich_mobile/repositories/album_api_repository.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:openapi/api.dart' as api;
 // easy_localization initializes shared_preferences internally; tests need the mock initializer.
@@ -32,13 +32,12 @@ class _MockRemoteAlbumService extends Mock implements RemoteAlbumService {}
 
 class _MockUserService extends Mock implements UserService {}
 
-class _MockDriftAlbumApiRepository extends Mock implements DriftAlbumApiRepository {}
+class _MockDriftAlbumApiRepository extends Mock implements AlbumApiRepository {}
 
 class _MockAuthNotifier extends StateNotifier<AuthState> with Mock implements AuthNotifier {
   _MockAuthNotifier(String userId)
     : super(
         AuthState(
-          deviceId: 'device-1',
           userId: userId,
           userEmail: '$userId@test.dev',
           name: userId,
@@ -58,6 +57,7 @@ class _StubCurrentUserNotifier extends CurrentUserProvider {
 UserDto _user(String id) => UserDto(id: id, email: '$id@example.com', name: id, profileChangedAt: DateTime(2024));
 
 RemoteAlbum _albumFixture(String ownerId) => RemoteAlbum(
+  isPinned: false,
   id: 'album-1',
   name: 'Test Album',
   ownerId: ownerId,
@@ -80,7 +80,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     await EasyLocalization.ensureInitialized();
     db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
-    await StoreService.init(storeRepository: DriftStoreRepository(db), listenUpdates: false);
+    await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
   });
 
   setUp(() async {
@@ -118,16 +118,16 @@ void main() {
           authProvider.overrideWith((ref) => _MockAuthNotifier(currentUserId)),
           remoteAlbumServiceProvider.overrideWithValue(albumService),
           currentUserProvider.overrideWith((ref) => _StubCurrentUserNotifier(userService, owner)),
-          driftAlbumApiRepositoryProvider.overrideWithValue(albumApiRepo),
+          albumApiRepositoryProvider.overrideWithValue(albumApiRepo),
         ],
         child: EasyLocalization(
           supportedLocales: const [Locale('en')],
-          path: '../i18n',
+          path: '../i18n/gallery/merged',
           fallbackLocale: const Locale('en'),
           startLocale: const Locale('en'),
           child: MaterialApp(
             locale: const Locale('en'),
-            home: DriftAlbumOptionsPage(album: album),
+            home: AlbumOptionsPage(album: album),
           ),
         ),
       ),

@@ -2,21 +2,21 @@ import {
   Column,
   CreateDateColumn,
   ForeignKeyColumn,
-  Generated,
   PrimaryGeneratedColumn,
   Table,
   Timestamp,
   TriggerFunction,
   UpdateDateColumn,
+  type Generated,
 } from '@immich/sql-tools';
-import { CreateIdColumn, UpdatedAtTrigger, UpdateIdColumn } from 'src/decorators';
+import { CreateIdColumn, UpdateIdColumn, UpdatedAtTrigger } from 'src/decorators.js';
 import {
   shared_space_delete_album_audit,
   shared_space_delete_audit,
   shared_space_delete_library_audit,
-} from 'src/schema/functions';
-import { AssetTable } from 'src/schema/tables/asset.table';
-import { UserTable } from 'src/schema/tables/user.table';
+} from 'src/schema/functions.js';
+import { AssetTable } from 'src/schema/tables/asset.table.js';
+import { UserTable } from 'src/schema/tables/user.table.js';
 
 @Table('shared_space')
 @UpdatedAtTrigger('shared_space_updatedAt')
@@ -76,6 +76,12 @@ export class SharedSpaceTable {
 
   @Column({ type: 'boolean', default: true })
   petsEnabled!: Generated<boolean>;
+
+  @Column({ type: 'boolean', nullable: true })
+  editorsCanAddMembers!: boolean | null;
+
+  @Column({ type: 'boolean', nullable: true })
+  editorsCanChangeRoles!: boolean | null;
 
   @Column({ type: 'timestamp with time zone', nullable: true })
   lastActivityAt!: Timestamp | null;

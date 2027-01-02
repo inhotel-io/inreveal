@@ -1,23 +1,12 @@
-import { createZodDto } from 'nestjs-zod';
-import { Memory } from 'src/database';
-import { HistoryBuilder } from 'src/decorators';
-import { AssetResponseSchema, mapAsset } from 'src/dtos/asset-response.dto';
-import { AuthDto } from 'src/dtos/auth.dto';
-import { AssetOrderWithRandomSchema, MemoryType, MemoryTypeSchema } from 'src/enum';
-import { AnyMemoryData, MemoryDataOf } from 'src/types';
-import { isoDatetimeToDate, isoDateToDate, nonEmptyPartial, stringToBool } from 'src/validation';
+import { createZodDto } from '@immich/nestjs-standard-schema/zod';
 import z from 'zod';
-
-const MemorySearchSchema = z
-  .object({
-    type: MemoryTypeSchema.optional(),
-    for: isoDateToDate.optional().describe('Filter by date'),
-    isTrashed: stringToBool.optional().describe('Include trashed memories'),
-    isSaved: stringToBool.optional().describe('Filter by saved status'),
-    size: z.coerce.number().int().min(1).optional().describe('Number of memories to return'),
-    order: AssetOrderWithRandomSchema.optional(),
-  })
-  .meta({ id: 'MemorySearchDto' });
+import { Memory } from 'src/database.js';
+import { HistoryBuilder } from 'src/decorators.js';
+import { AssetResponseSchema, mapAsset } from 'src/dtos/asset-response.dto.js';
+import { AuthDto } from 'src/dtos/auth.dto.js';
+import { AssetOrderWithRandomSchema, MemoryType, MemoryTypeSchema } from 'src/enum.js';
+import type { AnyMemoryData, MemoryDataOf } from 'src/types.js';
+import { isoDateToDate, isoDatetimeToDate, nonEmptyPartial, stringToBool } from 'src/validation.js';
 
 const OnThisDaySchema = z
   .object({
@@ -65,48 +54,63 @@ const MemoryCreateSchema = z
     error: 'Invalid input: expected number, received undefined',
     path: ['data', 'year'],
   })
+  // immich-30831: a birthday memory must name its person. Same issues as upstream's
+  // superRefine so its controller spec passes verbatim; the fork keeps `data` free-form.
+  .superRefine((dto, ctx) => {
+    if (dto.type !== MemoryType.Birthday) {
+      return;
+    }
+    for (const key of ['personId', 'personName'] as const) {
+      if (dto.data[key] === undefined) {
+        ctx.addIssue({ code: 'custom', path: ['data', key], message: `Required for ${MemoryType.Birthday} memories` });
+      }
+    }
+  })
   .meta({ id: 'MemoryCreateDto' });
 
-const MemoryStatisticsResponseSchema = z
-  .object({
-    total: z.int().describe('Total number of memories'),
-  })
-  .meta({ id: 'MemoryStatisticsResponseDto' });
-
-const MemoryResponseSchema = z
-  .object({
-    id: z.uuidv4().describe('Memory ID'),
-    createdAt: isoDatetimeToDate.describe('Creation date'),
-    updatedAt: isoDatetimeToDate.describe('Last update date'),
-    deletedAt: isoDatetimeToDate.optional().describe('Deletion date'),
-    memoryAt: isoDatetimeToDate.describe('Memory date'),
-    seenAt: isoDatetimeToDate.optional().describe('Date when memory was seen'),
-    showAt: isoDatetimeToDate.optional().describe('Date when memory should be shown'),
-    hideAt: isoDatetimeToDate.optional().describe('Date when memory should be hidden'),
-    ownerId: z.uuidv4().describe('Owner user ID'),
-    type: MemoryTypeSchema,
-    data: MemoryDataSchema,
-    title: z.string().optional().describe('Server-defined display title'),
-    subtitle: z.string().optional().describe('Server-defined display subtitle'),
-    isSaved: z.boolean().describe('Is memory saved'),
-    assets: z.array(AssetResponseSchema),
-  })
-  .meta({ id: 'MemoryResponseDto' });
+export class MemorySearchDto extends createZodDto({
+  id: z.uuidv4().optional().describe('Memory ID'),
+  type: MemoryTypeSchema.optional(),
+  for: isoDateToDate.optional().describe('Filter by date'),
+  isTrashed: stringToBool.optional().describe('Include trashed memories'),
+  isSaved: stringToBool.optional().describe('Filter by saved status'),
+  isUpcoming: stringToBool.optional().describe('Filter by memories that have not been shown yet'),
+  size: z.coerce.number().int().min(1).optional().describe('Number of memories to return'),
+  page: z.coerce.number().int().min(1).optional().describe('Page number'),
+  order: AssetOrderWithRandomSchema.optional(),
+}) {}
 
 export type MemoryDataDto<T extends MemoryType = MemoryType> = MemoryDataOf<T>;
-export type MemoryResponse<T extends MemoryType = MemoryType> = Omit<
-  z.infer<typeof MemoryResponseSchema>,
-  'type' | 'data'
-> & {
+export type MemoryResponse<T extends MemoryType = MemoryType> = Omit<MemoryResponseDto, 'type' | 'data'> & {
   type: T;
   data: MemoryDataDto<T>;
 };
 
-export class MemorySearchDto extends createZodDto(MemorySearchSchema) {}
 export class MemoryUpdateDto extends createZodDto(MemoryUpdateSchema) {}
+
 export class MemoryCreateDto extends createZodDto(MemoryCreateSchema) {}
-export class MemoryStatisticsResponseDto extends createZodDto(MemoryStatisticsResponseSchema) {}
-export class MemoryResponseDto extends createZodDto(MemoryResponseSchema) {}
+
+export class MemoryStatisticsResponseDto extends createZodDto({
+  total: z.int().describe('Total number of memories'),
+}) {}
+
+export class MemoryResponseDto extends createZodDto({
+  id: z.uuidv4().describe('Memory ID'),
+  createdAt: isoDatetimeToDate.describe('Creation date'),
+  updatedAt: isoDatetimeToDate.describe('Last update date'),
+  deletedAt: isoDatetimeToDate.optional().describe('Deletion date'),
+  memoryAt: isoDatetimeToDate.describe('Memory date'),
+  seenAt: isoDatetimeToDate.optional().describe('Date when memory was seen'),
+  showAt: isoDatetimeToDate.optional().describe('Date when memory should be shown'),
+  hideAt: isoDatetimeToDate.optional().describe('Date when memory should be hidden'),
+  ownerId: z.uuidv4().describe('Owner user ID'),
+  type: MemoryTypeSchema,
+  data: MemoryDataSchema,
+  title: z.string().optional().describe('Server-defined display title'),
+  subtitle: z.string().optional().describe('Server-defined display subtitle'),
+  isSaved: z.boolean().describe('Is memory saved'),
+  assets: z.array(AssetResponseSchema),
+}) {}
 
 export const mapMemory = (entity: Memory, auth: AuthDto): MemoryResponseDto => {
   const data = entity.data as AnyMemoryData;

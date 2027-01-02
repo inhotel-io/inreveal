@@ -1,6 +1,6 @@
-import { serverVersion } from 'src/constants';
-import { ImmichEnvironment } from 'src/enum';
-import { configureUserAgent } from 'src/utils/fetch';
+import { serverVersion } from 'src/constants.js';
+import { ImmichEnvironment } from 'src/enum.js';
+import { configureUserAgent } from 'src/utils/fetch.js';
 
 const getUserAgent = async () => {
   const spy = vi.fn().mockResolvedValue(new Response());

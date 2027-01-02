@@ -1,5 +1,5 @@
-import { serverVersion } from 'src/constants';
-import { ImmichEnvironment } from 'src/enum';
+import { serverVersion } from 'src/constants.js';
+import { ImmichEnvironment } from 'src/enum.js';
 
 const environmentLabel: Record<ImmichEnvironment, string> = {
   [ImmichEnvironment.Development]: 'dev',

@@ -1,6 +1,6 @@
 import { AssetMediaResponseDto, LoginResponseDto, PersonResponseDto, SharedSpaceRole } from '@immich/sdk';
-import { createUserDto } from 'src/fixtures';
-import { app, utils } from 'src/utils';
+import { createUserDto } from 'src/fixtures.js';
+import { app, utils } from 'src/utils.js';
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 
@@ -64,8 +64,8 @@ const setupGlobalFaceIdentityE2E = async (): Promise<GlobalFaceIdentityFixture> 
   ]);
 
   const [facesA, facesB] = await Promise.all([
-    Promise.all(assetsA.map((asset) => utils.createFace({ assetId: asset.id, personId: personA.id }))),
-    Promise.all(assetsB.map((asset) => utils.createFace({ assetId: asset.id, personId: personB.id }))),
+    Promise.all(assetsA.map((asset) => utils.createFace({ assetId: asset.id, personGroupId: personA.id }))),
+    Promise.all(assetsB.map((asset) => utils.createFace({ assetId: asset.id, personGroupId: personB.id }))),
   ]);
   const [faceA] = facesA;
   const [faceB] = facesB;
@@ -77,11 +77,10 @@ const setupGlobalFaceIdentityE2E = async (): Promise<GlobalFaceIdentityFixture> 
       [faceA],
     );
     const faceIdentityId = identityResult.rows[0].id as string;
-    await db.query(`UPDATE "person" SET "identityId" = $1 WHERE id IN ($2, $3)`, [
-      faceIdentityId,
-      personA.id,
-      personB.id,
-    ]);
+    await db.query(
+      `INSERT INTO "person_identity" ("personGroupId", "ownerId", "identityId") SELECT "personGroupId", "ownerId", $1 FROM "person" WHERE "personGroupId" IN ($2, $3) ON CONFLICT ("personGroupId") DO UPDATE SET "identityId" = EXCLUDED."identityId"`,
+      [faceIdentityId, personA.id, personB.id],
+    );
     await db.query(
       `INSERT INTO "face_identity_face" ("assetFaceId", "identityId", "source")
        SELECT unnest($1::uuid[]), $2, 'manual'

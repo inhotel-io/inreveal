@@ -1,8 +1,8 @@
 <script lang="ts">
-  import ButtonContextMenu from '$lib/components/shared-components/context-menu/ButtonContextMenu.svelte';
-  import MenuOption from '$lib/components/shared-components/context-menu/MenuOption.svelte';
-  import { getAssetMediaUrl } from '$lib/utils';
-  import { spaceRoleLabelKey } from '$lib/utils/space-utils';
+  import ButtonContextMenu from '#lib/components/shared-components/context-menu/ButtonContextMenu.svelte';
+  import MenuOption from '#lib/components/shared-components/context-menu/MenuOption.svelte';
+  import { getAssetMediaUrl } from '#lib/utils.ts';
+  import { spaceRoleLabelKey } from '#lib/utils/space-utils.ts';
   import { AssetMediaSize, type SharedSpaceResponseDto } from '@immich/sdk';
   import { Icon } from '@immich/ui';
   import { mdiCameraOutline, mdiCursorMove, mdiImageEditOutline, mdiPencilOutline } from '@mdi/js';
@@ -157,7 +157,7 @@
           {space.description}
         </p>
       {/if}
-      {#if assetCount != null}
+      {#if assetCount !== undefined}
         <span
           class="mt-2 inline-flex items-center gap-1.5 rounded-full bg-white/20 px-2.5 py-1 text-xs font-medium backdrop-blur-sm"
           data-testid="hero-photo-count"

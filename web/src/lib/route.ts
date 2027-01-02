@@ -1,8 +1,8 @@
-import { getBaseUrl, IntegrityReport, QueueName, type MetadataSearchDto, type SmartSearchDto } from '@immich/sdk';
+import type { FilterState } from '#lib/components/filter-panel/filter-panel.ts';
+import { OpenQueryParam, QueryParameter, type SharedLinkTab } from '#lib/constants.ts';
+import { encodeFilterParams } from '#lib/utils/filter-url.ts';
+import { IntegrityReport, QueueName, getBaseUrl, type MetadataSearchDto, type SmartSearchDto } from '@immich/sdk';
 import { omitBy } from 'lodash-es';
-import type { FilterState } from '$lib/components/filter-panel/filter-panel';
-import { OpenQueryParam, QueryParameter, type SharedLinkTab } from '$lib/constants';
-import { encodeFilterParams } from '$lib/utils/filter-url';
 
 const asQueueSlug = (name: QueueName) => {
   return name.replaceAll(/[A-Z]/g, (m) => '-' + m.toLowerCase());
@@ -15,12 +15,8 @@ export const fromQueueSlug = (slug: string): QueueName | undefined => {
   }
 };
 
-type QueryValue = number | string;
-const asQueryString = (
-  params?: Record<string, QueryValue | undefined>,
-  options?: { skipEmptyStrings?: boolean; skipNullValues?: boolean },
-) => {
-  const { skipEmptyStrings = true, skipNullValues = true } = options ?? {};
+type QueryValue = number | string | boolean;
+const asQueryString = (params?: Record<string, QueryValue | undefined>) => {
   const items = Object.entries(params ?? {})
     .filter((item): item is [string, QueryValue] => {
       const value = item[1];
@@ -29,21 +25,15 @@ const asQueryString = (
         return false;
       }
 
-      if (skipNullValues && value === null) {
+      if (value === null) {
         return false;
       }
 
-      return !(skipEmptyStrings && value === '');
+      return value !== '';
     })
     .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
 
   return items.length === 0 ? '' : `?${items.join('&')}`;
-};
-
-const DOCS_BASE = 'https://docs.immich.app';
-
-export const Docs = {
-  duplicates: () => `${DOCS_BASE}/features/duplicates-utility`,
 };
 
 export const Route = {
@@ -109,23 +99,27 @@ export const Route = {
     }
 
     const point =
-      params?.zoom !== undefined && params?.lat !== undefined && params?.lng !== undefined
-        ? `#${params.zoom}/${params.lat}/${params.lng}`
-        : '';
+      params?.zoom === undefined || params?.lat === undefined || params?.lng === undefined
+        ? ''
+        : `#${params.zoom}/${params.lat}/${params.lng}`;
 
     const searchString = search.toString();
     return '/map' + (searchString ? `?${searchString}` : '') + point;
   },
 
   // memories
-  memories: () => '/memories',
-  memoryViewer: (params?: { id?: string; memoryId?: string; source?: 'history' }) => '/memory' + asQueryString(params),
+  memories: (params?: { isSaved?: boolean }) => '/memories' + asQueryString(params),
+  viewMemory: ({ id, ...params }: { id: string; assetId?: string; isSaved?: boolean }) =>
+    `/memories/${id}` + asQueryString(params),
+  viewMemoryAsset: ({ id, assetId, ...params }: { id: string; assetId: string; isSaved?: boolean }) =>
+    `/memories/${id}/photos/${assetId}` + asQueryString({ assetId, ...params }),
 
   // partners
   viewPartner: ({ id }: { id: string }) => `/partners/${id}`,
 
   // people
   people: () => '/people',
+  managePeople: () => '/people/manage',
   viewPerson: ({ id }: { id: string }, params?: { previousRoute?: string; action?: 'merge' }) =>
     `/people/${id}` + asQueryString(params),
   viewSpacePerson: (spaceId: string, personId: string, params?: { previousRoute?: string; action?: 'merge' }) =>
@@ -139,8 +133,9 @@ export const Route = {
   // `city` with no `country` has nowhere to nest — it renders flat beside the country list as an
   // orphaned selection. The params are rebuilt here in a fixed order rather than forwarded, so the
   // emitted URL does not depend on the caller's object-literal key order.
-  photos: (params?: { at?: string; city?: string; country?: string }) =>
-    '/photos' + asQueryString({ at: params?.at, city: params?.city, country: params?.country }),
+  photos: (params?: { at?: string; city?: string; country?: string; similar?: string }) =>
+    '/photos' +
+    asQueryString({ at: params?.at, city: params?.city, country: params?.country, similar: params?.similar }),
   viewAsset: ({ id }: { id: string }) => `/photos/${id}`,
   archive: () => '/archive',
   favorites: () => '/favorites',
@@ -161,8 +156,11 @@ export const Route = {
 
   // spaces
   spaces: () => '/spaces',
-  viewSpace: ({ id }: { id: string }) => `/spaces/${id}`,
-  viewSpaceAlbums: ({ id }: { id: string }) => `/spaces/${id}/albums`,
+  // `at` scrolls the space timeline to an asset, the same param /photos takes: both are read by
+  // the shared (user) layout, which seeds `assetViewerManager.gridScrollTarget` from the URL.
+  viewSpace: ({ id }: { id: string }, params?: { at?: string }) => `/spaces/${id}` + asQueryString(params),
+  viewSpaceAlbums: ({ id, folderId }: { id: string; folderId?: string | null }) =>
+    `/spaces/${id}/albums` + asQueryString({ folder: folderId ?? undefined }),
   viewSpaceAlbum: ({ spaceId, albumId }: { spaceId: string; albumId: string }) =>
     `/spaces/${spaceId}/albums/${albumId}`,
 
@@ -214,10 +212,6 @@ export const Route = {
   queues: () => '/admin/queues',
   viewQueue: ({ name }: { name: QueueName }) => `/admin/queues/${asQueueSlug(name)}`,
 
-  // integrity checks
-  integrityReportFile: (reportId: string) => `${getBaseUrl()}/admin/integrity/report/${reportId}/file`,
-  integrityReportCsv: (reportType: IntegrityReport) => `${getBaseUrl()}/admin/integrity/report/${reportType}/csv`,
-
   // continue helper for ensuring same-origin URLs
   continue: (url: string | null, fallback: string): string | URL => {
     const resolved = new URL(url ?? fallback, document.baseURI);
@@ -228,4 +222,14 @@ export const Route = {
 
     return resolved;
   },
+};
+
+export const ExternalRoute = {
+  docs: () => 'https://docs.immich.app/overview/quick-start',
+};
+
+export const ApiRoute = {
+  // integrity checks
+  integrityReportFile: (reportId: string) => `${getBaseUrl()}/admin/integrity/report/${reportId}/file`,
+  integrityReportCsv: (reportType: IntegrityReport) => `${getBaseUrl()}/admin/integrity/report/${reportType}/csv`,
 };

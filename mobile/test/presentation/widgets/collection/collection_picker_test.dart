@@ -9,12 +9,12 @@ import 'package:immich_mobile/domain/models/space_album.model.dart';
 import 'package:immich_mobile/domain/models/user.model.dart';
 import 'package:immich_mobile/domain/services/user.service.dart';
 import 'package:immich_mobile/models/albums/album_search.model.dart';
+import 'package:immich_mobile/presentation/widgets/album/album_selector.widget.dart';
 import 'package:immich_mobile/presentation/widgets/collection/collection_picker.widget.dart';
 import 'package:immich_mobile/presentation/widgets/collection/space_collection_section.widget.dart';
-import 'package:immich_mobile/presentation/widgets/album/album_selector.widget.dart';
+import 'package:immich_mobile/providers/album/album_sort_by_options.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/action.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/album.provider.dart';
-import 'package:immich_mobile/providers/album/album_sort_by_options.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/remote_album.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/space_album.provider.dart';
@@ -25,8 +25,8 @@ import 'package:immich_mobile/widgets/common/search_field.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:openapi/api.dart' hide AlbumUserRole;
 
-import '../../../unit/factories/remote_album_factory.dart';
 import '../../../fixtures/user.stub.dart';
+import '../../../unit/factories/remote_album_factory.dart';
 import '../../../widget_tester_extensions.dart';
 
 class _MockUserService extends Mock implements UserService {}
@@ -155,9 +155,8 @@ void main() {
         appConfigProvider.overrideWithValue(const AppConfig()),
         sharedSpacesProvider.overrideWith((ref) async => spaces),
         multiSelectProvider.overrideWith(
-          () => MultiSelectNotifier(
-            MultiSelectState(selectedAssets: selection.toSet(), lockedSelectionAssets: const {}),
-          ),
+          () =>
+              MultiSelectNotifier(MultiSelectState(selectedAssets: selection.toSet(), lockedSelectionAssets: const {})),
         ),
       ],
     );
@@ -398,10 +397,9 @@ void main() {
     expect(find.byKey(const Key('space-row-s2')), findsNothing);
 
     // Asserting only on the narrowed rows would pass even if every keystroke dropped focus.
-    final editable = tester.widget<EditableText>(find.descendant(
-      of: find.byType(SearchField),
-      matching: find.byType(EditableText),
-    ));
+    final editable = tester.widget<EditableText>(
+      find.descendant(of: find.byType(SearchField), matching: find.byType(EditableText)),
+    );
     expect(editable.focusNode.hasFocus, isTrue);
   });
 
@@ -421,6 +419,7 @@ void main() {
     );
 
     RemoteAlbum personalAlbum() => RemoteAlbum(
+      isPinned: false,
       id: 'pa1',
       name: 'Personal',
       ownerId: 'user-1',

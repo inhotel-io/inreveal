@@ -1,12 +1,12 @@
 import { Kysely } from 'kysely';
-import { AlbumUserRole } from 'src/enum';
-import { AccessRepository } from 'src/repositories/access.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { DB } from 'src/schema';
-import { BaseService } from 'src/services/base.service';
-import { newMediumService } from 'test/medium.factory';
-import { getKyselyDB } from 'test/utils';
+import { AlbumUserRole } from 'src/enum.js';
+import { AccessRepository } from 'src/repositories/access.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { DB } from 'src/schema/index.js';
+import { BaseService } from 'src/services/base.service.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
@@ -265,7 +265,7 @@ describe('getAlbumAssetCount', () => {
   });
 });
 
-describe('AccessRepository.album.checkSpaceLinkedAlbumReadAccess', () => {
+describe('AccessRepository.spaceAlbum.checkSpaceLinkedAlbumReadAccess', () => {
   it('viewer member is allowed to read a linked album', async () => {
     const { ctx, accessRepo } = setupRead();
     const { user: owner } = await ctx.newUser();
@@ -276,7 +276,7 @@ describe('AccessRepository.album.checkSpaceLinkedAlbumReadAccess', () => {
     const { result: album } = await ctx.newAlbum({ ownerId: owner.id, albumName: 'ReadAccess-viewer' });
     await ctx.get(SharedSpaceRepository).addAlbum({ spaceId: space.id, albumId: album.id, addedById: owner.id });
 
-    const result = await accessRepo.album.checkSpaceLinkedAlbumReadAccess(viewer.id, new Set([album.id]));
+    const result = await accessRepo.spaceAlbum.checkSpaceLinkedAlbumReadAccess(viewer.id, new Set([album.id]));
     expect(result.has(album.id)).toBe(true);
   });
 
@@ -290,7 +290,7 @@ describe('AccessRepository.album.checkSpaceLinkedAlbumReadAccess', () => {
     const { result: album } = await ctx.newAlbum({ ownerId: owner.id, albumName: 'ReadAccess-editor' });
     await ctx.get(SharedSpaceRepository).addAlbum({ spaceId: space.id, albumId: album.id, addedById: owner.id });
 
-    const result = await accessRepo.album.checkSpaceLinkedAlbumReadAccess(editor.id, new Set([album.id]));
+    const result = await accessRepo.spaceAlbum.checkSpaceLinkedAlbumReadAccess(editor.id, new Set([album.id]));
     expect(result.has(album.id)).toBe(true);
   });
 
@@ -303,7 +303,7 @@ describe('AccessRepository.album.checkSpaceLinkedAlbumReadAccess', () => {
     const { result: album } = await ctx.newAlbum({ ownerId: owner.id, albumName: 'ReadAccess-nonmember' });
     await ctx.get(SharedSpaceRepository).addAlbum({ spaceId: space.id, albumId: album.id, addedById: owner.id });
 
-    const result = await accessRepo.album.checkSpaceLinkedAlbumReadAccess(nonMember.id, new Set([album.id]));
+    const result = await accessRepo.spaceAlbum.checkSpaceLinkedAlbumReadAccess(nonMember.id, new Set([album.id]));
     expect(result.has(album.id)).toBe(false);
   });
 
@@ -317,7 +317,7 @@ describe('AccessRepository.album.checkSpaceLinkedAlbumReadAccess', () => {
     // Album B is NOT linked to the space
     const { result: albumB } = await ctx.newAlbum({ ownerId: owner.id, albumName: 'ReadAccess-notlinked' });
 
-    const result = await accessRepo.album.checkSpaceLinkedAlbumReadAccess(viewer.id, new Set([albumB.id]));
+    const result = await accessRepo.spaceAlbum.checkSpaceLinkedAlbumReadAccess(viewer.id, new Set([albumB.id]));
     expect(result.has(albumB.id)).toBe(false);
   });
 
@@ -333,14 +333,14 @@ describe('AccessRepository.album.checkSpaceLinkedAlbumReadAccess', () => {
     await ctx.newAlbumUser({ albumId: album.id, userId: dual.id, role: AlbumUserRole.Viewer });
     await ctx.get(SharedSpaceRepository).addAlbum({ spaceId: space.id, albumId: album.id, addedById: owner.id });
 
-    const result = await accessRepo.album.checkSpaceLinkedAlbumReadAccess(dual.id, new Set([album.id]));
+    const result = await accessRepo.spaceAlbum.checkSpaceLinkedAlbumReadAccess(dual.id, new Set([album.id]));
     // DISTINCT ensures the album appears exactly once
     expect([...result]).toHaveLength(1);
     expect(result.has(album.id)).toBe(true);
   });
 });
 
-describe('AccessRepository.person.checkSharedSpaceAccess — album leg', () => {
+describe('AccessRepository.galleryPerson.checkSharedSpaceAccess — album leg', () => {
   it('GRANT — person whose only visible face is on an asset in a linked album is returned', async () => {
     const { ctx, accessRepo } = setupRead();
     const { user: owner } = await ctx.newUser();
@@ -352,11 +352,11 @@ describe('AccessRepository.person.checkSharedSpaceAccess — album leg', () => {
     const { asset } = await ctx.newAsset({ ownerId: owner.id });
     await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
     const { person } = await ctx.newPerson({ ownerId: owner.id, name: 'AlbumFacePerson' });
-    await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+    await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
-    const result = await accessRepo.person.checkSharedSpaceAccess(member.id, new Set([person.id]));
+    const result = await accessRepo.galleryPerson.checkSharedSpaceAccess(member.id, new Set([person.personGroupId]));
 
-    expect(result.has(person.id)).toBe(true);
+    expect(result.has(person.personGroupId)).toBe(true);
   });
 
   it('DENY — non-member gets empty set for person accessible only via linked album', async () => {
@@ -369,11 +369,11 @@ describe('AccessRepository.person.checkSharedSpaceAccess — album leg', () => {
     const { asset } = await ctx.newAsset({ ownerId: owner.id });
     await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
     const { person } = await ctx.newPerson({ ownerId: owner.id, name: 'DenyAlbumPerson' });
-    await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+    await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
-    const result = await accessRepo.person.checkSharedSpaceAccess(nonMember.id, new Set([person.id]));
+    const result = await accessRepo.galleryPerson.checkSharedSpaceAccess(nonMember.id, new Set([person.personGroupId]));
 
-    expect(result.has(person.id)).toBe(false);
+    expect(result.has(person.personGroupId)).toBe(false);
   });
 });
 
@@ -382,6 +382,9 @@ const seedPersonOnSpaceLinkedAlbum = async (ctx: ReturnType<typeof setup>['ctx']
   const { user: editor } = await ctx.newUser();
   const { user: viewer } = await ctx.newUser();
   const { space } = await ctx.newSharedSpace({ createdById: owner.id });
+  // The space's creator is its Owner member, as the app records it. An Editor may only edit a person whose owner is
+  // in the space (representative-face-owner-membership-matrix).
+  await ctx.newSharedSpaceMember({ spaceId: space.id, userId: owner.id, role: 'owner' });
   await ctx.newSharedSpaceMember({ spaceId: space.id, userId: editor.id, role: 'editor' });
   await ctx.newSharedSpaceMember({ spaceId: space.id, userId: viewer.id, role: 'viewer' });
   const { result: album } = await ctx.newAlbum({ ownerId: owner.id, albumName: 'PersonEditAlbum' });
@@ -389,37 +392,46 @@ const seedPersonOnSpaceLinkedAlbum = async (ctx: ReturnType<typeof setup>['ctx']
   const { asset } = await ctx.newAsset({ ownerId: owner.id });
   await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
   const { person } = await ctx.newPerson({ ownerId: owner.id, name: 'EditAlbumPerson' });
-  await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+  await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
   return { editor, viewer, person };
 };
 
 // Slice 3 — M2: checkSharedSpaceEditAccess mirrors checkSharedSpaceAccess but additionally requires
 // the caller's shared_space_member.role to be Owner or Editor — a Viewer must get an empty set even
 // though checkSharedSpaceAccess (read) grants them.
-describe('AccessRepository.person.checkSharedSpaceEditAccess — album leg (M2)', () => {
+describe('AccessRepository.galleryPerson.checkSharedSpaceEditAccess — album leg (M2)', () => {
   it('GRANT — an Editor of the space is returned', async () => {
     const { ctx, accessRepo } = setupRead();
     const { editor, person } = await seedPersonOnSpaceLinkedAlbum(ctx);
 
-    const result = await accessRepo.person.checkSharedSpaceEditAccess(editor.id, new Set([person.id]));
+    const result = await accessRepo.galleryPerson.checkSharedSpaceEditAccess(
+      editor.id,
+      new Set([person.personGroupId]),
+    );
 
-    expect(result.has(person.id)).toBe(true);
+    expect(result.has(person.personGroupId)).toBe(true);
   });
 
   it('DENY — a Viewer of the same space gets an empty set even though read access is granted', async () => {
     const { ctx, accessRepo } = setupRead();
     const { viewer, person } = await seedPersonOnSpaceLinkedAlbum(ctx);
 
-    const readResult = await accessRepo.person.checkSharedSpaceAccess(viewer.id, new Set([person.id]));
-    expect(readResult.has(person.id)).toBe(true); // sanity: viewer DOES have read access
+    const readResult = await accessRepo.galleryPerson.checkSharedSpaceAccess(
+      viewer.id,
+      new Set([person.personGroupId]),
+    );
+    expect(readResult.has(person.personGroupId)).toBe(true); // sanity: viewer DOES have read access
 
-    const editResult = await accessRepo.person.checkSharedSpaceEditAccess(viewer.id, new Set([person.id]));
-    expect(editResult.has(person.id)).toBe(false);
+    const editResult = await accessRepo.galleryPerson.checkSharedSpaceEditAccess(
+      viewer.id,
+      new Set([person.personGroupId]),
+    );
+    expect(editResult.has(person.personGroupId)).toBe(false);
   });
 });
 
-describe('getRecentAssets and getNewAssetCount — album leg (C2 consistency)', () => {
-  it('album-only space: getRecentAssets returns album image assets, getNewAssetCount counts them, both equal getAssetCount', async () => {
+describe('getAssetSummary and getNewAssetCount — album leg (C2 consistency)', () => {
+  it('album-only space: getAssetSummary returns album image assets, getNewAssetCount counts them, both equal getAssetCount', async () => {
     const { ctx, sut } = setup();
     const { user } = await ctx.newUser();
     const { space } = await ctx.newSharedSpace({ createdById: user.id });
@@ -437,7 +449,7 @@ describe('getRecentAssets and getNewAssetCount — album leg (C2 consistency)', 
 
     await sut.addAlbum({ spaceId: space.id, albumId: album.id, addedById: user.id });
 
-    const recentAssets = await sut.getRecentAssets(space.id);
+    const { recentAssets } = await sut.getAssetSummary(space.id);
     expect(recentAssets).toHaveLength(3);
     const recentIds = recentAssets.map((a) => a.id);
     expect(recentIds).toContain(a1.id);
@@ -449,6 +461,88 @@ describe('getRecentAssets and getNewAssetCount — album leg (C2 consistency)', 
 
     const totalCount = await sut.getAssetCount(space.id);
     expect(totalCount).toBe(newCount);
+  });
+});
+
+// #1636: cross-owner contributions live in album_space_asset. A contributed photo is always one the space already had
+// by another path, so "new" is its upload time and the contributor its owner, as for the album's own photos.
+describe('getNewAssetCount and getLastContributor — contributed photos', () => {
+  const since = new Date('2025-01-01T00:00:00.000Z');
+
+  const seedContributions = async () => {
+    const { ctx, sut } = setup();
+    const { user, space, album } = await seedSpaceAndAlbum(ctx);
+    await sut.addAlbum({ spaceId: space.id, albumId: album.id, addedById: user.id });
+    const { user: photoOwner } = await ctx.newUser({ name: 'Photo Owner' });
+    const { user: editor } = await ctx.newUser({ name: 'Editor' });
+    const contribute = async (createdAt: string, albumId = album.id, spaceId = space.id, ownerId = photoOwner.id) => {
+      const { asset } = await ctx.newAsset({ ownerId, createdAt: new Date(createdAt) });
+      await ctx.newAlbumSpaceAsset({ albumId, assetId: asset.id, spaceId, addedById: editor.id });
+      return asset;
+    };
+    const linkAlbum = async (showInTimeline = true) => {
+      const { result } = await ctx.newAlbum({ ownerId: user.id });
+      await sut.addAlbum({ spaceId: space.id, albumId: result.id, addedById: user.id, showInTimeline });
+      return result;
+    };
+    return { ctx, sut, user, space, album, photoOwner, contribute, linkAlbum };
+  };
+
+  it("counts a contributed photo next to one of the album's own", async () => {
+    const { ctx, sut, user, space, album, contribute } = await seedContributions();
+    const { asset } = await ctx.newAsset({ ownerId: user.id, createdAt: new Date('2025-06-01T00:00:00.000Z') });
+    await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
+    await contribute('2025-06-02T00:00:00.000Z');
+
+    await expect(sut.getNewAssetCount(space.id, since)).resolves.toBe(2);
+  });
+
+  it('counts a photo reachable several ways once', async () => {
+    const { ctx, sut, space, contribute, linkAlbum } = await seedContributions();
+    await contribute('2025-06-01T00:00:00.000Z');
+    const shared = await contribute('2025-06-02T00:00:00.000Z');
+    await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: shared.id });
+    const otherAlbum = await linkAlbum();
+    await ctx.newAlbumSpaceAsset({ albumId: otherAlbum.id, assetId: shared.id, spaceId: space.id });
+
+    await expect(sut.getNewAssetCount(space.id, since)).resolves.toBe(2);
+  });
+
+  it('leaves out off-timeline albums, deleted albums and contributions made through another space', async () => {
+    const { ctx, sut, user, space, album, photoOwner, contribute, linkAlbum } = await seedContributions();
+    await contribute('2025-06-01T00:00:00.000Z');
+
+    // Every excluded photo is newer and has its own owner, so letting one in changes both answers.
+    const { user: stranger } = await ctx.newUser({ name: 'Stranger' });
+    const offTimeline = await linkAlbum(false);
+    await contribute('2025-06-02T00:00:00.000Z', offTimeline.id, space.id, stranger.id);
+    const deleted = await linkAlbum();
+    await contribute('2025-06-03T00:00:00.000Z', deleted.id, space.id, stranger.id);
+    await ctx.softDeleteAlbum(deleted.id);
+    const { space: otherSpace } = await ctx.newSharedSpace({ createdById: user.id });
+    await sut.addAlbum({ spaceId: otherSpace.id, albumId: album.id, addedById: user.id });
+    await contribute('2025-06-04T00:00:00.000Z', album.id, otherSpace.id, stranger.id);
+
+    await expect(sut.getNewAssetCount(space.id, since)).resolves.toBe(1);
+    await expect(sut.getLastContributor(space.id, since)).resolves.toEqual({ id: photoOwner.id, name: 'Photo Owner' });
+  });
+
+  it('does not call an old photo new because it was contributed today', async () => {
+    const { sut, space, contribute } = await seedContributions();
+    await contribute('2025-06-01T00:00:00.000Z');
+    await contribute('2024-06-01T00:00:00.000Z');
+
+    await expect(sut.getNewAssetCount(space.id, since)).resolves.toBe(1);
+    await expect(sut.getNewAssetCount(space.id, new Date('2025-07-01T00:00:00.000Z'))).resolves.toBe(0);
+  });
+
+  it('names the owner of the newest contributed photo as last contributor', async () => {
+    const { ctx, sut, user, space, album, photoOwner, contribute } = await seedContributions();
+    const { asset } = await ctx.newAsset({ ownerId: user.id, createdAt: new Date('2025-06-01T00:00:00.000Z') });
+    await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
+    await contribute('2025-06-02T00:00:00.000Z');
+
+    await expect(sut.getLastContributor(space.id, since)).resolves.toEqual({ id: photoOwner.id, name: 'Photo Owner' });
   });
 });
 

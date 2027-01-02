@@ -1,9 +1,12 @@
 import { BadRequestException } from '@nestjs/common';
-import { defaults, SystemConfig } from 'src/config';
-import { ImmichWorker, JobName, QueueCleanType, QueueCommand, QueueName } from 'src/enum';
-import { QueueService } from 'src/services/queue.service';
-import { factory } from 'test/small.factory';
-import { newTestService, ServiceMocks } from 'test/utils';
+import { SystemConfig, defaults } from 'src/dtos/config.dto.js';
+import { ImmichWorker, JobName, QueueCleanType, QueueCommand, QueueName } from 'src/enum.js';
+import { Resource } from 'src/resource-paths.js';
+import { QueueService } from 'src/services/queue.service.js';
+import { AuthFactory } from 'test/factories/auth.factory.js';
+import { mockAdmins } from 'test/repositories/user.repository.mock.js';
+import { factory } from 'test/small.factory.js';
+import { ServiceMocks, expectResourceEvents, newTestService } from 'test/utils.js';
 
 describe(QueueService.name, () => {
   let sut: QueueService;
@@ -13,6 +16,8 @@ describe(QueueService.name, () => {
     ({ sut, mocks } = newTestService(QueueService));
 
     mocks.config.getWorker.mockReturnValue(ImmichWorker.Microservices);
+    mocks.queueMaintenance.getJobTypes.mockResolvedValue([]);
+    mocks.user.getAdminIds.mockResolvedValue([]);
   });
 
   it('should work', () => {
@@ -75,12 +80,16 @@ describe(QueueService.name, () => {
     it('should update concurrency', () => {
       sut.onConfigUpdate({ newConfig: defaults, oldConfig: {} as SystemConfig });
 
-      expect(mocks.job.setConcurrency).toHaveBeenCalledTimes(23);
+      expect(mocks.job.setConcurrency).toHaveBeenCalledTimes(27);
       expect(mocks.job.setConcurrency).toHaveBeenNthCalledWith(5, QueueName.FacialRecognition, 1);
       expect(mocks.job.setConcurrency).toHaveBeenNthCalledWith(7, QueueName.DuplicateDetection, 1);
       expect(mocks.job.setConcurrency).toHaveBeenNthCalledWith(8, QueueName.BackgroundTask, 5);
       expect(mocks.job.setConcurrency).toHaveBeenNthCalledWith(9, QueueName.PeopleBackfill, 1);
       expect(mocks.job.setConcurrency).toHaveBeenNthCalledWith(10, QueueName.StorageTemplateMigration, 1);
+      // Pet recognition clusters faces one at a time (search -> create person -> assign). Running it
+      // concurrently races two faces of the same pet into two separate people, so it is pinned to 1
+      // the same way facial recognition is.
+      expect(mocks.job.setConcurrency).toHaveBeenCalledWith(QueueName.PetRecognition, 1);
     });
 
     it('should update cron expression on non-microservices worker when lock held', async () => {
@@ -153,13 +162,13 @@ describe(QueueService.name, () => {
 
     it('should reconcile orphaned active jobs before starting workers on microservices', async () => {
       mocks.config.getWorker.mockReturnValue(ImmichWorker.Microservices);
-      mocks.job.reconcileOrphanedActiveJobs.mockResolvedValue();
+      mocks.queueMaintenance.reconcileOrphanedActiveJobs.mockResolvedValue();
 
       sut.setServices([]);
       await sut.onBootstrap();
 
-      expect(mocks.job.reconcileOrphanedActiveJobs).toHaveBeenCalled();
-      const reconcileOrder = mocks.job.reconcileOrphanedActiveJobs.mock.invocationCallOrder[0];
+      expect(mocks.queueMaintenance.reconcileOrphanedActiveJobs).toHaveBeenCalled();
+      const reconcileOrder = mocks.queueMaintenance.reconcileOrphanedActiveJobs.mock.invocationCallOrder[0];
       const startOrder = mocks.job.startWorkers.mock.invocationCallOrder[0];
       expect(reconcileOrder).toBeLessThan(startOrder);
     });
@@ -170,12 +179,12 @@ describe(QueueService.name, () => {
       sut.setServices([]);
       await sut.onBootstrap();
 
-      expect(mocks.job.reconcileOrphanedActiveJobs).not.toHaveBeenCalled();
+      expect(mocks.queueMaintenance.reconcileOrphanedActiveJobs).not.toHaveBeenCalled();
     });
 
     it('still starts workers when orphan reconciliation fails', async () => {
       mocks.config.getWorker.mockReturnValue(ImmichWorker.Microservices);
-      mocks.job.reconcileOrphanedActiveJobs.mockRejectedValue(new Error('redis down'));
+      mocks.queueMaintenance.reconcileOrphanedActiveJobs.mockRejectedValue(new Error('redis down'));
 
       sut.setServices([]);
       await sut.onBootstrap();
@@ -235,7 +244,7 @@ describe(QueueService.name, () => {
         { name: JobName.FacialRecognition, active: 0, waiting: 5, delayed: 0, paused: 0 },
       ];
       mocks.job.getJobCounts.mockResolvedValue(stats);
-      mocks.job.getJobTypes.mockResolvedValue(jobTypes);
+      mocks.queueMaintenance.getJobTypes.mockResolvedValue(jobTypes);
       mocks.job.isPaused.mockResolvedValue(false);
 
       const result = await sut.get(factory.auth(), QueueName.FacialRecognition);
@@ -354,15 +363,18 @@ describe(QueueService.name, () => {
         { name: JobName.PersonCleanup },
         { name: JobName.MemoryCleanup },
         { name: JobName.SessionCleanup },
+        { name: JobName.AuthChallengeCleanup },
         { name: JobName.HlsSessionCleanup },
         { name: JobName.AuditTableCleanup },
-        { name: JobName.AssetDerivedFileCleanup },
+        { name: JobName.AssetDerivedFileCleanup }, // inReveal: derived image presets
         { name: JobName.SharedSpaceAlbumGrantReconcileSweep },
         { name: JobName.MemoryGenerate },
         { name: JobName.UserSyncUsage },
+        { name: JobName.AssetUploadCleanupQueueAll },
         { name: JobName.AssetGenerateThumbnailsQueueAll, data: { force: false } },
         { name: JobName.FacialRecognitionQueueAll, data: { force: false, nightly: true } },
         { name: JobName.SharedSpaceIdentityReconciliationSweep },
+        { name: JobName.PetRecognitionQueueAll, data: { force: false, nightly: true } },
       ]);
     });
 
@@ -413,6 +425,8 @@ describe(QueueService.name, () => {
           syncQuotaUsage: false,
           missingThumbnails: true,
           clusterNewFaces: false,
+          clusterNewPets: false,
+          removeStaleUploads: false,
         },
       });
 
@@ -527,6 +541,39 @@ describe(QueueService.name, () => {
       });
     });
 
+    it('should queue nightly pet recognition clustering when enabled (6.6)', async () => {
+      await sut.handleNightlyJobs();
+
+      const jobs = mocks.job.queueAll.mock.calls[0][0];
+      expect(jobs).toContainEqual({
+        name: JobName.PetRecognitionQueueAll,
+        data: { force: false, nightly: true },
+      });
+      expect(jobs).not.toContainEqual(
+        expect.objectContaining({
+          name: JobName.PetRecognitionQueueAll,
+          data: expect.objectContaining({ force: true }),
+        }),
+      );
+    });
+
+    it('should skip clustering new pets when disabled (6.6)', async () => {
+      mocks.systemMetadata.get.mockResolvedValue({
+        nightlyTasks: {
+          ...defaults.nightlyTasks,
+          clusterNewPets: false,
+        },
+      });
+
+      await sut.handleNightlyJobs();
+
+      const call = mocks.job.queueAll.mock.calls[0][0];
+      expect(call).not.toContainEqual({
+        name: JobName.PetRecognitionQueueAll,
+        data: { force: false, nightly: true },
+      });
+    });
+
     it('should queue empty array when all nightly tasks are disabled', async () => {
       mocks.systemMetadata.get.mockResolvedValue({
         nightlyTasks: {
@@ -536,6 +583,8 @@ describe(QueueService.name, () => {
           syncQuotaUsage: false,
           missingThumbnails: false,
           clusterNewFaces: false,
+          clusterNewPets: false,
+          removeStaleUploads: false,
         },
       });
 
@@ -572,10 +621,14 @@ describe(QueueService.name, () => {
         [QueueName.BackupDatabase]: expected,
         [QueueName.Ocr]: expected,
         [QueueName.PetDetection]: expected,
+        [QueueName.PetRecognition]: expected,
         [QueueName.Workflow]: expected,
         [QueueName.IntegrityCheck]: expected,
         [QueueName.Editor]: expected,
         [QueueName.Classification]: expected,
+        [QueueName.QualityAnalysis]: expected,
+        [QueueName.SpatialScene]: expected,
+        [QueueName.PersonCover]: expected,
         [QueueName.StorageBackendMigration]: expected,
       });
     });
@@ -599,7 +652,54 @@ describe(QueueService.name, () => {
 
       await sut.getAllLegacy(factory.auth());
 
-      expect(mocks.job.getJobTypes).not.toHaveBeenCalled();
+      expect(mocks.queueMaintenance.getJobTypes).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('update', () => {
+    it('should tell every admin when a queue is paused', async () => {
+      const adminIds = mockAdmins(mocks.user);
+      mocks.job.getJobCounts.mockResolvedValue(factory.queueStatistics());
+
+      await sut.update(AuthFactory.create(), QueueName.MetadataExtraction, { isPaused: true });
+
+      expectResourceEvents(mocks, {
+        userIds: adminIds,
+        changed: [Resource.queue({ name: QueueName.MetadataExtraction }), Resource.jobs()],
+      });
+    });
+
+    it('should not tell anyone when nothing changes', async () => {
+      mockAdmins(mocks.user);
+      mocks.job.getJobCounts.mockResolvedValue(factory.queueStatistics());
+
+      await sut.update(AuthFactory.create(), QueueName.MetadataExtraction, {});
+
+      expect(mocks.resource.send).not.toHaveBeenCalled();
+    });
+
+    it('should not pause the background task queue', async () => {
+      mockAdmins(mocks.user);
+
+      await expect(
+        sut.update(AuthFactory.create(), QueueName.BackgroundTask, { isPaused: true }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      expect(mocks.job.pause).not.toHaveBeenCalled();
+      expect(mocks.resource.send).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('emptyQueue', () => {
+    it('should tell every admin', async () => {
+      const adminIds = mockAdmins(mocks.user);
+
+      await sut.emptyQueue(AuthFactory.create(), QueueName.MetadataExtraction, { failed: true });
+
+      expectResourceEvents(mocks, {
+        userIds: adminIds,
+        changed: [Resource.queue({ name: QueueName.MetadataExtraction }), Resource.jobs()],
+      });
     });
   });
 
@@ -610,6 +710,31 @@ describe(QueueService.name, () => {
 
       await sut.runCommandLegacy(name, { command: QueueCommand.Start, force });
     };
+
+    it.each([QueueCommand.Pause, QueueCommand.Resume, QueueCommand.Empty, QueueCommand.ClearFailed])(
+      'should tell every admin after a %s command',
+      async (command) => {
+        const adminIds = mockAdmins(mocks.user);
+        mocks.job.getJobCounts.mockResolvedValue(factory.queueStatistics());
+
+        await sut.runCommandLegacy(QueueName.MetadataExtraction, { command, force: false });
+
+        expectResourceEvents(mocks, {
+          userIds: adminIds,
+          changed: [Resource.queue({ name: QueueName.MetadataExtraction }), Resource.jobs()],
+        });
+      },
+    );
+
+    it('should not tell anyone after a start command', async () => {
+      mockAdmins(mocks.user);
+      mocks.job.isActive.mockResolvedValue(false);
+      mocks.job.getJobCounts.mockResolvedValue(factory.queueStatistics());
+
+      await sut.runCommandLegacy(QueueName.MetadataExtraction, { command: QueueCommand.Start, force: false });
+
+      expect(mocks.resource.send).not.toHaveBeenCalled();
+    });
 
     it('should handle a pause command', async () => {
       mocks.job.getJobCounts.mockResolvedValue(factory.queueStatistics());
@@ -637,7 +762,7 @@ describe(QueueService.name, () => {
 
     it('should handle a clear failed command', async () => {
       mocks.job.getJobCounts.mockResolvedValue(factory.queueStatistics());
-      mocks.job.clear.mockResolvedValue([]);
+      mocks.job.clear.mockResolvedValue(0);
 
       await sut.runCommandLegacy(QueueName.MetadataExtraction, { command: QueueCommand.ClearFailed, force: false });
 
@@ -653,6 +778,7 @@ describe(QueueService.name, () => {
 
       expect(mocks.job.queue).not.toHaveBeenCalled();
       expect(mocks.job.queueAll).not.toHaveBeenCalled();
+      expect(mocks.resource.send).not.toHaveBeenCalled();
     });
 
     it('force-starts facial recognition through the coordinator without pre-draining active work', async () => {
@@ -898,6 +1024,27 @@ describe(QueueService.name, () => {
       expect(mocks.job.queue).toHaveBeenCalledWith({ name: JobName.OcrQueueAll, data: { force: false } });
     });
 
+    it('should handle a start pet recognition command', async () => {
+      mocks.job.isActive.mockResolvedValue(false);
+      mocks.job.getJobCounts.mockResolvedValue(factory.queueStatistics());
+
+      await sut.runCommandLegacy(QueueName.PetRecognition, { command: QueueCommand.Start, force: false });
+
+      expect(mocks.job.queue).toHaveBeenCalledWith({ name: JobName.PetRecognitionQueueAll, data: { force: false } });
+    });
+
+    it('should handle a start quality analysis command', async () => {
+      mocks.job.isActive.mockResolvedValue(false);
+      mocks.job.getJobCounts.mockResolvedValue(factory.queueStatistics());
+
+      await sut.runCommandLegacy(QueueName.QualityAnalysis, { command: QueueCommand.Start, force: false });
+
+      expect(mocks.job.queue).toHaveBeenCalledWith({
+        name: JobName.AssetAnalyzeQualityQueueAll,
+        data: { force: false },
+      });
+    });
+
     it('should handle a start people backfill command', async () => {
       mocks.job.isActive.mockResolvedValue(false);
       mocks.job.getJobCounts.mockResolvedValue(factory.queueStatistics());
@@ -916,6 +1063,7 @@ describe(QueueService.name, () => {
 
       expect(mocks.job.queue).not.toHaveBeenCalled();
       expect(mocks.job.queueAll).not.toHaveBeenCalled();
+      expect(mocks.resource.send).not.toHaveBeenCalled();
     });
 
     it('should emit QueueStart event on start', async () => {

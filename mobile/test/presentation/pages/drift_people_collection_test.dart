@@ -1,34 +1,26 @@
 import 'package:drift/drift.dart' as drift;
 import 'package:drift/native.dart';
-import 'package:easy_localization/easy_localization.dart' hide TextDirection;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/person.model.dart';
 import 'package:immich_mobile/domain/models/settings_key.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
+import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
-import 'package:immich_mobile/presentation/pages/drift_people_collection.page.dart';
+import 'package:immich_mobile/presentation/pages/people_collection.page.dart';
 import 'package:immich_mobile/presentation/widgets/images/remote_image_provider.dart';
 import 'package:immich_mobile/providers/infrastructure/people.provider.dart';
+import 'package:immich_mobile/providers/shared_space.provider.dart';
 
 import '../../test_utils.dart';
 import '../../widget_tester_extensions.dart';
 
-DriftPerson _person(String id, String name, {String? spaceId}) => DriftPerson(
-  id: id,
-  createdAt: DateTime(2024, 1, 1),
-  updatedAt: DateTime(2024, 1, 1),
-  ownerId: 'owner',
-  name: name,
-  isFavorite: false,
-  isHidden: false,
-  color: null,
-  spaceId: spaceId,
-);
+Person _person(String id, String name, {String? spaceId}) =>
+    Person(id: id, updatedAt: DateTime(2024, 1, 1), name: name, spaceId: spaceId);
 
 void main() {
   late Drift db;
@@ -37,7 +29,7 @@ void main() {
     TestWidgetsFlutterBinding.ensureInitialized();
     TestUtils.init();
     db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
-    await StoreService.init(storeRepository: DriftStoreRepository(db), listenUpdates: false);
+    await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
     await SettingsRepository.ensureInitialized(db);
   });
 
@@ -66,13 +58,14 @@ void main() {
     return dxOf(tester, a) < dxOf(tester, b);
   }
 
-  group('DriftPeopleCollectionPage', () {
+  group('PeopleCollectionPage', () {
     testWidgets('renders the sort-keyed provider order and re-queries when the setting changes', (tester) async {
       await tester.pumpConsumerWidget(
-        const DriftPeopleCollectionPage(),
+        const PeopleCollectionPage(),
         overrides: [
+          serverSupportsSpacesProvider.overrideWithValue(true),
           driftGetAllPeopleWithSharedSpacesProvider.overrideWith(
-            (ref, sortBy) async => sortBy == PeopleSortBy.photoCount
+            (ref, key) async => key.sortBy == PeopleSortBy.photoCount
                 ? [_person('zoe', 'Zoe'), _person('alice', 'Alice')]
                 : [_person('alice', 'Alice'), _person('zoe', 'Zoe')],
           ),
@@ -91,12 +84,44 @@ void main() {
       expect(SettingsRepository.instance.appConfig.people.sortBy, PeopleSortBy.name);
     });
 
+    // M7/M9: the page must watch the People/Pets filter setting alongside sort and pass it
+    // through the provider's record key, and PeopleFilterButton must be reachable from the
+    // app bar.
+    testWidgets('requests the filter-keyed provider and re-queries when the filter setting changes', (tester) async {
+      await tester.pumpConsumerWidget(
+        const PeopleCollectionPage(),
+        overrides: [
+          serverSupportsSpacesProvider.overrideWithValue(true),
+          driftGetAllPeopleWithSharedSpacesProvider.overrideWith(
+            (ref, key) async => switch (key.filterBy) {
+              PeopleFilterBy.pets => [_person('rex', 'Rex')],
+              _ => [_person('alice', 'Alice')],
+            },
+          ),
+        ],
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Alice'), findsOneWidget);
+      expect(find.text('Rex'), findsNothing);
+
+      await tester.tap(find.byKey(const Key('people-filter-button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('people-filter-pets')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Rex'), findsOneWidget);
+      expect(find.text('Alice'), findsNothing);
+      expect(SettingsRepository.instance.appConfig.people.filterBy, PeopleFilterBy.pets);
+    });
+
     testWidgets('the in-page search filter preserves the provider order', (tester) async {
       await tester.pumpConsumerWidget(
-        const DriftPeopleCollectionPage(),
+        const PeopleCollectionPage(),
         overrides: [
+          serverSupportsSpacesProvider.overrideWithValue(true),
           driftGetAllPeopleWithSharedSpacesProvider.overrideWith(
-            (ref, sortBy) async => [_person('zo', 'Zora'), _person('al', 'Alora'), _person('bo', 'Bob')],
+            (ref, key) async => [_person('zo', 'Zora'), _person('al', 'Alora'), _person('bo', 'Bob')],
           ),
         ],
       );
@@ -118,40 +143,43 @@ void main() {
     // an empty name; a viewer-only space person shows a read-only name and no add-a-name.
     testWidgets('shows the add-a-name affordance for an editable space person', (tester) async {
       await tester.pumpConsumerWidget(
-        const DriftPeopleCollectionPage(),
+        const PeopleCollectionPage(),
         overrides: [
+          serverSupportsSpacesProvider.overrideWithValue(true),
           driftGetAllPeopleWithSharedSpacesProvider.overrideWith(
-            (ref, sortBy) async => [_person('sp', '', spaceId: 'space-1')],
+            (ref, key) async => [_person('sp', '', spaceId: 'space-1')],
           ),
           driftSpaceEditableProvider.overrideWith((ref, spaceId) async => true),
         ],
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('add_a_name'.tr()), findsOneWidget);
+      expect(find.text(StaticTranslations.instance.add_a_name), findsOneWidget);
     });
 
     testWidgets('hides the add-a-name affordance for a viewer-only space person', (tester) async {
       await tester.pumpConsumerWidget(
-        const DriftPeopleCollectionPage(),
+        const PeopleCollectionPage(),
         overrides: [
+          serverSupportsSpacesProvider.overrideWithValue(true),
           driftGetAllPeopleWithSharedSpacesProvider.overrideWith(
-            (ref, sortBy) async => [_person('sp', '', spaceId: 'space-1')],
+            (ref, key) async => [_person('sp', '', spaceId: 'space-1')],
           ),
           driftSpaceEditableProvider.overrideWith((ref, spaceId) async => false),
         ],
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('add_a_name'.tr()), findsNothing);
+      expect(find.text(StaticTranslations.instance.add_a_name), findsNothing);
     });
 
     testWidgets('still renders a viewer-only space person\'s name read-only', (tester) async {
       await tester.pumpConsumerWidget(
-        const DriftPeopleCollectionPage(),
+        const PeopleCollectionPage(),
         overrides: [
+          serverSupportsSpacesProvider.overrideWithValue(true),
           driftGetAllPeopleWithSharedSpacesProvider.overrideWith(
-            (ref, sortBy) async => [_person('sp', 'Shared Sam', spaceId: 'space-1')],
+            (ref, key) async => [_person('sp', 'Shared Sam', spaceId: 'space-1')],
           ),
           driftSpaceEditableProvider.overrideWith((ref, spaceId) async => false),
         ],
@@ -174,31 +202,33 @@ void main() {
 
     testWidgets('builds a space person\'s avatar from the space thumbnail endpoint', (tester) async {
       await tester.pumpConsumerWidget(
-        const DriftPeopleCollectionPage(),
+        const PeopleCollectionPage(),
         overrides: [
+          serverSupportsSpacesProvider.overrideWithValue(true),
           driftGetAllPeopleWithSharedSpacesProvider.overrideWith(
-            (ref, sortBy) async => [_person('sp', 'Shared Sam', spaceId: 'space-1')],
+            (ref, key) async => [_person('sp', 'Shared Sam', spaceId: 'space-1')],
           ),
           driftSpaceEditableProvider.overrideWith((ref, spaceId) async => true),
         ],
       );
       await tester.pumpAndSettle();
 
-      expect(avatarUrl(tester, 'sp'), endsWith('/shared-spaces/space-1/people/sp/thumbnail'));
+      // `?c=<ms>` is upstream #29350's cache-buster, threaded through the fork's space-scoped
+      // helper too; assert it is present so it cannot silently regress.
+      expect(avatarUrl(tester, 'sp'), contains('/shared-spaces/space-1/people/sp/thumbnail?c='));
     });
 
     testWidgets('builds a personal person\'s avatar from the owner thumbnail endpoint', (tester) async {
       await tester.pumpConsumerWidget(
-        const DriftPeopleCollectionPage(),
+        const PeopleCollectionPage(),
         overrides: [
-          driftGetAllPeopleWithSharedSpacesProvider.overrideWith(
-            (ref, sortBy) async => [_person('me', 'Personal Pat')],
-          ),
+          serverSupportsSpacesProvider.overrideWithValue(true),
+          driftGetAllPeopleWithSharedSpacesProvider.overrideWith((ref, key) async => [_person('me', 'Personal Pat')]),
         ],
       );
       await tester.pumpAndSettle();
 
-      expect(avatarUrl(tester, 'me'), endsWith('/people/me/thumbnail'));
+      expect(avatarUrl(tester, 'me'), contains('/people/me/thumbnail?c='));
     });
   });
 }

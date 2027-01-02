@@ -2,15 +2,24 @@
 // role, so the button belongs to the same gate as remove-from-space — an Owner/Editor sees it, a
 // Viewer does not. Without it the mobile app has no way to make a link that covers what the space
 // shows, which is the gap the discussion reports.
+import 'package:drift/drift.dart';
+import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/album/album.model.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/config/app_config.dart';
 import 'package:immich_mobile/domain/models/user.model.dart';
+import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/domain/services/user.service.dart';
+import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
+import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
 import 'package:immich_mobile/models/albums/album_search.model.dart';
-import 'package:immich_mobile/presentation/widgets/action_buttons/share_link_action_button.widget.dart';
+import 'package:immich_mobile/presentation/actions/action.widget.dart';
+import 'package:immich_mobile/presentation/actions/download.action.dart';
+import 'package:immich_mobile/presentation/actions/share.action.dart';
+import 'package:immich_mobile/presentation/actions/share_link.action.dart';
 import 'package:immich_mobile/presentation/widgets/bottom_sheet/space_bottom_sheet.widget.dart';
 import 'package:immich_mobile/providers/infrastructure/album.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/remote_album.provider.dart';
@@ -55,8 +64,33 @@ class _StubRemoteAlbumNotifier extends RemoteAlbumNotifier {
   ]) => albums;
 }
 
+/// Rolling carries upstream's action model, so the sheet renders `ShareLinkAction` through an
+/// `ActionColumnButton` rather than a bespoke `ShareLinkActionButton` widget.
+Finder _shareLinkAction() =>
+    find.byWidgetPredicate((widget) => widget is ActionColumnButton && widget.action is ShareLinkAction);
+
+/// Every action in this sheet must be an `ActionColumnButton`, like every other BaseBottomSheet.
+/// Adopting the action model briefly wrapped Share/Download/AssetDebug in `ActionMenuItem` — a
+/// left-aligned vertical menu row meant for the asset-viewer kebab menu — which rendered them
+/// inconsistently inside the horizontal action Row AND dropped Share's long-press affordance,
+/// because `ActionMenuItem` is the one `ActionWidget` subclass that never wires
+/// `onSecondaryAction`. Only ShareLink was asserted at the time, so nothing caught it.
+Finder _columnAction<T>() => find.byWidgetPredicate((widget) => widget is ActionColumnButton && widget.action is T);
+
 void main() {
   final user = UserStub.user1;
+
+  // Rolling's sheet leads with AssetDebugAction, which reads the settings provider, so this
+  // harness needs a real Store — upstream's action model moved that read into the sheet itself.
+  late Drift db;
+
+  setUpAll(() async {
+    db = Drift(DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
+    await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
+    await SettingsRepository.ensureInitialized(db);
+  });
+
+  tearDownAll(() async => db.close());
 
   /// The remote-asset actions only render when the selection holds one. Owned by someone else, so
   /// this is exactly the case the pre-#1018 owner-only link could not cover.
@@ -96,28 +130,37 @@ void main() {
     await tester.pump();
   }
 
+  testWidgets('renders Share and Download as column buttons, not menu rows', (tester) async {
+    await pumpSheet(tester, SharedSpaceRole.owner);
+
+    expect(_columnAction<ShareAction>(), findsOneWidget);
+    expect(_columnAction<DownloadAction>(), findsOneWidget);
+    // An ActionMenuItem anywhere in this sheet is the regression.
+    expect(find.byType(ActionMenuItem), findsNothing);
+  });
+
   testWidgets('offers a share link to a space owner', (tester) async {
     await pumpSheet(tester, SharedSpaceRole.owner);
 
-    expect(find.byType(ShareLinkActionButton), findsOneWidget);
+    expect(_shareLinkAction(), findsOneWidget);
   });
 
   testWidgets('offers a share link to a space editor', (tester) async {
     await pumpSheet(tester, SharedSpaceRole.editor);
 
-    expect(find.byType(ShareLinkActionButton), findsOneWidget);
+    expect(_shareLinkAction(), findsOneWidget);
   });
 
   testWidgets('does not offer a share link to a space viewer', (tester) async {
     await pumpSheet(tester, SharedSpaceRole.viewer);
 
-    expect(find.byType(ShareLinkActionButton), findsNothing);
+    expect(_shareLinkAction(), findsNothing);
   });
 
   testWidgets('scopes the link to the space it was opened from', (tester) async {
     await pumpSheet(tester, SharedSpaceRole.editor);
 
-    final button = tester.widget<ShareLinkActionButton>(find.byType(ShareLinkActionButton));
-    expect(button.spaceId, 'space-1');
+    final button = tester.widget<ActionColumnButton>(_shareLinkAction());
+    expect((button.action as ShareLinkAction).spaceId, 'space-1');
   });
 }

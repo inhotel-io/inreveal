@@ -1,38 +1,36 @@
 import { BadRequestException } from '@nestjs/common';
-import { DateTime } from 'luxon';
-import { defaults } from 'src/config';
-import { MemoryType, SystemMetadataKey, UserMetadataKey } from 'src/enum';
-import { MemoryService, RULE_DAILY_LIMIT } from 'src/services/memory.service';
-import { OnThisDayData, RuleMemoryData } from 'src/types';
-import { AssetFactory } from 'test/factories/asset.factory';
-import { MemoryFactory } from 'test/factories/memory.factory';
-import { getForMemory } from 'test/mappers';
-import { factory, newUuid, newUuids } from 'test/small.factory';
-import { newTestService, ServiceMocks } from 'test/utils';
+import { defaults } from 'src/dtos/config.dto.js';
+import { JobName, MemoryType, SystemMetadataKey, UserMetadataKey } from 'src/enum.js';
+import { Resource } from 'src/resource-paths.js';
+import { MemoryService } from 'src/services/memory.service.js';
+import { OnThisDayData, RuleMemoryData } from 'src/types.js';
+import { AssetFactory } from 'test/factories/asset.factory.js';
+import { AuthFactory } from 'test/factories/auth.factory.js';
+import { MemoryFactory } from 'test/factories/memory.factory.js';
+import { getForMemory } from 'test/mappers.js';
+import { factory, newUuid, newUuids } from 'test/small.factory.js';
+import { ServiceMocks, expectResourceEvents, newTestService } from 'test/utils.js';
 
-/** `count` rule memories already visible on `memoryAt`, shaped as `memory.search` returns them. */
-const visibleRuleMemories = (ownerId: string, memoryAt: string, count: number) =>
-  Array.from({ length: count }, (_, index) =>
-    getForMemory(
-      MemoryFactory.create({
-        ownerId,
-        type: MemoryType.Rule,
-        memoryAt: new Date(memoryAt),
-        data: { ruleId: 'existing', dedupeKey: `existing-${index}`, title: 'Existing' } satisfies RuleMemoryData,
-      }),
-    ),
-  );
+const stockAuth = (userId: string) => ({ ...factory.auth({ user: { id: userId } }), stockClient: true as const });
+const legacyAppAuth = (userId: string) => ({
+  ...factory.auth({ user: { id: userId } }),
+  legacyGalleryApp: true as const,
+});
 
 describe(MemoryService.name, () => {
   let sut: MemoryService;
   let mocks: ServiceMocks;
 
+  const nothingHidden = { hiddenSpaceIds: [], hiddenAlbumIds: [], hiddenAlbumSpacePairs: [], hiddenLibraryIds: [] };
+
   beforeEach(() => {
     ({ sut, mocks } = newTestService(MemoryService));
     mocks.memory.search.mockResolvedValue([]);
     mocks.memory.searchAccessible.mockResolvedValue([]);
-    mocks.memory.deleteOnThisDay.mockResolvedValue(void 0);
     mocks.user.getMetadata.mockResolvedValue([]);
+    mocks.person.forBirthdayMemories.mockResolvedValue([]);
+    // #1041: memory reads resolve the viewer's scope; default to "nothing hidden, no visible spaces".
+    vi.spyOn(sut, 'resolveViewerScope').mockResolvedValue({ hiddenScope: nothingHidden, visibleSpaceIds: [] });
   });
 
   it('should be defined', () => {
@@ -112,465 +110,18 @@ describe(MemoryService.name, () => {
       expect(mocks.systemMetadata.set).toHaveBeenCalled();
     });
 
-    it('should generate birthday rule memories only for the current day and persist lastRuleDate', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-23T12:00:00Z'));
-
-      const user = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([user]);
+    it('should queue the rule-memory job once on-this-day generation is done', async () => {
+      mocks.user.getList.mockResolvedValue([factory.userAdmin()]);
       mocks.systemMetadata.get.mockResolvedValue(null);
       mocks.asset.getByDayOfYear.mockResolvedValue([]);
-      mocks.person.getBirthdaysForDay.mockResolvedValue([
-        { id: 'person-1', name: 'Alice', birthDate: new Date('1990-04-23T00:00:00Z') },
-      ]);
-      mocks.asset.getMemoryAssetsForPerson.mockResolvedValue([
-        { id: 'a-2025-1', localDateTime: new Date('2025-04-01T12:00:00Z') },
-        { id: 'a-2024-1', localDateTime: new Date('2024-04-01T12:00:00Z') },
-        { id: 'a-2023-1', localDateTime: new Date('2023-04-01T12:00:00Z') },
-        { id: 'a-2022-1', localDateTime: new Date('2022-04-01T12:00:00Z') },
-        { id: 'a-2021-1', localDateTime: new Date('2021-04-01T12:00:00Z') },
-        { id: 'a-2020-1', localDateTime: new Date('2020-04-01T12:00:00Z') },
-      ]);
-      mocks.memory.hasRuleMemory.mockResolvedValue(false);
-      mocks.memory.create.mockResolvedValue(
-        MemoryFactory.create({
-          ownerId: user.id,
-          type: MemoryType.Rule,
-          data: {
-            ruleId: 'birthday',
-            dedupeKey: 'birthday:person-1:2026-04-23',
-            title: 'Happy birthday, Alice',
-            subtitle: 'Photos from different years',
-          },
-        }) as any,
+
+      await sut.onMemoriesCreate();
+
+      expect(mocks.job.queue).toHaveBeenCalledWith({ name: JobName.MemoryRuleGenerate });
+      expect(mocks.job.queue.mock.invocationCallOrder[0]).toBeGreaterThan(
+        Math.max(...mocks.systemMetadata.set.mock.invocationCallOrder),
       );
-
-      await sut.onMemoriesCreate();
-
-      expect(mocks.person.getBirthdaysForDay).toHaveBeenCalledTimes(1);
-      expect(mocks.memory.create).toHaveBeenCalledWith(
-        expect.objectContaining({
-          ownerId: user.id,
-          type: MemoryType.Rule,
-          data: expect.objectContaining({
-            ruleId: 'birthday',
-            title: 'Happy birthday, Alice',
-          }),
-        }),
-        new Set(['a-2025-1', 'a-2024-1', 'a-2023-1', 'a-2022-1', 'a-2021-1', 'a-2020-1']),
-      );
-      expect(mocks.systemMetadata.set).toHaveBeenCalledWith(
-        SystemMetadataKey.MemoriesState,
-        expect.objectContaining({ lastRuleDate: '2026-04-23T00:00:00.000Z' }),
-      );
-
-      vi.useRealTimers();
-    });
-
-    it('should skip birthday rule memories when birthday memories are disabled', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-23T12:00:00Z'));
-
-      const user = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([user]);
-      mocks.systemMetadata.get.mockImplementation((key) =>
-        Promise.resolve(
-          key === SystemMetadataKey.SystemConfig
-            ? { memories: { birthday: false, recentTrips: true } }
-            : {
-                lastOnThisDayDate: '2026-04-25T00:00:00.000Z',
-                lastRuleDate: '2026-04-22T00:00:00.000Z',
-              },
-        ),
-      );
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-      mocks.asset.getMemoryLocationClusters.mockResolvedValue([]);
-
-      await sut.onMemoriesCreate();
-
-      expect(mocks.person.getBirthdaysForDay).not.toHaveBeenCalled();
-      expect(mocks.asset.getMemoryLocationClusters).toHaveBeenCalled();
-
-      vi.useRealTimers();
-    });
-
-    it('should skip recent trip rule memories when recent trip memories are disabled', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-23T12:00:00Z'));
-
-      const user = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([user]);
-      mocks.systemMetadata.get.mockImplementation((key) =>
-        Promise.resolve(
-          key === SystemMetadataKey.SystemConfig
-            ? { memories: { birthday: true, recentTrips: false } }
-            : {
-                lastOnThisDayDate: '2026-04-25T00:00:00.000Z',
-                lastRuleDate: '2026-04-22T00:00:00.000Z',
-              },
-        ),
-      );
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-      mocks.person.getBirthdaysForDay.mockResolvedValue([]);
-
-      await sut.onMemoriesCreate();
-
-      expect(mocks.person.getBirthdaysForDay).toHaveBeenCalled();
-      expect(mocks.asset.getMemoryLocationClusters).not.toHaveBeenCalled();
-
-      vi.useRealTimers();
-    });
-
-    it('should not create rule memories when all generated memory rules are disabled', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-23T12:00:00Z'));
-
-      const user = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([user]);
-      mocks.systemMetadata.get.mockImplementation((key) =>
-        Promise.resolve(
-          key === SystemMetadataKey.SystemConfig
-            ? { memories: { birthday: false, recentTrips: false } }
-            : {
-                lastOnThisDayDate: '2026-04-25T00:00:00.000Z',
-                lastRuleDate: '2026-04-22T00:00:00.000Z',
-              },
-        ),
-      );
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-
-      await sut.onMemoriesCreate();
-
-      expect(mocks.person.getBirthdaysForDay).not.toHaveBeenCalled();
-      expect(mocks.asset.getMemoryLocationClusters).not.toHaveBeenCalled();
-      expect(mocks.memory.create).not.toHaveBeenCalled();
-
-      vi.useRealTimers();
-    });
-
-    it('should only evaluate rules through today, not future precompute dates', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-23T12:00:00Z'));
-
-      const user = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([user]);
-      mocks.systemMetadata.get.mockResolvedValue({
-        lastOnThisDayDate: '2026-04-25T00:00:00.000Z',
-        lastRuleDate: '2026-04-20T00:00:00.000Z',
-      });
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-
-      const birthdayRule = { id: 'birthday', evaluate: vi.fn().mockResolvedValue([]) };
-      vi.spyOn(sut as never, 'getMemoryRules').mockReturnValue([birthdayRule] as never);
-
-      await sut.onMemoriesCreate();
-
-      expect(birthdayRule.evaluate.mock.calls.map(([input]) => input.target.toISODate())).toEqual([
-        '2026-04-21',
-        '2026-04-22',
-        '2026-04-23',
-      ]);
-
-      vi.useRealTimers();
-    });
-
-    it('should skip an already-generated candidate, keep the rest in score order, and fail soft', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-23T12:00:00Z'));
-
-      const user = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([user]);
-      mocks.systemMetadata.get.mockResolvedValue({
-        lastOnThisDayDate: '2026-04-25T00:00:00.000Z',
-        lastRuleDate: '2026-04-22T00:00:00.000Z',
-      });
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-      mocks.memory.hasRuleMemory.mockResolvedValueOnce(false).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
-      mocks.memory.create.mockResolvedValue(MemoryFactory.create() as any);
-
-      const failingRule = { id: 'broken', evaluate: vi.fn().mockRejectedValue(new Error('boom')) };
-      const scoringRule = {
-        id: 'scoring',
-        evaluate: vi.fn().mockResolvedValue([
-          {
-            ruleId: 'birthday',
-            dedupeKey: 'k-1',
-            title: 'First',
-            score: 100,
-            assetIds: ['asset-1'],
-            memoryAt: DateTime.fromISO('2026-04-23T00:00:00Z'),
-          },
-          {
-            ruleId: 'birthday',
-            dedupeKey: 'k-2',
-            title: 'Second',
-            score: 90,
-            assetIds: ['asset-2'],
-            memoryAt: DateTime.fromISO('2026-04-23T00:00:00Z'),
-          },
-          {
-            ruleId: 'birthday',
-            dedupeKey: 'k-3',
-            title: 'Third',
-            score: 10,
-            assetIds: ['asset-3'],
-            memoryAt: DateTime.fromISO('2026-04-23T00:00:00Z'),
-          },
-        ]),
-      };
-
-      vi.spyOn(sut as never, 'getMemoryRules').mockReturnValue([failingRule, scoringRule] as never);
-
-      await sut.onMemoriesCreate();
-
-      expect(mocks.memory.create).toHaveBeenCalledTimes(2);
-      expect(mocks.memory.hasRuleMemory.mock.calls).toEqual([
-        [user.id, 'birthday', 'k-1'],
-        [user.id, 'birthday', 'k-2'],
-        [user.id, 'birthday', 'k-3'],
-      ]);
-      expect(mocks.memory.create.mock.calls[0]?.[0].data).toMatchObject({ title: 'First', dedupeKey: 'k-1' });
-      expect(mocks.memory.create.mock.calls[1]?.[0].data).toMatchObject({ title: 'Third', dedupeKey: 'k-3' });
-
-      vi.useRealTimers();
-    });
-
-    it('should delete the superseded on_this_day memory once the standing-in rule memory is created', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-23T12:00:00Z'));
-
-      const user = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([user]);
-      mocks.systemMetadata.get.mockResolvedValue({
-        lastOnThisDayDate: '2026-04-25T00:00:00.000Z',
-        lastRuleDate: '2026-04-22T00:00:00.000Z',
-      });
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-      mocks.memory.hasRuleMemory.mockResolvedValue(false);
-      mocks.memory.create.mockResolvedValue(MemoryFactory.create() as any);
-
-      const rule = {
-        id: 'on_this_day_place',
-        evaluate: vi.fn().mockResolvedValue([
-          {
-            ruleId: 'on_this_day_place',
-            dedupeKey: 'place_day:2023-04-23:portugal:lisbon',
-            title: 'On this day in Lisbon',
-            score: 100,
-            assetIds: ['asset-1'],
-            memoryAt: DateTime.fromISO('2023-04-23T00:00:00Z'),
-            supersedesOnThisDayYears: [2021, 2023],
-          },
-          {
-            ruleId: 'on_this_day_place',
-            dedupeKey: 'place_day:2026-04-23:portugal:porto',
-            title: 'On this day in Porto',
-            score: 90,
-            assetIds: ['asset-2'],
-            memoryAt: DateTime.fromISO('2022-04-23T00:00:00Z'),
-            supersedesOnThisDayYears: [],
-          },
-        ]),
-      };
-
-      vi.spyOn(sut as never, 'getMemoryRules').mockReturnValue([rule] as never);
-
-      await sut.onMemoriesCreate();
-
-      expect(mocks.memory.create).toHaveBeenCalledTimes(2);
-      // Every year the candidate declared is removed, and only those years — the second
-      // candidate declared none, so it removes nothing. All on the one trigger day.
-      expect(mocks.memory.deleteOnThisDay.mock.calls).toEqual([
-        [{ ownerId: user.id, year: 2021, showAt: new Date('2026-04-23T00:00:00.000Z') }],
-        [{ ownerId: user.id, year: 2023, showAt: new Date('2026-04-23T00:00:00.000Z') }],
-      ]);
-
-      vi.useRealTimers();
-    });
-
-    it('should not delete an on_this_day memory when the superseding candidate was never created', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-23T12:00:00Z'));
-
-      const user = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([user]);
-      mocks.systemMetadata.get.mockResolvedValue({
-        lastOnThisDayDate: '2026-04-25T00:00:00.000Z',
-        lastRuleDate: '2026-04-22T00:00:00.000Z',
-      });
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-      // The rule memory already exists from an earlier run, so the candidate is skipped.
-      mocks.memory.hasRuleMemory.mockResolvedValue(true);
-
-      const rule = {
-        id: 'on_this_day_place',
-        evaluate: vi.fn().mockResolvedValue([
-          {
-            ruleId: 'on_this_day_place',
-            dedupeKey: 'place_day:2026-04-23:portugal:lisbon',
-            title: 'On this day in Lisbon',
-            score: 100,
-            assetIds: ['asset-1'],
-            memoryAt: DateTime.fromISO('2023-04-23T00:00:00Z'),
-            supersedesOnThisDayYears: [2023],
-          },
-        ]),
-      };
-
-      vi.spyOn(sut as never, 'getMemoryRules').mockReturnValue([rule] as never);
-
-      await sut.onMemoriesCreate();
-
-      expect(mocks.memory.create).not.toHaveBeenCalled();
-      expect(mocks.memory.deleteOnThisDay).not.toHaveBeenCalled();
-
-      vi.useRealTimers();
-    });
-
-    it('should respect the daily rule cap across reruns when a rule memory already exists', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-23T12:00:00Z'));
-
-      const user = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([user]);
-      mocks.systemMetadata.get.mockResolvedValue({
-        lastOnThisDayDate: '2026-04-25T00:00:00.000Z',
-        lastRuleDate: '2026-04-22T00:00:00.000Z',
-      });
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-      // every slot but one is already taken by memories still visible today
-      mocks.memory.search.mockResolvedValue(visibleRuleMemories(user.id, '2026-04-23T00:00:00Z', RULE_DAILY_LIMIT - 1));
-      mocks.memory.hasRuleMemory.mockResolvedValue(false);
-      mocks.memory.create.mockResolvedValue(MemoryFactory.create() as any);
-
-      const scoringRule = {
-        id: 'scoring',
-        evaluate: vi.fn().mockResolvedValue([
-          {
-            ruleId: 'birthday',
-            dedupeKey: 'k-1',
-            title: 'First',
-            score: 100,
-            assetIds: ['asset-1'],
-            memoryAt: DateTime.fromISO('2026-04-23T00:00:00Z'),
-          },
-          {
-            ruleId: 'birthday',
-            dedupeKey: 'k-2',
-            title: 'Second',
-            score: 90,
-            assetIds: ['asset-2'],
-            memoryAt: DateTime.fromISO('2026-04-23T00:00:00Z'),
-          },
-        ]),
-      };
-
-      vi.spyOn(sut as never, 'getMemoryRules').mockReturnValue([scoringRule] as never);
-
-      await sut.onMemoriesCreate();
-
-      expect(mocks.memory.search).toHaveBeenCalledWith(user.id, {
-        type: MemoryType.Rule,
-        for: new Date('2026-04-23T00:00:00Z'),
-      });
-      expect(mocks.memory.create).toHaveBeenCalledTimes(1);
-      expect(mocks.memory.create.mock.calls[0]?.[0].data).toMatchObject({ title: 'First', dedupeKey: 'k-1' });
-
-      vi.useRealTimers();
-    });
-
-    it('prefers a fallback birthday candidate over recent trip when only one rule slot remains', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-24T12:00:00Z'));
-
-      const user = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([user]);
-      mocks.systemMetadata.get.mockResolvedValue({
-        lastOnThisDayDate: '2026-04-26T00:00:00.000Z',
-        lastRuleDate: '2026-04-23T00:00:00.000Z',
-      });
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-      // every slot but one is already taken by memories still visible today
-      mocks.memory.search.mockResolvedValue(visibleRuleMemories(user.id, '2026-04-24T00:00:00Z', RULE_DAILY_LIMIT - 1));
-      mocks.memory.hasRuleMemory.mockResolvedValue(false);
-      mocks.memory.create.mockResolvedValue(MemoryFactory.create() as any);
-
-      const birthdayRule = {
-        id: 'birthday',
-        evaluate: vi.fn().mockResolvedValue([
-          {
-            ruleId: 'birthday',
-            dedupeKey: 'birthday:person-1:2026-04-24',
-            title: 'Happy birthday, Pierre',
-            subtitle: 'Recent photos of Pierre',
-            score: 254,
-            assetIds: ['a-1', 'a-2', 'a-3', 'a-4'],
-            memoryAt: DateTime.fromISO('2026-04-24T00:00:00Z'),
-          },
-        ]),
-      };
-      const recentTripRule = {
-        id: 'recent_trip',
-        evaluate: vi.fn().mockResolvedValue([
-          {
-            ruleId: 'recent_trip',
-            dedupeKey: 'recent_trip:germany:nurnberg:2026-04-24',
-            title: 'Recent trip to Nurnberg, Germany',
-            subtitle: '20 photos over 30 days',
-            score: 220,
-            assetIds: ['t-1', 't-2', 't-3'],
-            memoryAt: DateTime.fromISO('2026-04-24T00:00:00Z'),
-          },
-        ]),
-      };
-
-      vi.spyOn(sut as never, 'getMemoryRules').mockReturnValue([recentTripRule, birthdayRule] as never);
-
-      await sut.onMemoriesCreate();
-
-      expect(mocks.memory.create).toHaveBeenCalledTimes(1);
-      expect(mocks.memory.create).toHaveBeenCalledWith(
-        expect.objectContaining({
-          ownerId: user.id,
-          type: MemoryType.Rule,
-          data: expect.objectContaining({
-            ruleId: 'birthday',
-            title: 'Happy birthday, Pierre',
-            subtitle: 'Recent photos of Pierre',
-            score: 254,
-          }),
-        }),
-        new Set(['a-1', 'a-2', 'a-3', 'a-4']),
-      );
-
-      vi.useRealTimers();
-    });
-
-    it('should not advance the rule cursor when any owner run fails', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-23T12:00:00Z'));
-
-      const userA = factory.userAdmin();
-      const userB = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([userA, userB]);
-      mocks.systemMetadata.get.mockResolvedValue({
-        lastOnThisDayDate: '2026-04-25T00:00:00.000Z',
-        lastRuleDate: '2026-04-22T00:00:00.000Z',
-      });
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-
-      vi.spyOn(sut as never, 'createRuleMemories')
-        .mockResolvedValueOnce(undefined as never)
-        .mockRejectedValueOnce(new Error('boom'));
-
-      await sut.onMemoriesCreate();
-
-      expect(mocks.systemMetadata.set).not.toHaveBeenCalledWith(
-        SystemMetadataKey.MemoriesState,
-        expect.objectContaining({ lastRuleDate: '2026-04-23T00:00:00.000Z' }),
-      );
-
-      vi.useRealTimers();
+      expect(mocks.memoryRuleAsset.getForOverlapReconcile).not.toHaveBeenCalled();
     });
 
     it('should skip on-this-day generation when the user disabled that type', async () => {
@@ -599,195 +150,17 @@ describe(MemoryService.name, () => {
       expect(mocks.asset.getByDayOfYear).not.toHaveBeenCalled();
     });
 
-    it('should evaluate a rule only for users who enabled it', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-23T12:00:00Z'));
-
-      const userA = factory.userAdmin();
-      const userB = factory.userAdmin({
-        metadata: [{ key: UserMetadataKey.Preferences, value: { memories: { types: { birthday: false } } } }],
-      });
-      mocks.user.getList.mockResolvedValue([userA, userB]);
-      mocks.systemMetadata.get.mockResolvedValue({
-        lastOnThisDayDate: '2026-04-25T00:00:00.000Z',
-        lastRuleDate: '2026-04-22T00:00:00.000Z',
-      });
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-      mocks.person.getBirthdaysForDay.mockResolvedValue([]);
-      mocks.asset.getMemoryLocationClusters.mockResolvedValue([]);
-
-      await sut.onMemoriesCreate();
-
-      // birthday rule runs only for userA; recent-trip runs for both
-      expect(mocks.person.getBirthdaysForDay).toHaveBeenCalledTimes(1);
-      expect(mocks.person.getBirthdaysForDay).toHaveBeenCalledWith(userA.id, expect.anything());
-      expect(mocks.asset.getMemoryLocationClusters).toHaveBeenCalledWith(userA.id, expect.anything());
-      expect(mocks.asset.getMemoryLocationClusters).toHaveBeenCalledWith(userB.id, expect.anything());
-
-      vi.useRealTimers();
-    });
-
-    it('should never evaluate a rule disabled by the admin types map', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-23T12:00:00Z'));
-
-      const user = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([user]);
-      mocks.systemMetadata.get.mockImplementation((key) =>
-        Promise.resolve(
-          key === SystemMetadataKey.SystemConfig
-            ? { memories: { types: { recent_trip: false } } }
-            : { lastOnThisDayDate: '2026-04-25T00:00:00.000Z', lastRuleDate: '2026-04-22T00:00:00.000Z' },
-        ),
-      );
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-      mocks.person.getBirthdaysForDay.mockResolvedValue([]);
-
-      await sut.onMemoriesCreate();
-
-      expect(mocks.asset.getMemoryLocationClusters).not.toHaveBeenCalled();
-      expect(mocks.person.getBirthdaysForDay).toHaveBeenCalled();
-
-      vi.useRealTimers();
-    });
-
-    it('should still generate rule memories when the master switch is off (display-only)', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-04-23T12:00:00Z'));
-
+    // OD-3: birthday memories are Immich's own generator, with no Gallery toggle in front of it.
+    it("should run upstream's birthday generator for every user and day, even with on-this-day disabled", async () => {
       const user = factory.userAdmin({
-        metadata: [{ key: UserMetadataKey.Preferences, value: { memories: { enabled: false } } }],
+        metadata: [{ key: UserMetadataKey.Preferences, value: { memories: { types: { on_this_day: false } } } }],
       });
       mocks.user.getList.mockResolvedValue([user]);
-      mocks.systemMetadata.get.mockResolvedValue({
-        lastOnThisDayDate: '2026-04-25T00:00:00.000Z',
-        lastRuleDate: '2026-04-22T00:00:00.000Z',
-      });
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-      mocks.person.getBirthdaysForDay.mockResolvedValue([]);
+      mocks.systemMetadata.get.mockResolvedValue(null);
 
       await sut.onMemoriesCreate();
 
-      expect(mocks.person.getBirthdaysForDay).toHaveBeenCalled();
-
-      vi.useRealTimers();
-    });
-
-    // Slice 3: rule candidates may declare a multi-day visibility window via visibleForDays.
-    it.each([
-      {
-        label: 'extends hideAt across a multi-day window',
-        visibleForDays: 7 as number | undefined,
-        hideAt: '2026-07-07T23:59:59.999Z',
-      },
-      { label: 'defaults to a single day when absent', visibleForDays: undefined, hideAt: '2026-07-01T23:59:59.999Z' },
-      {
-        label: 'treats visibleForDays of 1 as a single day',
-        visibleForDays: 1 as number | undefined,
-        hideAt: '2026-07-01T23:59:59.999Z',
-      },
-    ])('$label', async ({ visibleForDays, hideAt }) => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-07-01T12:00:00Z'));
-
-      const user = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([user]);
-      mocks.systemMetadata.get.mockResolvedValue({
-        lastOnThisDayDate: '2026-07-03T00:00:00.000Z',
-        lastRuleDate: '2026-06-30T00:00:00.000Z',
-      });
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-      mocks.memory.search.mockResolvedValue([]);
-      mocks.memory.hasRuleMemory.mockResolvedValue(false);
-      mocks.memory.create.mockResolvedValue(MemoryFactory.create() as any);
-
-      const rule = {
-        id: 'month_recap',
-        evaluate: vi.fn().mockResolvedValue([
-          {
-            ruleId: 'month_recap',
-            dedupeKey: 'month_recap:2023-07',
-            title: 'July 2023',
-            score: 100,
-            assetIds: ['a-1'],
-            memoryAt: DateTime.fromISO('2023-07-15T00:00:00Z'),
-            ...(visibleForDays !== undefined && { visibleForDays }),
-          },
-        ]),
-      };
-      vi.spyOn(sut as never, 'getMemoryRules').mockReturnValue([rule] as never);
-
-      await sut.onMemoriesCreate();
-      vi.useRealTimers();
-
-      const created = mocks.memory.create.mock.calls[0]?.[0];
-      expect(created?.showAt).toEqual(new Date('2026-07-01T00:00:00.000Z'));
-      expect(created?.hideAt).toEqual(new Date(hideAt));
-    });
-
-    it('caps a multi-day recap rule to one memory per day, leaving a slot for a daily rule', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-07-01T12:00:00Z'));
-
-      const user = factory.userAdmin();
-      mocks.user.getList.mockResolvedValue([user]);
-      mocks.systemMetadata.get.mockResolvedValue({
-        lastOnThisDayDate: '2026-07-03T00:00:00.000Z',
-        lastRuleDate: '2026-06-30T00:00:00.000Z',
-      });
-      mocks.asset.getByDayOfYear.mockResolvedValue([]);
-      mocks.memory.search.mockResolvedValue([]);
-      mocks.memory.hasRuleMemory.mockResolvedValue(false);
-      mocks.memory.create.mockResolvedValue(MemoryFactory.create() as any);
-
-      const recapRule = {
-        id: 'month_recap',
-        evaluate: vi.fn().mockResolvedValue([
-          {
-            ruleId: 'month_recap',
-            dedupeKey: 'month_recap:2023-07',
-            title: 'July 2023',
-            score: 100,
-            assetIds: ['a'],
-            memoryAt: DateTime.fromISO('2023-07-15T00:00:00Z'),
-            visibleForDays: 7,
-          },
-          {
-            ruleId: 'month_recap',
-            dedupeKey: 'month_recap:2022-07',
-            title: 'July 2022',
-            score: 95,
-            assetIds: ['b'],
-            memoryAt: DateTime.fromISO('2022-07-15T00:00:00Z'),
-            visibleForDays: 7,
-          },
-        ]),
-      };
-      const dailyRule = {
-        id: 'on_this_day_place',
-        evaluate: vi.fn().mockResolvedValue([
-          {
-            ruleId: 'on_this_day_place',
-            dedupeKey: 'on_this_day_place:2023',
-            title: 'On this day in Lisbon',
-            score: 80,
-            assetIds: ['c'],
-            memoryAt: DateTime.fromISO('2023-07-01T00:00:00Z'),
-          },
-        ]),
-      };
-      vi.spyOn(sut as never, 'getMemoryRules').mockReturnValue([recapRule, dailyRule] as never);
-
-      await sut.onMemoriesCreate();
-
-      // The second month_recap year is dropped even though slots remain: one card per multi-day rule.
-      expect(mocks.memory.create).toHaveBeenCalledTimes(2);
-      expect(mocks.memory.create.mock.calls.map((call) => (call[0].data as { dedupeKey: string }).dedupeKey)).toEqual([
-        'month_recap:2023-07',
-        'on_this_day_place:2023',
-      ]);
-
-      vi.useRealTimers();
+      expect(mocks.person.forBirthdayMemories).toHaveBeenCalledWith(user.id, expect.anything());
     });
   });
 
@@ -798,7 +171,6 @@ describe(MemoryService.name, () => {
       const asset = AssetFactory.create();
       const memory1 = MemoryFactory.from({ ownerId: userId }).asset(asset).build();
       const memory2 = MemoryFactory.create({ ownerId: userId });
-
       mocks.memory.searchAccessible.mockResolvedValue([getForMemory(memory1), getForMemory(memory2)]);
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
 
@@ -824,7 +196,15 @@ describe(MemoryService.name, () => {
 
       await sut.search(auth, dto);
 
-      expect(mocks.memory.searchAccessible).toHaveBeenCalledWith(auth.user.id, dto);
+      // #1041: the viewer's hidden scope (§6.2) and the visible spaces carrying §3's rescue arm.
+      expect(sut.resolveViewerScope).toHaveBeenCalledWith(auth, 'memories');
+      expect(mocks.memory.searchAccessible).toHaveBeenCalledWith(
+        auth.user.id,
+        dto,
+        nothingHidden,
+        [],
+        [MemoryType.OnThisDay, MemoryType.Rule, MemoryType.Birthday],
+      );
     });
 
     it('should only return assets the user can access', async () => {
@@ -907,14 +287,14 @@ describe(MemoryService.name, () => {
       const memory = MemoryFactory.from({
         ownerId: userId,
         type: MemoryType.Rule,
-        data: { ruleId: 'birthday', dedupeKey: 'k', title: 'Happy birthday' } satisfies RuleMemoryData,
+        data: { ruleId: 'season_recap', dedupeKey: 'k', title: 'Summer' } satisfies RuleMemoryData,
       })
         .asset(asset)
         .build();
       mocks.memory.searchAccessible.mockResolvedValue([getForMemory(memory)]);
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
       mocks.user.getMetadata.mockResolvedValue([
-        { key: UserMetadataKey.Preferences, value: { memories: { types: { birthday: false } } } },
+        { key: UserMetadataKey.Preferences, value: { memories: { types: { season_recap: false } } } },
       ]);
 
       await expect(sut.search(factory.auth({ user: { id: userId } }), {})).resolves.toEqual([]);
@@ -944,14 +324,14 @@ describe(MemoryService.name, () => {
         ownerId: userId,
         type: MemoryType.Rule,
         isSaved: true,
-        data: { ruleId: 'birthday', dedupeKey: 'k', title: 'Happy birthday' } satisfies RuleMemoryData,
+        data: { ruleId: 'season_recap', dedupeKey: 'k', title: 'Summer' } satisfies RuleMemoryData,
       })
         .asset(asset)
         .build();
       mocks.memory.searchAccessible.mockResolvedValue([getForMemory(memory)]);
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
       mocks.user.getMetadata.mockResolvedValue([
-        { key: UserMetadataKey.Preferences, value: { memories: { types: { birthday: false } } } },
+        { key: UserMetadataKey.Preferences, value: { memories: { types: { season_recap: false } } } },
       ]);
 
       await expect(sut.search(factory.auth({ user: { id: userId } }), {})).resolves.toEqual([
@@ -972,7 +352,7 @@ describe(MemoryService.name, () => {
       mocks.memory.searchAccessible.mockResolvedValue([getForMemory(memory)]);
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
       mocks.user.getMetadata.mockResolvedValue([
-        { key: UserMetadataKey.Preferences, value: { memories: { types: { birthday: false } } } },
+        { key: UserMetadataKey.Preferences, value: { memories: { types: { foreign_rule: false } } } },
       ]);
 
       await expect(sut.search(factory.auth({ user: { id: userId } }), {})).resolves.toEqual([
@@ -991,7 +371,99 @@ describe(MemoryService.name, () => {
       const result = await sut.statistics(auth, dto);
 
       expect(result).toEqual(stats);
-      expect(mocks.memory.statisticsAccessible).toHaveBeenCalledWith(auth.user.id, dto);
+      expect(mocks.memory.statisticsAccessible).toHaveBeenCalledWith(auth.user.id, dto, [
+        MemoryType.OnThisDay,
+        MemoryType.Rule,
+        MemoryType.Birthday,
+      ]);
+    });
+
+    it('should count on-this-day and birthday memories for a stock client', async () => {
+      const auth = stockAuth(newUuid());
+      mocks.memory.statisticsAccessible.mockResolvedValue({ total: 1 });
+
+      await sut.statistics(auth, {});
+
+      expect(mocks.memory.statisticsAccessible).toHaveBeenCalledWith(auth.user.id, {}, [
+        MemoryType.OnThisDay,
+        MemoryType.Birthday,
+      ]);
+    });
+
+    it('should not count birthday memories for a Gallery app older than 5.8.0', async () => {
+      const auth = legacyAppAuth(newUuid());
+      mocks.memory.statisticsAccessible.mockResolvedValue({ total: 1 });
+
+      await sut.statistics(auth, {});
+
+      expect(mocks.memory.statisticsAccessible).toHaveBeenCalledWith(auth.user.id, {}, [
+        MemoryType.OnThisDay,
+        MemoryType.Rule,
+      ]);
+    });
+  });
+
+  describe('stock clients', () => {
+    // In SQL, before the page limit, so a page holds `size` memories the client can decode.
+    it('should ask the repository for the upstream memory types only for a stock client', async () => {
+      const userId = newUuid();
+      mocks.memory.searchAccessible.mockResolvedValue([]);
+
+      await sut.search(stockAuth(userId), { size: 10, page: 1 });
+
+      expect(mocks.memory.searchAccessible).toHaveBeenCalledWith(
+        userId,
+        { size: 10, page: 1 },
+        nothingHidden,
+        [],
+        [MemoryType.OnThisDay, MemoryType.Birthday],
+      );
+    });
+
+    it('should not return a rule memory by id to a stock client', async () => {
+      const userId = newUuid();
+      const rule = MemoryFactory.create({
+        ownerId: userId,
+        type: MemoryType.Rule,
+        data: { ruleId: 'season_recap', dedupeKey: 'k', title: 'Summer' } satisfies RuleMemoryData,
+      });
+      mocks.memory.get.mockResolvedValue(getForMemory(rule));
+      mocks.access.memory.checkOwnerAccess.mockResolvedValue(new Set([rule.id]));
+
+      await expect(sut.get(stockAuth(userId), rule.id)).rejects.toBeInstanceOf(BadRequestException);
+      await expect(sut.get(factory.auth({ user: { id: userId } }), rule.id)).resolves.toMatchObject({ id: rule.id });
+    });
+    // OD-3: upstream lists birthday memories to every client; only a Gallery app older than 5.8.0 cannot decode one.
+    // The types are filtered in SQL, before the page limit (MemoryRepository.searchAccessible).
+    it('should list a birthday memory to stock clients and current Gallery clients, not to an older Gallery app', async () => {
+      const userId = newUuid();
+      mocks.memory.searchAccessible.mockResolvedValue([]);
+      const types = async (auth: ReturnType<typeof factory.auth>) => {
+        mocks.memory.searchAccessible.mockClear();
+        await sut.search(auth, {});
+        return mocks.memory.searchAccessible.mock.calls[0][4];
+      };
+
+      await expect(types(stockAuth(userId))).resolves.toEqual([MemoryType.OnThisDay, MemoryType.Birthday]);
+      await expect(types(factory.auth({ user: { id: userId } }))).resolves.toEqual([
+        MemoryType.OnThisDay,
+        MemoryType.Rule,
+        MemoryType.Birthday,
+      ]);
+      await expect(types(legacyAppAuth(userId))).resolves.toEqual([MemoryType.OnThisDay, MemoryType.Rule]);
+    });
+
+    it('should return a birthday memory by id to a stock client', async () => {
+      const userId = newUuid();
+      const birthday = MemoryFactory.create({
+        ownerId: userId,
+        type: MemoryType.Birthday,
+        data: { personId: newUuid(), personName: 'Alice', year: 1990 },
+      });
+      mocks.memory.get.mockResolvedValue(getForMemory(birthday));
+      mocks.access.memory.checkOwnerAccess.mockResolvedValue(new Set([birthday.id]));
+
+      await expect(sut.get(stockAuth(userId), birthday.id)).resolves.toMatchObject({ id: birthday.id });
     });
   });
 
@@ -1020,7 +492,12 @@ describe(MemoryService.name, () => {
         id: memory.id,
       });
 
-      expect(mocks.memory.get).toHaveBeenCalledWith(memory.id);
+      // #1041: the viewer id, their hidden scope (§6.2) and the visible spaces carrying §3's rescue arm.
+      expect(sut.resolveViewerScope).toHaveBeenCalledWith(
+        expect.objectContaining({ user: expect.objectContaining({ id: userId }) }),
+        'memories',
+      );
+      expect(mocks.memory.get).toHaveBeenCalledWith(memory.id, userId, nothingHidden, []);
       expect(mocks.access.memory.checkOwnerAccess).toHaveBeenCalledWith(memory.ownerId, new Set([memory.id]));
     });
   });
@@ -1034,7 +511,7 @@ describe(MemoryService.name, () => {
 
       await expect(
         sut.create(factory.auth({ user: { id: userId } }), {
-          type: memory.type,
+          type: MemoryType.OnThisDay,
           data: memory.data as OnThisDayData,
           memoryAt: memory.memoryAt,
           isSaved: memory.isSaved,
@@ -1042,6 +519,7 @@ describe(MemoryService.name, () => {
         }),
       ).resolves.toMatchObject({ assets: [] });
 
+      // #763: create threads the caller's id to project isFavoriteForUser.
       expect(mocks.memory.create).toHaveBeenCalledWith(
         {
           type: memory.type,
@@ -1051,6 +529,7 @@ describe(MemoryService.name, () => {
           isSaved: memory.isSaved,
         },
         new Set(),
+        userId,
       );
     });
 
@@ -1064,16 +543,18 @@ describe(MemoryService.name, () => {
 
       await expect(
         sut.create(factory.auth({ user: { id: userId } }), {
-          type: memory.type,
+          type: MemoryType.OnThisDay,
           data: memory.data as OnThisDayData,
           assetIds: memory.assets.map((asset) => asset.id),
           memoryAt: memory.memoryAt,
         }),
       ).resolves.toBeDefined();
 
+      // #763: create threads the caller's id to project isFavoriteForUser.
       expect(mocks.memory.create).toHaveBeenCalledWith(
         expect.objectContaining({ ownerId: userId }),
         new Set([assetId]),
+        userId,
       );
     });
 
@@ -1084,7 +565,7 @@ describe(MemoryService.name, () => {
 
       await expect(
         sut.create(factory.auth(), {
-          type: memory.type,
+          type: MemoryType.OnThisDay,
           data: memory.data as OnThisDayData,
           memoryAt: memory.memoryAt,
         }),
@@ -1110,6 +591,7 @@ describe(MemoryService.name, () => {
         seenAt,
       });
 
+      // #763: create threads the caller's id to project isFavoriteForUser.
       expect(mocks.memory.create).toHaveBeenCalledWith(
         expect.objectContaining({
           ownerId: userId,
@@ -1119,7 +601,18 @@ describe(MemoryService.name, () => {
           seenAt,
         }),
         new Set(),
+        userId,
       );
+    });
+
+    it('should tell the owner about the new memory', async () => {
+      const auth = AuthFactory.create();
+      const memory = MemoryFactory.create({ ownerId: auth.user.id });
+      mocks.memory.create.mockResolvedValue(getForMemory(memory));
+
+      await sut.create(auth, { type: MemoryType.OnThisDay, data: { year: 2020 }, memoryAt: memory.memoryAt });
+
+      expectResourceEvents(mocks, { userIds: [auth.user.id], changed: [Resource.memories()] });
     });
   });
 
@@ -1130,41 +623,63 @@ describe(MemoryService.name, () => {
       );
 
       expect(mocks.memory.update).not.toHaveBeenCalled();
+      expect(mocks.resource.send).not.toHaveBeenCalled();
+    });
+
+    it('should tell the owner about the changed memory', async () => {
+      const auth = AuthFactory.create();
+      const memory = MemoryFactory.create({ ownerId: auth.user.id });
+      mocks.access.memory.checkOwnerAccess.mockResolvedValue(new Set([memory.id]));
+      mocks.memory.update.mockResolvedValue(getForMemory(memory));
+
+      await sut.update(auth, memory.id, { isSaved: true });
+
+      expectResourceEvents(mocks, { userIds: [auth.user.id], changed: [Resource.memory(memory)] });
     });
 
     it('should update a memory', async () => {
       const memory = MemoryFactory.create();
+      const auth = factory.auth();
 
       mocks.access.memory.checkOwnerAccess.mockResolvedValue(new Set([memory.id]));
       mocks.memory.update.mockResolvedValue(getForMemory(memory));
 
-      await expect(sut.update(factory.auth(), memory.id, { isSaved: true })).resolves.toBeDefined();
+      await expect(sut.update(auth, memory.id, { isSaved: true })).resolves.toBeDefined();
 
-      expect(mocks.memory.update).toHaveBeenCalledWith(memory.id, expect.objectContaining({ isSaved: true }));
+      // #763: update threads the caller's id to project isFavoriteForUser.
+      expect(mocks.memory.update).toHaveBeenCalledWith(
+        memory.id,
+        expect.objectContaining({ isSaved: true }),
+        auth.user.id,
+      );
     });
 
     it('should update a memory with seenAt', async () => {
       const memory = MemoryFactory.create();
       const seenAt = new Date();
+      const auth = factory.auth();
 
       mocks.access.memory.checkOwnerAccess.mockResolvedValue(new Set([memory.id]));
       mocks.memory.update.mockResolvedValue(memory as any);
 
-      await sut.update(factory.auth(), memory.id, { seenAt });
+      await sut.update(auth, memory.id, { seenAt });
 
-      expect(mocks.memory.update).toHaveBeenCalledWith(memory.id, expect.objectContaining({ seenAt }));
+      // #763: update threads the caller's id to project isFavoriteForUser.
+      expect(mocks.memory.update).toHaveBeenCalledWith(memory.id, expect.objectContaining({ seenAt }), auth.user.id);
     });
 
     it('should update a memory with memoryAt', async () => {
       const memory = MemoryFactory.create();
       const memoryAt = new Date();
+      const auth = factory.auth();
 
       mocks.access.memory.checkOwnerAccess.mockResolvedValue(new Set([memory.id]));
       mocks.memory.update.mockResolvedValue(memory as any);
 
-      await sut.update(factory.auth(), memory.id, { memoryAt });
+      await sut.update(auth, memory.id, { memoryAt });
 
-      expect(mocks.memory.update).toHaveBeenCalledWith(memory.id, expect.objectContaining({ memoryAt }));
+      // #763: update threads the caller's id to project isFavoriteForUser.
+      expect(mocks.memory.update).toHaveBeenCalledWith(memory.id, expect.objectContaining({ memoryAt }), auth.user.id);
     });
   });
 
@@ -1173,6 +688,17 @@ describe(MemoryService.name, () => {
       await expect(sut.remove(factory.auth(), newUuid())).rejects.toBeInstanceOf(BadRequestException);
 
       expect(mocks.memory.delete).not.toHaveBeenCalled();
+      expect(mocks.resource.send).not.toHaveBeenCalled();
+    });
+
+    it('should tell the owner about the deleted memory', async () => {
+      const auth = AuthFactory.create();
+      const memoryId = newUuid();
+      mocks.access.memory.checkOwnerAccess.mockResolvedValue(new Set([memoryId]));
+      mocks.memory.delete.mockResolvedValue();
+
+      await sut.remove(auth, memoryId);
+      expectResourceEvents(mocks, { userIds: [auth.user.id], deleted: [Resource.memory({ id: memoryId })] });
     });
 
     it('should delete a memory', async () => {
@@ -1188,6 +714,30 @@ describe(MemoryService.name, () => {
   });
 
   describe('addAssets', () => {
+    // immich-28950 gates this on Permission.AssetUpdate and means "owner only" by it. In this fork
+    // AssetUpdate ALSO admits space editors, so adopting the constant verbatim let an editor pin
+    // another member's asset into their own memory — creating exactly the cross-owner memory_asset
+    // rows upstream's DeleteMismatchedMemoryAssets migration deletes, and which MemoryService.get
+    // keeps serving after the editor loses space access (it re-checks MemoryRead only, with no
+    // per-asset filter). Hence the explicit owner check.
+    it('should refuse an asset the caller only reaches as a space editor', async () => {
+      const assetId = newUuid();
+      const memory = MemoryFactory.create();
+
+      mocks.access.memory.checkOwnerAccess.mockResolvedValue(new Set([memory.id]));
+      mocks.memory.get.mockResolvedValue(getForMemory(memory));
+      mocks.memory.getAssetIds.mockResolvedValue(new Set());
+      // Not the owner, but an editor of a space containing the asset.
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set());
+      mocks.access.spaceAsset.checkSpaceEditAccess.mockResolvedValue(new Set([assetId]));
+
+      await expect(sut.addAssets(factory.auth(), memory.id, { ids: [assetId] })).resolves.toEqual([
+        { error: 'no_permission', id: assetId, success: false },
+      ]);
+
+      expect(mocks.memory.addAssetIds).not.toHaveBeenCalled();
+    });
+
     it('should require memory access', async () => {
       const [memoryId, assetId] = newUuids();
 
@@ -1196,6 +746,7 @@ describe(MemoryService.name, () => {
       );
 
       expect(mocks.memory.addAssetIds).not.toHaveBeenCalled();
+      expect(mocks.resource.send).not.toHaveBeenCalled();
     });
 
     it('should require asset access', async () => {
@@ -1211,6 +762,7 @@ describe(MemoryService.name, () => {
       ]);
 
       expect(mocks.memory.addAssetIds).not.toHaveBeenCalled();
+      expect(mocks.resource.send).not.toHaveBeenCalled();
     });
 
     it('should skip assets already in the memory', async () => {
@@ -1226,6 +778,7 @@ describe(MemoryService.name, () => {
       ]);
 
       expect(mocks.memory.addAssetIds).not.toHaveBeenCalled();
+      expect(mocks.resource.send).not.toHaveBeenCalled();
     });
 
     it('should add assets', async () => {
@@ -1274,6 +827,21 @@ describe(MemoryService.name, () => {
 
       expect(mocks.memory.update).not.toHaveBeenCalled();
     });
+
+    it('should tell the owner about the added assets', async () => {
+      const auth = AuthFactory.create();
+      const memory = MemoryFactory.create({ ownerId: auth.user.id });
+      const asset = AssetFactory.create({ ownerId: auth.user.id });
+      mocks.access.memory.checkOwnerAccess.mockResolvedValue(new Set([memory.id]));
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
+      mocks.memory.update.mockResolvedValue(getForMemory(memory));
+      mocks.memory.getAssetIds.mockResolvedValue(new Set());
+      mocks.memory.addAssetIds.mockResolvedValue();
+
+      await sut.addAssets(auth, memory.id, { ids: [asset.id] });
+
+      expectResourceEvents(mocks, { userIds: [auth.user.id], changed: [Resource.memory(memory)] });
+    });
   });
 
   describe('removeAssets', () => {
@@ -1283,6 +851,7 @@ describe(MemoryService.name, () => {
       );
 
       expect(mocks.memory.removeAssetIds).not.toHaveBeenCalled();
+      expect(mocks.resource.send).not.toHaveBeenCalled();
     });
 
     it('should skip assets not in the memory', async () => {
@@ -1294,6 +863,7 @@ describe(MemoryService.name, () => {
       ]);
 
       expect(mocks.memory.removeAssetIds).not.toHaveBeenCalled();
+      expect(mocks.resource.send).not.toHaveBeenCalled();
     });
 
     it('should remove assets', async () => {
@@ -1340,6 +910,21 @@ describe(MemoryService.name, () => {
       await sut.removeAssets(factory.auth(), memory.id, { ids: ['not-found'] });
 
       expect(mocks.memory.update).not.toHaveBeenCalled();
+    });
+
+    it('should tell the owner about the removed assets', async () => {
+      const auth = AuthFactory.create();
+      const memory = MemoryFactory.create({ ownerId: auth.user.id });
+      const asset = AssetFactory.create({ ownerId: auth.user.id });
+      mocks.access.memory.checkOwnerAccess.mockResolvedValue(new Set([memory.id]));
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
+      mocks.memory.getAssetIds.mockResolvedValue(new Set([asset.id]));
+      mocks.memory.removeAssetIds.mockResolvedValue();
+      mocks.memory.update.mockResolvedValue(getForMemory(memory));
+
+      await sut.removeAssets(auth, memory.id, { ids: [asset.id] });
+
+      expectResourceEvents(mocks, { userIds: [auth.user.id], changed: [Resource.memory(memory)] });
     });
   });
 });

@@ -7,9 +7,11 @@ Gallery uses Postgres as its search database for both metadata and contextual CL
 
 Contextual CLIP search is powered by the [VectorChord](https://github.com/tensorchord/VectorChord) extension, utilizing machine learning models like [CLIP](https://openai.com/research/clip) to provide relevant search results. This allows for freeform searches without requiring specific keywords in the image or video metadata.
 
-## Advanced Search Filters
+## Advanced search filters
 
 In addition, Gallery offers advanced search functionality, allowing you to find specific content using customizable search filters. These filters include location, one or more faces, specific albums, and more. You can try out the search filters on the [Demo site](https://demo.opennoodle.de).
+
+In the mobile apps, the search field sits at the bottom of the screen, with quick filters and a Filters page. See [Search in the native apps](/features/native-apps/search).
 
 The Search Palette also supports typed filter syntax, so you can apply filters from the keyboard with searches like `beach person:anna from:2025 type:video`. See [Search Palette typed filter syntax](/features/search-palette#typed-filter-syntax) for the supported keys and resolution behavior.
 
@@ -63,10 +65,10 @@ For more details, check the tables below to see how they compare in memory usage
 Once you've chosen a model, follow these steps:
 
 1. Copy the name of the model (e.g. `ViT-B-16-SigLIP__webli`)
-2. Go to the [Smart Search settings][smart-search-settings]
+2. Go to the Smart Search settings (**Administration > Settings > Machine Learning Settings**)
 3. Paste the model name into the Model Name section
 4. Save the settings
-5. Go to the [Job Status page][job-status-page]
+5. Go to **Administration > Jobs**
 6. Click "All" next to "Smart Search" to begin re-processing your assets with the new model
 7. (Optional) Confirm that the logs for the server and machine learning service don't have relevant errors
 
@@ -83,7 +85,7 @@ Memory and execution time estimates were obtained without acceleration on a 7800
 
 **Memory (MiB)**: The peak RSS usage of the process after performing the above timing benchmark. Does not include image decoding, concurrent processing, the web server, etc., which are relatively constant factors.
 
-**Recall (%)**: Evaluated on Crossmodal-3600, the average of the recall@1, recall@5 and recall@10 results for zeroshot image retrieval. Chinese (Simplified), English, French, German, Italian, Japanese, Korean, Polish, Russian, Spanish and Turkish are additionally tested on XTD-10. Chinese (Simplified) and English are additionally tested on Flickr30k. The recall metrics are the average across all tested datasets.
+**Recall (%)**: Evaluated on Crossmodal-3600, the average of the recall@1, recall@5 and recall@10 results for zero-shot image retrieval. Chinese (Simplified), English, French, German, Italian, Japanese, Korean, Polish, Russian, Spanish and Turkish are additionally tested on XTD-10. Chinese (Simplified) and English are additionally tested on Flickr30k. The recall metrics are the average across all tested datasets.
 
 **Pareto Optimal**: Whether the model is not completely outclassed by another model. Try to use models that are optimal for the languages relevant to you. Specifically, for a given model and language, if there's another model that's better for that language in at least one respect (memory usage, execution time, recall) while being at least as good for that language in every other way, then the model is not optimal for that language.
 
@@ -1210,9 +1212,9 @@ Feel free to make a feature request if there's a model you want to use that we d
 
 ### Relevance threshold
 
-When combining a text search with metadata filters (e.g., searching "forest" and filtering by a specific country), the results may include photos that match the filter but have little visual similarity to the search term. This happens because the search returns all photos matching the filter, ranked by similarity — even when the best match in that filtered set is poor.
+When combining a text search with metadata filters (e.g., searching "forest" and filtering by a specific country), the results may include photos that match the filter but have little visual similarity to the search term. This happens because the search returns every photo matching the filter, ranked by similarity, even when the best match in that filtered set is poor.
 
-The **max search distance** setting adds a hard cutoff: results with a cosine distance above the threshold are excluded, regardless of how many remain. If no results pass the threshold, the search returns zero results rather than irrelevant ones.
+The **max search distance** setting adds a hard cutoff: results with a cosine distance above the threshold are excluded, regardless of how many remain. If nothing passes the threshold, the search comes back empty instead of padded with poor matches.
 
 #### Configuration
 
@@ -1227,12 +1229,10 @@ Set `machineLearning.clip.maxDistance` in **Administration > Machine Learning > 
 
 #### Tuning tips
 
-- **Start at 0.75** and adjust based on your results. Lower values are stricter. If searches return nothing at 0.75, raise the threshold in small steps until relevant photos reappear — some libraries and CLIP models produce higher distances than others.
-- **Small changes can have a large effect.** CLIP embeddings tend to cluster in a narrow distance range rather than being spread evenly. This means a threshold change from, say, 0.75 to 0.80 may dramatically increase the number of results. This is normal — not a bug.
+- **Start at 0.75** and adjust based on your results. Lower values are stricter. If searches return nothing at 0.75, raise the threshold in small steps until relevant photos reappear. Some libraries and CLIP models produce higher distances than others.
+- **Small changes can have a large effect.** CLIP embeddings cluster in a narrow distance range instead of spreading evenly, so moving the threshold from, say, 0.75 to 0.80 can multiply the number of results. That is expected.
 - **Different CLIP models produce different distance distributions.** If you change your CLIP model, you may need to re-tune the threshold.
-- **Text-to-image vs. image-to-image searches** have different distance characteristics. Text queries typically produce higher distances (looser matches) than searching by a similar photo. If you use both search modes, pick a threshold that works for text queries — it will be permissive enough for image-based searches too.
+- **Text-to-image vs. image-to-image searches** have different distance characteristics. Text queries typically produce higher distances (looser matches) than searching by a similar photo. If you use both search modes, pick a threshold that works for text queries: it will be permissive enough for image-based searches too.
 
 [huggingface-clip]: https://huggingface.co/collections/immich-app/clip-654eaefb077425890874cd07
 [huggingface-multilingual-clip]: https://huggingface.co/collections/immich-app/multilingual-clip-654eb08c2382f591eeb8c2a7
-[smart-search-settings]: https://my.immich.app/admin/system-settings?isOpen=machine-learning+smart-search
-[job-status-page]: https://my.immich.app/admin/queues

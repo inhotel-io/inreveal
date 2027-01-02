@@ -1,9 +1,9 @@
-import { Column, ForeignKeyColumn, Generated, Index, Table } from '@immich/sql-tools';
-import { PrimaryGeneratedUuidV7Column } from 'src/decorators';
-import { FaceRepairScanTable } from 'src/schema/tables/face-repair-scan.table';
+import { Column, ForeignKeyColumn, Index, Table, type Generated } from '@immich/sql-tools';
+import { PrimaryGeneratedUuidV7Column } from 'src/decorators.js';
+import { FaceRepairScanTable } from 'src/schema/tables/face-repair-scan.table.js';
 
 @Table('face_repair_scan_flagged_face')
-@Index({ name: 'face_repair_scan_flagged_face_scanId_personId_idx', columns: ['scanId', 'personId'] })
+@Index({ name: 'face_repair_scan_flagged_face_scanId_personGroupId_idx', columns: ['scanId', 'personGroupId'] })
 export class FaceRepairScanFlaggedFaceTable {
   @PrimaryGeneratedUuidV7Column()
   id!: Generated<string>;
@@ -14,8 +14,10 @@ export class FaceRepairScanFlaggedFaceTable {
   @Column({ type: 'uuid' })
   assetFaceId!: string;
 
+  // Option M: snapshot of the person this face was flagged against; holds a person_group id
+  // now that person.id is gone. Not an FK (it is a point-in-time scan snapshot).
   @Column({ type: 'uuid' })
-  personId!: string;
+  personGroupId!: string;
 
   @Column({ type: 'uuid' })
   suspectedOwnerId!: string;

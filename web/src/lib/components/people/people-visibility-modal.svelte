@@ -1,15 +1,19 @@
 <script lang="ts">
-  import { shortcut } from '$lib/actions/shortcut';
-  import DeferredPersonThumbnail from '$lib/components/people/deferred-person-thumbnail.svelte';
-  import ImageThumbnail from '$lib/components/assets/thumbnail/ImageThumbnail.svelte';
-  import type { VisibilityChange, VisibilityPerson, VisibilitySaveResult } from '$lib/components/people/people-types';
-  import PeopleGrid from '$lib/components/people/people-grid.svelte';
-  import { ThumbnailLoadQueue } from '$lib/components/people/thumbnail-load-queue.svelte';
-  import { ToggleVisibility } from '$lib/constants';
-  import { locale } from '$lib/stores/preferences.store';
-  import { handleError } from '$lib/utils/handle-error';
-  import { Button, IconButton, toastManager } from '@immich/ui';
-  import { mdiClose, mdiEye, mdiEyeOff, mdiEyeSettings, mdiRestart } from '@mdi/js';
+  import ImageThumbnail from '#lib/components/assets/thumbnail/ImageThumbnail.svelte';
+  import DeferredPersonThumbnail from '#lib/components/people/deferred-person-thumbnail.svelte';
+  import PeopleGrid from '#lib/components/people/people-grid.svelte';
+  import type {
+    VisibilityChange,
+    VisibilityPerson,
+    VisibilitySaveResult,
+  } from '#lib/components/people/people-types.ts';
+  import { ThumbnailLoadQueue } from '#lib/components/people/thumbnail-load-queue.svelte.ts';
+  import { ToggleVisibility } from '#lib/constants.ts';
+  import { locale } from '#lib/stores/preferences.store.ts';
+  import { handleError } from '#lib/utils/handle-error.ts';
+  import { getPetBadgeLabel } from '#lib/utils/pet-species.ts';
+  import { Button, Icon, IconButton, shortcut, toastManager } from '@immich/ui';
+  import { mdiClose, mdiEye, mdiEyeOff, mdiEyeSettings, mdiPaw, mdiRestart } from '@mdi/js';
   import { t } from 'svelte-i18n';
   import { SvelteMap } from 'svelte/reactivity';
 
@@ -129,7 +133,7 @@
   let toggleButton = $derived(toggleButtonOptions[getNextVisibility(toggleVisibility)]);
 </script>
 
-<svelte:document use:shortcut={{ shortcut: { key: 'Escape' }, onShortcut: onClose }} />
+<svelte:document {@attach shortcut({ shortcut: { key: 'Escape' }, onShortcut: onClose })} />
 
 <div class="h-full overflow-y-auto">
   <div
@@ -186,7 +190,7 @@
   <div class="flex flex-wrap gap-1 p-2 pb-8 md:px-8">
     <PeopleGrid items={people} class={gridClass} hasNextPage={hasMore} {loading} {loadNextPage}>
       {#snippet children(person)}
-        {@const hidden = overrides.get(person.id) ?? person.isHidden}
+        {const hidden = $derived(overrides.get(person.id) ?? person.isHidden)}
         <button
           type="button"
           class={personButtonClass}
@@ -220,6 +224,18 @@
               hiddenIconClass="text-white group-hover:text-black transition-colors"
               preload={false}
             />
+          {/if}
+          {#if person.type === 'pet'}
+            {const petBadgeLabel = $derived(getPetBadgeLabel(person.species, $t))}
+            <div
+              class="absolute right-1 bottom-1 rounded-full bg-immich-primary p-1 text-white"
+              data-testid="pet-badge"
+              role="img"
+              aria-label={petBadgeLabel}
+              title={petBadgeLabel}
+            >
+              <Icon icon={mdiPaw} size="16" class="text-white" />
+            </div>
           {/if}
           {#if person.displayName}
             <span class="absolute inset-s-0 bottom-2 w-full px-1 text-center font-medium text-white select-text">

@@ -2,16 +2,14 @@ import { Injectable } from '@nestjs/common';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { SystemConfig } from 'src/config';
-import { JOBS_ASSET_PAGINATION_SIZE } from 'src/constants';
-import { OnEvent, OnJob } from 'src/decorators';
-import { CLIPConfig } from 'src/dtos/model-config.dto';
-import { AssetType, AssetVisibility, DatabaseLock, ImmichWorker, JobName, JobStatus, QueueName } from 'src/enum';
-import { ArgOf } from 'src/repositories/event.repository';
-import { BaseService } from 'src/services/base.service';
-import { JobItem, JobOf, VideoInfo } from 'src/types';
-import { getCLIPModelInfo, isSmartSearchEnabled } from 'src/utils/misc';
-import { elementWiseMean } from 'src/utils/vector';
+import { OnEvent, OnJob } from 'src/decorators.js';
+import { MachineLearningConfig, SystemConfig } from 'src/dtos/config.dto.js';
+import { AssetType, AssetVisibility, DatabaseLock, ImmichWorker, JobName, JobStatus, QueueName } from 'src/enum.js';
+import type { ArgOf } from 'src/repositories/event.repository.js';
+import { BaseService } from 'src/services/base.service.js';
+import type { JobOf, VideoInfo } from 'src/types.js';
+import { batched, getCLIPModelInfo, isSmartSearchEnabled } from 'src/utils/misc.js';
+import { elementWiseMean } from 'src/utils/vector.js';
 
 @Injectable()
 export class SmartInfoService extends BaseService {
@@ -82,17 +80,9 @@ export class SmartInfoService extends BaseService {
       await this.databaseRepository.setDimensionSize(dimSize);
     }
 
-    let queue: JobItem[] = [];
-    const assets = this.assetJobRepository.streamForEncodeClip(force);
-    for await (const asset of assets) {
-      queue.push({ name: JobName.SmartSearch, data: { id: asset.id } });
-      if (queue.length >= JOBS_ASSET_PAGINATION_SIZE) {
-        await this.jobRepository.queueAll(queue);
-        queue = [];
-      }
+    for await (const assets of batched(this.assetJobRepository.streamForEncodeClip(force))) {
+      await this.jobRepository.queueAll(assets.map((asset) => ({ name: JobName.SmartSearch, data: { id: asset.id } })));
     }
-
-    await this.jobRepository.queueAll(queue);
 
     return JobStatus.Success;
   }
@@ -105,7 +95,8 @@ export class SmartInfoService extends BaseService {
     }
 
     const asset = await this.assetJobRepository.getForClipEncoding(id);
-    if (!asset || asset.files.length !== 1) {
+    const previewFile = asset?.files.find((file) => file.isEdited) ?? asset?.files[0];
+    if (!asset || !previewFile) {
       return JobStatus.Failed;
     }
 
@@ -121,7 +112,7 @@ export class SmartInfoService extends BaseService {
       }
       embedding = result;
     } else {
-      embedding = await this.machineLearningRepository.encodeImage(asset.files[0].path, machineLearning.clip);
+      embedding = await this.machineLearningRepository.encodeImage(previewFile.path, machineLearning.clip);
     }
 
     if (this.databaseRepository.isBusy(DatabaseLock.CLIPDimSize)) {
@@ -140,8 +131,11 @@ export class SmartInfoService extends BaseService {
     return JobStatus.Success;
   }
 
-  private async encodeVideoClip(originalPath: string, clipConfig: CLIPConfig): Promise<string | null> {
-    const { localPath, cleanup } = await this.ensureLocalFile(originalPath);
+  private async encodeVideoClip(
+    originalPath: string,
+    clipConfig: MachineLearningConfig['clip'],
+  ): Promise<string | null> {
+    const { localPath, cleanup } = await this.backendMedia.ensureLocalFile(originalPath);
     try {
       let videoInfo: VideoInfo;
       try {
@@ -166,7 +160,7 @@ export class SmartInfoService extends BaseService {
       try {
         let framePaths: string[];
         try {
-          framePaths = await this.mediaRepository.extractVideoFrames(localPath, timestamps, tempDir);
+          framePaths = await this.videoTrimRepository.extractVideoFrames(localPath, timestamps, tempDir);
         } catch (error) {
           this.logger.error(`Failed to extract video frames: ${originalPath}`, error);
           return null;

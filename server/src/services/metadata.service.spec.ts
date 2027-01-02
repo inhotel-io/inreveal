@@ -1,9 +1,12 @@
 import { BinaryField, ExifDateTime } from 'exiftool-vendored';
 import { DateTime } from 'luxon';
+import { R_OK } from 'node:constants';
 import { randomBytes } from 'node:crypto';
 import { Stats } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { defaults } from 'src/config';
+import { S3StorageBackend } from 'src/backends/s3-storage.backend.js';
+import { StorageCore, ThumbnailPathEntity } from 'src/cores/storage.core.js';
+import { defaults } from 'src/dtos/config.dto.js';
 import {
   AssetFileType,
   AssetType,
@@ -14,18 +17,20 @@ import {
   JobName,
   JobStatus,
   SourceType,
-} from 'src/enum';
-import { StorageBackend } from 'src/interfaces/storage-backend.interface';
-import { ImmichTags } from 'src/repositories/metadata.repository';
-import { firstDateTime, MetadataService } from 'src/services/metadata.service';
-import { StorageService } from 'src/services/storage.service';
-import { AssetFactory } from 'test/factories/asset.factory';
-import { PersonFactory } from 'test/factories/person.factory';
-import { videoInfoStub } from 'test/fixtures/media.stub';
-import { tagStub } from 'test/fixtures/tag.stub';
-import { getForMetadataExtraction, getForSidecarWrite } from 'test/mappers';
-import { factory } from 'test/small.factory';
-import { makeStream, newTestService, ServiceMocks } from 'test/utils';
+  StorageFolder,
+} from 'src/enum.js';
+import { storageBackends } from 'src/gallery/utils/storage-backends.js';
+import { getRelativeNestedPath } from 'src/gallery/utils/storage-keys.js';
+import { ImmichTags } from 'src/repositories/metadata.repository.js';
+import { MetadataService, firstDateTime } from 'src/services/metadata.service.js';
+import { AssetFactory } from 'test/factories/asset.factory.js';
+import { PersonGroupFactory } from 'test/factories/person-group.factory.js';
+import { PersonFactory } from 'test/factories/person.factory.js';
+import { videoInfoStub } from 'test/fixtures/media.stub.js';
+import { tagStub } from 'test/fixtures/tag.stub.js';
+import { getForAsset, getForMetadataExtraction, getForSidecarWrite } from 'test/mappers.js';
+import { factory } from 'test/small.factory.js';
+import { ServiceMocks, makeStream, newTestService } from 'test/utils.js';
 
 const forSidecarJob = (
   asset: {
@@ -74,6 +79,16 @@ const emptyPackets = {
   keyframeOwnDuration: [],
 };
 
+// Shape exiftool-vendored (39.x sets zoneSource and the deprecated tzSource together) returns for a
+// QuickTime video with no zone (verified against a real file): the UTC zone is an assumption, not data.
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
+const videoAssumedUtc = (exifDate: string): Partial<ImmichTags> => ({
+  CreateDate: ExifDateTime.fromEXIF(exifDate, 'UTC'),
+  zone: 'UTC',
+  tz: 'UTC',
+  zoneSource: 'defaultVideosToUTC',
+});
+
 describe(MetadataService.name, () => {
   let sut: MetadataService;
   let mocks: ServiceMocks;
@@ -84,8 +99,19 @@ describe(MetadataService.name, () => {
     mocks.metadata.readTags.mockResolvedValueOnce(sidecarData ?? {});
   };
 
+  const mockFileTimes = (date: Date) => {
+    mocks.storage.stat.mockResolvedValue({
+      size: 123_456,
+      mtime: date,
+      mtimeMs: date.valueOf(),
+      birthtimeMs: date.valueOf(),
+    } as Stats);
+  };
+
   beforeEach(() => {
     ({ sut, mocks } = newTestService(MetadataService));
+    mocks.sharedSpace.getPersonIdsHoldingFaces.mockResolvedValue([]);
+    mocks.sharedSpace.recountPersons.mockResolvedValue();
 
     mockReadTags();
 
@@ -93,7 +119,9 @@ describe(MetadataService.name, () => {
     mocks.faceIdentity.ensurePersonIdentity.mockResolvedValue({ id: 'identity-1' } as any);
     mocks.sharedSpace.getSpaceIdsForAsset.mockResolvedValue([]);
 
-    delete process.env.TZ;
+    // Restore the zone test/vitest.config.mjs sets. Deleting TZ instead would
+    // leak the developer machine's zone into tests that fall back to it.
+    process.env.TZ = 'UTC';
   });
 
   const expectNoGlobalFaceIdentityRootJobs = () => {
@@ -225,12 +253,12 @@ describe(MetadataService.name, () => {
       expect(mocks.job.queueAll).not.toHaveBeenCalled();
     });
 
-    it('should handle a date in a sidecar file', async () => {
+    it.each(['CreationDate', 'DateTimeOriginal'] as const)('should prefer %s from a sidecar file', async (tag) => {
       const originalDate = new Date('2023-11-21T16:13:17.517Z');
       const sidecarDate = new Date('2022-01-01T00:00:00.000Z');
       const asset = AssetFactory.from().file({ type: AssetFileType.Sidecar }).build();
       mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
-      mockReadTags({ CreationDate: originalDate.toISOString() }, { CreationDate: sidecarDate.toISOString() });
+      mockReadTags({ [tag]: originalDate.toISOString() }, { [tag]: sidecarDate.toISOString() });
 
       await sut.handleMetadataExtraction({ id: asset.id });
       expect(mocks.assetJob.getForMetadataExtraction).toHaveBeenCalledWith(asset.id);
@@ -415,6 +443,280 @@ describe(MetadataService.name, () => {
       );
     });
 
+    // Issue #1147: when the file carries no zone, fall back to the server's TZ
+    // (as documented) instead of showing the time in UTC.
+    describe('server TZ fallback', () => {
+      it('should show a file with no exif date in the server time zone', async () => {
+        // WhatsApp image received at 21:07 local time in UTC-4
+        process.env.TZ = 'America/Port_of_Spain';
+        const instant = new Date('2026-09-25T01:07:27.000Z');
+        const asset = AssetFactory.create({ fileCreatedAt: instant });
+        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+        mockFileTimes(instant);
+        mockReadTags();
+
+        await sut.handleMetadataExtraction({ id: asset.id });
+
+        expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+          expect.objectContaining({
+            exif: expect.objectContaining({ dateTimeOriginal: instant, timeZone: 'America/Port_of_Spain' }),
+          }),
+        );
+        expect(mocks.asset.update).toHaveBeenCalledWith(
+          expect.objectContaining({
+            fileCreatedAt: instant,
+            localDateTime: new Date('2026-09-24T21:07:27.000Z'),
+          }),
+        );
+      });
+
+      it('should keep a file with no exif date in UTC with no time zone when the server runs in UTC', async () => {
+        process.env.TZ = 'Etc/UTC';
+        const instant = new Date('2026-09-25T01:07:27.000Z');
+        const asset = AssetFactory.create({ fileCreatedAt: instant });
+        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+        mockFileTimes(instant);
+        mockReadTags();
+
+        await sut.handleMetadataExtraction({ id: asset.id });
+
+        expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+          expect.objectContaining({
+            exif: expect.objectContaining({ dateTimeOriginal: instant, timeZone: null }),
+          }),
+        );
+        expect(mocks.asset.update).toHaveBeenCalledWith(
+          expect.objectContaining({ fileCreatedAt: instant, localDateTime: instant }),
+        );
+      });
+
+      it('should prefer a zone from the metadata over the server time zone when there is no exif date', async () => {
+        process.env.TZ = 'America/Port_of_Spain';
+        const instant = new Date('2026-09-25T01:07:27.000Z');
+        const asset = AssetFactory.create({ fileCreatedAt: instant });
+        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+        mockFileTimes(instant);
+        mockReadTags({ zone: 'UTC+2' });
+
+        await sut.handleMetadataExtraction({ id: asset.id });
+
+        expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+          expect.objectContaining({
+            exif: expect.objectContaining({ dateTimeOriginal: instant, timeZone: 'UTC+2' }),
+          }),
+        );
+        expect(mocks.asset.update).toHaveBeenCalledWith(
+          expect.objectContaining({ localDateTime: new Date('2026-09-25T03:07:27.000Z') }),
+        );
+      });
+
+      it('should show a video exiftool assumed to be UTC in the server time zone', async () => {
+        // Android camera video recorded at 16:57 local time in UTC-4, location off
+        process.env.TZ = 'America/Port_of_Spain';
+        const asset = AssetFactory.create({ type: AssetType.Video });
+        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+        mocks.media.probe.mockResolvedValue(videoInfoStub.videoStreamH264);
+        mockReadTags(videoAssumedUtc('2026:09:24 20:57:57'));
+
+        await sut.handleMetadataExtraction({ id: asset.id });
+
+        expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+          expect.objectContaining({
+            exif: expect.objectContaining({
+              dateTimeOriginal: new Date('2026-09-24T20:57:57.000Z'),
+              timeZone: 'America/Port_of_Spain',
+            }),
+          }),
+        );
+        expect(mocks.asset.update).toHaveBeenCalledWith(
+          expect.objectContaining({
+            fileCreatedAt: new Date('2026-09-24T20:57:57.000Z'),
+            localDateTime: new Date('2026-09-24T16:57:57.000Z'),
+          }),
+        );
+      });
+
+      it('should keep a video exiftool assumed to be UTC in UTC when the server runs in UTC', async () => {
+        const asset = AssetFactory.create({ type: AssetType.Video });
+        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+        mocks.media.probe.mockResolvedValue(videoInfoStub.videoStreamH264);
+        mockReadTags(videoAssumedUtc('2026:09:24 20:57:57'));
+
+        await sut.handleMetadataExtraction({ id: asset.id });
+
+        expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+          expect.objectContaining({
+            exif: expect.objectContaining({
+              dateTimeOriginal: new Date('2026-09-24T20:57:57.000Z'),
+              timeZone: 'UTC',
+            }),
+          }),
+        );
+        expect(mocks.asset.update).toHaveBeenCalledWith(
+          expect.objectContaining({ localDateTime: new Date('2026-09-24T20:57:57.000Z') }),
+        );
+      });
+
+      // exiftool reports tzSource 'defaultVideosToUTC' even when the date it
+      // read says +00:00 or Z outright (verified against a real file), e.g. an
+      // iPhone video recorded in Lisbon. That UTC is data, not an assumption.
+      it.each(['+00:00', 'Z'])('should keep a video whose date says %s explicitly in UTC', async (offset) => {
+        process.env.TZ = 'America/Port_of_Spain';
+        const asset = AssetFactory.create({ type: AssetType.Video });
+        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+        mocks.media.probe.mockResolvedValue(videoInfoStub.videoStreamH264);
+        mockReadTags({
+          ...videoAssumedUtc('2026:09:24 20:57:57'),
+          CreationDate: ExifDateTime.fromISO(`2026-09-24T20:57:57${offset}`),
+        });
+
+        await sut.handleMetadataExtraction({ id: asset.id });
+
+        expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+          expect.objectContaining({
+            exif: expect.objectContaining({
+              dateTimeOriginal: new Date('2026-09-24T20:57:57.000Z'),
+              timeZone: 'UTC',
+            }),
+          }),
+        );
+        expect(mocks.asset.update).toHaveBeenCalledWith(
+          expect.objectContaining({ localDateTime: new Date('2026-09-24T20:57:57.000Z') }),
+        );
+      });
+
+      it('should show a video with no date at all in the server time zone', async () => {
+        process.env.TZ = 'America/Port_of_Spain';
+        const instant = new Date('2026-09-25T01:07:27.000Z');
+        const asset = AssetFactory.create({ type: AssetType.Video, fileCreatedAt: instant });
+        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+        mocks.media.probe.mockResolvedValue(videoInfoStub.videoStreamH264);
+        mockFileTimes(instant);
+        mockReadTags({ zone: 'UTC', tz: 'UTC', zoneSource: 'defaultVideosToUTC' });
+
+        await sut.handleMetadataExtraction({ id: asset.id });
+
+        expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+          expect.objectContaining({
+            exif: expect.objectContaining({ dateTimeOriginal: instant, timeZone: 'America/Port_of_Spain' }),
+          }),
+        );
+        expect(mocks.asset.update).toHaveBeenCalledWith(
+          expect.objectContaining({ localDateTime: new Date('2026-09-24T21:07:27.000Z') }),
+        );
+      });
+
+      // zoneSource decides; a leftover tzSource on its own (e.g. after MetadataService clears the
+      // zone fields for a sidecar date) must not.
+      it('should keep a video zone when only the deprecated tzSource reports the UTC assumption', async () => {
+        process.env.TZ = 'America/Port_of_Spain';
+        const asset = AssetFactory.create({ type: AssetType.Video });
+        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+        mocks.media.probe.mockResolvedValue(videoInfoStub.videoStreamH264);
+        const { zoneSource: _zoneSource, ...tags } = videoAssumedUtc('2026:09:24 20:57:57');
+        mockReadTags(tags);
+
+        await sut.handleMetadataExtraction({ id: asset.id });
+
+        expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+          expect.objectContaining({
+            exif: expect.objectContaining({ timeZone: 'UTC' }),
+          }),
+        );
+        expect(mocks.asset.update).toHaveBeenCalledWith(
+          expect.objectContaining({ localDateTime: new Date('2026-09-24T20:57:57.000Z') }),
+        );
+      });
+
+      // A sidecar date replaces the video's dates, and the zone exiftool
+      // assumed for them goes too; it must not be applied to the sidecar date.
+      it.each(['tzSource', 'zoneSource'])(
+        'should not apply the server time zone to a zone-less sidecar date on a video (%s)',
+        async (sourceTag) => {
+          process.env.TZ = 'America/Port_of_Spain';
+          const asset = AssetFactory.from({
+            type: AssetType.Video,
+            fileCreatedAt: new Date('2026-09-24T16:57:57.000Z'),
+          })
+            .file({ type: AssetFileType.Sidecar })
+            .build();
+          mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+          mocks.media.probe.mockResolvedValue(videoInfoStub.videoStreamH264);
+          mockReadTags(
+            {
+              CreateDate: ExifDateTime.fromEXIF('2026:09:24 20:57:57', 'UTC'),
+              zone: 'UTC',
+              tz: 'UTC',
+              [sourceTag]: 'defaultVideosToUTC',
+            },
+            { DateTimeOriginal: '2026:09:24 16:57:57' },
+          );
+
+          await sut.handleMetadataExtraction({ id: asset.id });
+
+          expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+            expect.objectContaining({
+              exif: expect.objectContaining({
+                dateTimeOriginal: new Date('2026-09-24T16:57:57.000Z'),
+                timeZone: null,
+              }),
+            }),
+          );
+          expect(mocks.asset.update).toHaveBeenCalledWith(
+            expect.objectContaining({ localDateTime: new Date('2026-09-24T16:57:57.000Z') }),
+          );
+        },
+      );
+
+      it('should keep a video zone that came from the metadata, not the UTC assumption', async () => {
+        process.env.TZ = 'America/Port_of_Spain';
+        const asset = AssetFactory.create({ type: AssetType.Video });
+        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+        mocks.media.probe.mockResolvedValue(videoInfoStub.videoStreamH264);
+        mockReadTags({
+          CreateDate: ExifDateTime.fromISO('2026-09-24T22:57:57+02:00'),
+          zone: 'UTC+2',
+          tz: 'UTC+2',
+        });
+
+        await sut.handleMetadataExtraction({ id: asset.id });
+
+        expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+          expect.objectContaining({
+            exif: expect.objectContaining({
+              dateTimeOriginal: new Date('2026-09-24T20:57:57.000Z'),
+              timeZone: 'UTC+2',
+            }),
+          }),
+        );
+        expect(mocks.asset.update).toHaveBeenCalledWith(
+          expect.objectContaining({ localDateTime: new Date('2026-09-24T22:57:57.000Z') }),
+        );
+      });
+
+      it('should not apply the server time zone to a photo whose exif time has no offset', async () => {
+        // The #607 path: zone-less wall-clock EXIF stays UTC when it can't be derived.
+        process.env.TZ = 'America/Port_of_Spain';
+        const asset = AssetFactory.create({ fileCreatedAt: new Date('2026-05-18T16:51:00.000Z') });
+        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+        mockReadTags({ DateTimeOriginal: '2026:05:18 16:51:00' });
+
+        await sut.handleMetadataExtraction({ id: asset.id });
+
+        expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+          expect.objectContaining({
+            exif: expect.objectContaining({
+              dateTimeOriginal: new Date('2026-05-18T16:51:00.000Z'),
+              timeZone: null,
+            }),
+          }),
+        );
+        expect(mocks.asset.update).toHaveBeenCalledWith(
+          expect.objectContaining({ localDateTime: new Date('2026-05-18T16:51:00.000Z') }),
+        );
+      });
+    });
+
     it('should handle lists of numbers', async () => {
       const asset = AssetFactory.create();
       mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
@@ -444,6 +746,54 @@ describe(MetadataService.name, () => {
         height: null,
       });
     });
+
+    it.each([
+      {
+        exif: { iso: 65_535, recommendedExposureIndex: 128_000, standardOutputSensitivity: 0 },
+        expected: 128_000,
+      },
+      {
+        exif: { iso: 65_535, recommendedExposureIndex: 128_000, standardOutputSensitivity: undefined },
+        expected: 128_000,
+      },
+      {
+        exif: { iso: 65_535, recommendedExposureIndex: 256_000, standardOutputSensitivity: 500 },
+        expected: 256_000,
+      },
+      {
+        exif: { iso: 65_535, recommendedExposureIndex: 0, standardOutputSensitivity: 128_000 },
+        expected: 128_000,
+      },
+      {
+        exif: { iso: 65_535, recommendedExposureIndex: undefined, standardOutputSensitivity: 512_000 },
+        expected: 512_000,
+      },
+      {
+        exif: { iso: 100, recommendedExposureIndex: 0, standardOutputSensitivity: 0 },
+        expected: 100,
+      },
+      {
+        exif: { iso: 200, recommendedExposureIndex: undefined, standardOutputSensitivity: undefined },
+        expected: 200,
+      },
+    ])(
+      'should read ISO values from tags with the most accurate data: $exif -> $expected',
+      async ({ exif, expected }) => {
+        const { iso, recommendedExposureIndex, standardOutputSensitivity } = exif;
+        const asset = AssetFactory.create();
+        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+        mockReadTags({
+          ISO: iso,
+          RecommendedExposureIndex: recommendedExposureIndex,
+          StandardOutputSensitivity: standardOutputSensitivity,
+        });
+
+        await sut.handleMetadataExtraction({ id: asset.id });
+        expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+          expect.objectContaining({ exif: expect.objectContaining({ iso: expected }) }),
+        );
+      },
+    );
 
     it('should not delete latituide and longitude without reverse geocode', async () => {
       // regression test for issue 17511
@@ -897,7 +1247,7 @@ describe(MetadataService.name, () => {
 
       expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
         expect.objectContaining({
-          video: expect.objectContaining({ timeBase: 600 }),
+          video: expect.objectContaining({ timeBase: 600, timeBaseNum: 1 }),
           keyframes: expect.objectContaining({
             totalDuration: 12_080,
             packetCount: 1148,
@@ -1081,7 +1431,6 @@ describe(MetadataService.name, () => {
         birthtimeMs: asset.fileCreatedAt.valueOf(),
       } as Stats);
       mockReadTags({
-        Directory: 'foo/bar/',
         MotionPhoto: 1,
         MotionPhotoVideo: new BinaryField(0, ''),
         // The below two are included to ensure that the MotionPhotoVideo tag is extracted
@@ -1136,7 +1485,6 @@ describe(MetadataService.name, () => {
       } as Stats);
       mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
       mockReadTags({
-        Directory: 'foo/bar/',
         EmbeddedVideoFile: new BinaryField(0, ''),
         EmbeddedVideoType: 'MotionPhoto_Data',
         MotionPhoto: 1,
@@ -1188,7 +1536,6 @@ describe(MetadataService.name, () => {
         birthtimeMs: asset.fileCreatedAt.valueOf(),
       } as Stats);
       mockReadTags({
-        Directory: 'foo/bar/',
         MotionPhoto: 1,
         MicroVideo: 1,
         MicroVideoOffset: 1,
@@ -1239,7 +1586,6 @@ describe(MetadataService.name, () => {
         birthtimeMs: asset.fileCreatedAt.valueOf(),
       } as Stats);
       mockReadTags({
-        Directory: 'foo/bar/',
         MotionPhoto: 1,
         MicroVideo: 1,
         // Larger than the file size, so position = size - length - padding is negative.
@@ -1250,29 +1596,77 @@ describe(MetadataService.name, () => {
 
       expect(mocks.storage.readFile).not.toHaveBeenCalled();
       expect(mocks.asset.create).not.toHaveBeenCalled();
-      expect(mocks.logger.warn).toHaveBeenCalledWith(expect.stringContaining('negative read position'));
+      expect(mocks.logger.warn).toHaveBeenCalledWith(expect.stringContaining('video range is outside the file'));
     });
 
-    it('should delete old motion photo video assets if they do not match what is extracted', async () => {
-      const motionAsset = AssetFactory.create({ type: AssetType.Video, visibility: AssetVisibility.Hidden });
-      const asset = AssetFactory.create({ livePhotoVideoId: motionAsset.id });
+    it.each([
+      {
+        motion: 'an extracted motion video',
+        getOriginalPath: (motion: ThumbnailPathEntity) => StorageCore.getAndroidMotionPath(motion, motion.id),
+        deleteOnDisk: true,
+      },
+      {
+        // Gallery: S3 stores extracted motion videos under a relative key
+        motion: 'an extracted motion video on S3',
+        getOriginalPath: (motion: ThumbnailPathEntity) =>
+          getRelativeNestedPath(StorageFolder.EncodedVideo, motion.ownerId, `${motion.id}-MP.mp4`),
+        deleteOnDisk: true,
+      },
+      {
+        motion: 'an uploaded motion video on S3',
+        getOriginalPath: (motion: ThumbnailPathEntity) =>
+          getRelativeNestedPath(StorageFolder.Upload, motion.ownerId, `${motion.id}.mov`),
+        deleteOnDisk: false,
+      },
+      {
+        motion: 'an uploaded motion video',
+        getOriginalPath: (motion: ThumbnailPathEntity) =>
+          StorageCore.getNestedPath(StorageFolder.Upload, motion.ownerId, `${motion.id}.mov`),
+        deleteOnDisk: false,
+      },
+      { motion: 'an external motion video', getOriginalPath: () => '/mnt/photos/IMG_0001.mov', deleteOnDisk: false },
+      { motion: 'a missing motion video', getOriginalPath: undefined, deleteOnDisk: false },
+    ])(
+      'should delete $motion that does not match what is extracted (deleteOnDisk: $deleteOnDisk)',
+      async ({ getOriginalPath, deleteOnDisk }) => {
+        const motionAsset = AssetFactory.create({ type: AssetType.Video, visibility: AssetVisibility.Hidden });
+        const asset = AssetFactory.create({ livePhotoVideoId: motionAsset.id });
+        const oldMotion =
+          getOriginalPath && getForAsset({ ...motionAsset, originalPath: getOriginalPath(motionAsset) });
+        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+        mocks.asset.getById.mockImplementation((id) => Promise.resolve(id === motionAsset.id ? oldMotion : undefined));
+        mockReadTags({
+          MotionPhoto: 1,
+          MicroVideo: 1,
+          MicroVideoOffset: 1,
+        });
+        mocks.crypto.hashSha1.mockReturnValue(randomBytes(512));
+        mocks.asset.create.mockResolvedValue(AssetFactory.create({ type: AssetType.Video }));
+        const video = randomBytes(512);
+        mocks.storage.readFile.mockResolvedValue(video);
+
+        await sut.handleMetadataExtraction({ id: asset.id });
+        expect(mocks.job.queue).toHaveBeenNthCalledWith(1, {
+          name: JobName.AssetDelete,
+          data: { id: motionAsset.id, deleteOnDisk },
+        });
+      },
+    );
+
+    it('should not extract a motion photo video that lies outside the file', async () => {
+      const asset = AssetFactory.create();
       mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
       mockReadTags({
-        Directory: 'foo/bar/',
         MotionPhoto: 1,
         MicroVideo: 1,
-        MicroVideoOffset: 1,
+        MicroVideoOffset: 2_147_483_647,
+        ContainerDirectory: [{ Item: { Semantic: 'MotionPhoto', Length: 1, Padding: -2_147_360_191 } }],
       });
-      mocks.crypto.hashSha1.mockReturnValue(randomBytes(512));
-      mocks.asset.create.mockResolvedValue(AssetFactory.create({ type: AssetType.Video }));
-      const video = randomBytes(512);
-      mocks.storage.readFile.mockResolvedValue(video);
 
       await sut.handleMetadataExtraction({ id: asset.id });
-      expect(mocks.job.queue).toHaveBeenNthCalledWith(1, {
-        name: JobName.AssetDelete,
-        data: { id: asset.livePhotoVideoId, deleteOnDisk: true },
-      });
+
+      expect(mocks.storage.readFile).not.toHaveBeenCalled();
+      expect(mocks.asset.create).not.toHaveBeenCalled();
     });
 
     it('should not create a new motion photo video asset if the hash of the extracted video matches an existing asset', async () => {
@@ -1280,7 +1674,6 @@ describe(MetadataService.name, () => {
       const asset = AssetFactory.create({ livePhotoVideoId: motionAsset.id });
       mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
       mockReadTags({
-        Directory: 'foo/bar/',
         MotionPhoto: 1,
         MicroVideo: 1,
         MicroVideoOffset: 1,
@@ -1299,7 +1692,7 @@ describe(MetadataService.name, () => {
       expect(mocks.asset.update).toHaveBeenCalledTimes(1);
       expect(mocks.job.queue).not.toHaveBeenCalled();
       // M3: AssetHide must still be emitted on a re-extract of an already-Hidden motion asset (e.g. a
-      // retry after a prior emit failed) so asset.service.onAssetHide re-affirms the #757 space purge —
+      // retry after a prior emit failed) so AssetVisibilityTransitionService.onAssetHide re-affirms the #757 space purge —
       // otherwise a retry after a failed emit would silently never converge for this path.
       expect(mocks.event.emit).toHaveBeenCalledWith('AssetHide', {
         assetId: motionAsset.id,
@@ -1312,7 +1705,6 @@ describe(MetadataService.name, () => {
       const asset = AssetFactory.create();
       mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
       mockReadTags({
-        Directory: 'foo/bar/',
         MotionPhoto: 1,
         MicroVideo: 1,
         MicroVideoOffset: 1,
@@ -1343,7 +1735,6 @@ describe(MetadataService.name, () => {
       const asset = AssetFactory.create({ isExternal: true });
       mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
       mockReadTags({
-        Directory: 'foo/bar/',
         MotionPhoto: 1,
         MicroVideo: 1,
         MicroVideoOffset: 1,
@@ -1375,9 +1766,8 @@ describe(MetadataService.name, () => {
         ISO: 100,
         LensModel: 'test lens',
         MediaGroupUUID: 'livePhoto',
-        Make: 'test-factory',
+        Make: 'test-factory.js',
         Model: "'mockel'",
-        ModifyDate: ExifDateTime.fromISO(dateForTest.toISOString()),
         Orientation: 0,
         ProfileDescription: 'extensive description',
         ProjectionType: 'equirectangular',
@@ -1743,7 +2133,8 @@ describe(MetadataService.name, () => {
 
       mockReadTags(faceTags);
       mocks.person.getDistinctNames.mockResolvedValue([]);
-      mocks.person.createAll.mockResolvedValue([person.id]);
+      mocks.person.createGroups.mockResolvedValue([PersonGroupFactory.create({ id: person.personGroupId })]);
+      mocks.person.createAll.mockResolvedValue([person]);
       mocks.person.update.mockResolvedValue(person);
 
       await sut.handleMetadataExtraction({ id: asset.id });
@@ -1766,7 +2157,8 @@ describe(MetadataService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue({ metadata: { faces: { import: true } } });
       mockReadTags(makeFaceTags({ Name: person.name }));
       mocks.person.getDistinctNames.mockResolvedValue([]);
-      mocks.person.createAll.mockResolvedValue([person.id]);
+      mocks.person.createGroups.mockResolvedValue([PersonGroupFactory.create({ id: person.personGroupId })]);
+      mocks.person.createAll.mockResolvedValue([person]);
       mocks.person.update.mockResolvedValue(person);
       await sut.handleMetadataExtraction({ id: asset.id });
       expect(mocks.assetJob.getForMetadataExtraction).toHaveBeenCalledWith(asset.id);
@@ -1777,7 +2169,7 @@ describe(MetadataService.name, () => {
           {
             id: 'random-uuid',
             assetId: asset.id,
-            personId: 'random-uuid',
+            personGroupId: 'random-uuid',
             imageHeight: 100,
             imageWidth: 1000,
             boundingBoxX1: 0,
@@ -1790,12 +2182,12 @@ describe(MetadataService.name, () => {
         [],
       );
       expect(mocks.person.updateAll).toHaveBeenCalledWith([
-        { id: 'random-uuid', ownerId: asset.ownerId, faceAssetId: 'random-uuid' },
+        { ownerId: asset.ownerId, personGroupId: 'random-uuid', faceAssetId: 'random-uuid' },
       ]);
       expect(mocks.job.queueAll).toHaveBeenCalledWith([
         {
           name: JobName.PersonGenerateThumbnail,
-          data: { id: person.id },
+          data: { ownerId: asset.ownerId, personGroupId: 'random-uuid' },
         },
       ]);
       expect(mocks.job.queueAll).toHaveBeenCalledTimes(1);
@@ -1810,7 +2202,7 @@ describe(MetadataService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue({ metadata: { faces: { import: true } } });
       mockReadTags(makeFaceTags({ Name: person.name }));
       mocks.person.getDistinctNames.mockResolvedValue([]);
-      mocks.person.createAll.mockResolvedValue([person.id]);
+      mocks.person.createAll.mockResolvedValue([person]);
       mocks.faceIdentity.ensurePersonIdentity.mockResolvedValue({ id: 'identity-1' } as any);
 
       await sut.handleMetadataExtraction({ id: asset.id });
@@ -1832,7 +2224,7 @@ describe(MetadataService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue({ metadata: { faces: { import: true } } });
       mockReadTags(makeFaceTags({ Name: person.name }));
       mocks.person.getDistinctNames.mockResolvedValue([]);
-      mocks.person.createAll.mockResolvedValue([person.id]);
+      mocks.person.createAll.mockResolvedValue([person]);
       mocks.faceIdentity.ensurePersonIdentity.mockResolvedValue({ id: 'identity-1' } as any);
       mocks.sharedSpace.getSpaceIdsForAsset.mockResolvedValue([{ spaceId: 'space-1' }]);
 
@@ -1857,7 +2249,7 @@ describe(MetadataService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue({ metadata: { faces: { import: true } } });
       mockReadTags(makeFaceTags({ Name: person.name }));
       mocks.person.getDistinctNames.mockResolvedValue([]);
-      mocks.person.createAll.mockResolvedValue([person.id]);
+      mocks.person.createAll.mockResolvedValue([person]);
       mocks.faceIdentity.ensurePersonIdentity.mockResolvedValue({ id: 'identity-1' } as any);
       mocks.sharedSpace.getSpaceIdsForAsset.mockResolvedValue([]);
 
@@ -1867,7 +2259,7 @@ describe(MetadataService.name, () => {
       expect(mocks.job.queueAll).toHaveBeenCalledExactlyOnceWith([
         {
           name: JobName.PersonGenerateThumbnail,
-          data: { id: person.id },
+          data: { ownerId: asset.ownerId, personGroupId: 'random-uuid' },
         },
       ]);
       expect(mocks.job.queueAll).not.toHaveBeenCalledWith(
@@ -1884,7 +2276,7 @@ describe(MetadataService.name, () => {
       mocks.systemMetadata.get.mockResolvedValue({ metadata: { faces: { import: true } } });
       mockReadTags(makeFaceTags({ Name: person.name }));
       mocks.person.getDistinctNames.mockResolvedValue([]);
-      mocks.person.createAll.mockResolvedValue([person.id]);
+      mocks.person.createAll.mockResolvedValue([person]);
       mocks.faceIdentity.ensurePersonIdentity.mockResolvedValue({ id: 'identity-1' } as any);
       mocks.sharedSpace.getSpaceIdsForAsset.mockResolvedValue([{ spaceId: 'space-1' }, { spaceId: 'space-2' }]);
 
@@ -1893,7 +2285,7 @@ describe(MetadataService.name, () => {
       expect(mocks.job.queueAll).toHaveBeenNthCalledWith(1, [
         {
           name: JobName.PersonGenerateThumbnail,
-          data: { id: person.id },
+          data: { ownerId: asset.ownerId, personGroupId: 'random-uuid' },
         },
       ]);
       expect(mocks.job.queueAll).toHaveBeenNthCalledWith(2, [
@@ -1914,7 +2306,7 @@ describe(MetadataService.name, () => {
       mocks.assetJob.getForMetadataExtraction.mockResolvedValue(asset as any);
       mocks.systemMetadata.get.mockResolvedValue({ metadata: { faces: { import: true } } });
       mockReadTags(makeFaceTags({ Name: person.name }));
-      mocks.person.getDistinctNames.mockResolvedValue([{ id: person.id, name: person.name }]);
+      mocks.person.getDistinctNames.mockResolvedValue([{ personGroupId: person.personGroupId, name: person.name }]);
       mocks.person.createAll.mockResolvedValue([]);
 
       await sut.handleMetadataExtraction({ id: asset.id });
@@ -1931,7 +2323,8 @@ describe(MetadataService.name, () => {
       mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
       mocks.systemMetadata.get.mockResolvedValue({ metadata: { faces: { import: true } } });
       mockReadTags(makeFaceTags({ Name: person.name }));
-      mocks.person.getDistinctNames.mockResolvedValue([{ id: person.id, name: person.name }]);
+      mocks.person.getDistinctNames.mockResolvedValue([{ personGroupId: person.personGroupId, name: person.name }]);
+      mocks.person.createGroups.mockResolvedValue([]);
       mocks.person.createAll.mockResolvedValue([]);
       mocks.person.update.mockResolvedValue(person);
       await sut.handleMetadataExtraction({ id: asset.id });
@@ -1943,7 +2336,7 @@ describe(MetadataService.name, () => {
           {
             id: 'random-uuid',
             assetId: asset.id,
-            personId: person.id,
+            personGroupId: person.personGroupId,
             imageHeight: 100,
             imageWidth: 1000,
             boundingBoxX1: 0,
@@ -1956,7 +2349,7 @@ describe(MetadataService.name, () => {
         [],
       );
       expect(mocks.person.updateAll).not.toHaveBeenCalled();
-      expect(mocks.faceIdentity.ensurePersonIdentity).toHaveBeenCalledWith(person.id);
+      expect(mocks.faceIdentity.ensurePersonIdentity).toHaveBeenCalledWith(person.personGroupId);
       expect(mocks.faceIdentity.replaceFaceIdentity).toHaveBeenCalledWith({
         assetFaceId: 'random-uuid',
         identityId: 'identity-1',
@@ -2026,7 +2419,8 @@ describe(MetadataService.name, () => {
           mocks.systemMetadata.get.mockResolvedValue({ metadata: { faces: { import: true } } });
           mockReadTags(makeFaceTags({ Name: person.name }, orientation));
           mocks.person.getDistinctNames.mockResolvedValue([]);
-          mocks.person.createAll.mockResolvedValue([person.id]);
+          mocks.person.createGroups.mockResolvedValue([PersonGroupFactory.create({ id: person.personGroupId })]);
+          mocks.person.createAll.mockResolvedValue([person]);
           mocks.person.update.mockResolvedValue(person);
           await sut.handleMetadataExtraction({ id: asset.id });
           expect(mocks.assetJob.getForMetadataExtraction).toHaveBeenCalledWith(asset.id);
@@ -2039,7 +2433,7 @@ describe(MetadataService.name, () => {
               {
                 id: 'random-uuid',
                 assetId: asset.id,
-                personId: 'random-uuid',
+                personGroupId: 'random-uuid',
                 imageWidth: imgW,
                 imageHeight: imgH,
                 boundingBoxX1: x1,
@@ -2052,12 +2446,12 @@ describe(MetadataService.name, () => {
             [],
           );
           expect(mocks.person.updateAll).toHaveBeenCalledWith([
-            { id: 'random-uuid', ownerId: asset.ownerId, faceAssetId: 'random-uuid' },
+            { ownerId: asset.ownerId, personGroupId: 'random-uuid', faceAssetId: 'random-uuid' },
           ]);
           expect(mocks.job.queueAll).toHaveBeenCalledWith([
             {
               name: JobName.PersonGenerateThumbnail,
-              data: { id: person.id },
+              data: { ownerId: asset.ownerId, personGroupId: 'random-uuid' },
             },
           ]);
         },
@@ -2130,36 +2524,6 @@ describe(MetadataService.name, () => {
       expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
         expect.objectContaining({
           exif: expect.objectContaining({ autoStackId: 'burst-uuid-456' }),
-          lockedPropertiesBehavior: 'skip',
-        }),
-      );
-    });
-
-    it('should parse ImageSize dimensions from exif tags', async () => {
-      const asset = AssetFactory.create();
-      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(asset as any);
-      mockReadTags({ ImageSize: '4000x3000' });
-
-      await sut.handleMetadataExtraction({ id: asset.id });
-      expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
-        expect.objectContaining({
-          exif: expect.objectContaining({ exifImageWidth: 4000, exifImageHeight: 3000 }),
-          lockedPropertiesBehavior: 'skip',
-        }),
-      );
-    });
-
-    it('should handle invalid modify date', async () => {
-      const asset = AssetFactory.create();
-      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
-      mockReadTags({ ModifyDate: '00:00:00.000' });
-
-      await sut.handleMetadataExtraction({ id: asset.id });
-      expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
-        expect.objectContaining({
-          exif: expect.objectContaining({
-            modifyDate: expect.any(Date),
-          }),
           lockedPropertiesBehavior: 'skip',
         }),
       );
@@ -2407,6 +2771,30 @@ describe(MetadataService.name, () => {
       );
     });
 
+    it('should take the dimensions of a raw image from the decoder', async () => {
+      const asset = AssetFactory.create({ originalPath: '/data/library/DSC00379.arw' });
+      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 7028, height: 4688 });
+      mockReadTags({ ImageWidth: 7168, ImageHeight: 5120, Orientation: 6 });
+
+      await sut.handleMetadataExtraction({ id: asset.id });
+      expect(mocks.media.getImageMetadata).toHaveBeenCalledWith('/data/library/DSC00379.arw');
+      expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+        expect.objectContaining({ exif: expect.objectContaining({ exifImageWidth: 7028, exifImageHeight: 4688 }) }),
+      );
+      expect(mocks.asset.update).toHaveBeenCalledWith(expect.objectContaining({ width: 4688, height: 7028 }));
+    });
+
+    it('should fall back to the tags when the decoder cannot read a raw image', async () => {
+      const asset = AssetFactory.create({ originalPath: '/data/library/DSC00379.arw' });
+      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+      mocks.media.getImageMetadata.mockRejectedValue(new Error('unsupported'));
+      mockReadTags({ ImageWidth: 7168, ImageHeight: 5120 });
+
+      await sut.handleMetadataExtraction({ id: asset.id });
+      expect(mocks.asset.update).toHaveBeenCalledWith(expect.objectContaining({ width: 7168, height: 5120 }));
+    });
+
     it('should overwrite existing width/height for unedited assets', async () => {
       const asset = AssetFactory.create({ width: 1920, height: 1080, isEdited: false });
       mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
@@ -2473,6 +2861,18 @@ describe(MetadataService.name, () => {
       expect(mocks.asset.update).not.toHaveBeenCalled();
     });
 
+    it('should skip database writes if no sidecar exists or was previously recorded', async () => {
+      const asset = forSidecarJob();
+
+      mocks.assetJob.getForSidecarCheckJob.mockResolvedValue(asset);
+      mocks.storage.checkFileExists.mockResolvedValue(false);
+
+      await expect(sut.handleSidecarCheck({ id: asset.id })).resolves.toBe(JobStatus.Skipped);
+
+      expect(mocks.asset.upsertFile).not.toHaveBeenCalled();
+      expect(mocks.asset.deleteFile).not.toHaveBeenCalled();
+    });
+
     it('should detect a new sidecar at .jpg.xmp', async () => {
       const asset = forSidecarJob({ originalPath: '/path/to/IMG_123.jpg', files: [] });
 
@@ -2486,6 +2886,7 @@ describe(MetadataService.name, () => {
         type: AssetFileType.Sidecar,
         path: '/path/to/IMG_123.jpg.xmp',
       });
+      expect(mocks.storage.checkFileExists).toHaveBeenCalledExactlyOnceWith('/path/to/IMG_123.jpg.xmp', R_OK);
     });
 
     it('should detect a new sidecar at .xmp', async () => {
@@ -2505,6 +2906,150 @@ describe(MetadataService.name, () => {
         type: AssetFileType.Sidecar,
         path: '/path/to/IMG_123.xmp',
       });
+      expect(mocks.storage.checkFileExists.mock.calls).toEqual([
+        ['/path/to/IMG_123.jpg.xmp', R_OK],
+        ['/path/to/IMG_123.xmp', R_OK],
+      ]);
+    });
+
+    it('should prefer the extended filename when both candidates exist', async () => {
+      const asset = forSidecarJob();
+      const candidates = new Set(['/path/to/IMG_123.jpg.xmp', '/path/to/IMG_123.xmp']);
+      mocks.assetJob.getForSidecarCheckJob.mockResolvedValue(asset);
+      mocks.storage.checkFileExists.mockImplementation((path) => Promise.resolve(candidates.has(path)));
+
+      await sut.handleSidecarCheck({ id: asset.id });
+
+      expect(mocks.asset.upsertFile).toHaveBeenCalledExactlyOnceWith({
+        assetId: asset.id,
+        type: AssetFileType.Sidecar,
+        path: '/path/to/IMG_123.jpg.xmp',
+      });
+      expect(mocks.storage.checkFileExists).toHaveBeenCalledExactlyOnceWith('/path/to/IMG_123.jpg.xmp', R_OK);
+    });
+
+    it('should preserve an existing association ahead of both conventional candidates', async () => {
+      const existing = '/elsewhere/custom.xmp';
+      const asset = forSidecarJob({
+        files: [{ id: 'sidecar', type: AssetFileType.Sidecar, path: existing, isEdited: false }],
+      });
+      const candidates = new Set([existing, '/path/to/IMG_123.jpg.xmp', '/path/to/IMG_123.xmp']);
+      mocks.assetJob.getForSidecarCheckJob.mockResolvedValue(asset);
+      mocks.storage.checkFileExists.mockImplementation((path) => Promise.resolve(candidates.has(path)));
+
+      await expect(sut.handleSidecarCheck({ id: asset.id })).resolves.toBe(JobStatus.Skipped);
+
+      expect(mocks.storage.checkFileExists).toHaveBeenCalledExactlyOnceWith(existing, R_OK);
+      expect(mocks.asset.upsertFile).not.toHaveBeenCalled();
+      expect(mocks.asset.deleteFile).not.toHaveBeenCalled();
+    });
+
+    it.each(['/path/to/IMG_123.jpg.xmp', '/path/to/IMG_123.xmp'])(
+      'should replace a missing association with %s',
+      async (replacement) => {
+        const existing = '/elsewhere/missing.xmp';
+        const asset = forSidecarJob({
+          files: [{ id: 'sidecar', type: AssetFileType.Sidecar, path: existing, isEdited: false }],
+        });
+        mocks.assetJob.getForSidecarCheckJob.mockResolvedValue(asset);
+        mocks.storage.checkFileExists.mockImplementation((path) => Promise.resolve(path === replacement));
+
+        await sut.handleSidecarCheck({ id: asset.id });
+
+        expect(mocks.storage.checkFileExists).toHaveBeenNthCalledWith(1, existing, R_OK);
+        expect(mocks.asset.upsertFile).toHaveBeenCalledExactlyOnceWith({
+          assetId: asset.id,
+          type: AssetFileType.Sidecar,
+          path: replacement,
+        });
+        expect(mocks.asset.deleteFile).not.toHaveBeenCalled();
+      },
+    );
+
+    it('should not create an association when no sidecar exists', async () => {
+      const asset = forSidecarJob();
+      mocks.assetJob.getForSidecarCheckJob.mockResolvedValue(asset);
+      mocks.storage.checkFileExists.mockResolvedValue(false);
+
+      await sut.handleSidecarCheck({ id: asset.id });
+
+      expect(mocks.storage.checkFileExists.mock.calls).toEqual([
+        ['/path/to/IMG_123.jpg.xmp', R_OK],
+        ['/path/to/IMG_123.xmp', R_OK],
+      ]);
+      expect(mocks.asset.upsertFile).not.toHaveBeenCalled();
+    });
+
+    it.each(['/photos/Photo.JPG.xmp', '/photos/Photo.xmp'])(
+      'should preserve filename case when discovering %s',
+      async (sidecarPath) => {
+        const asset = forSidecarJob({ originalPath: '/photos/Photo.JPG' });
+        mocks.assetJob.getForSidecarCheckJob.mockResolvedValue(asset);
+        mocks.storage.checkFileExists.mockImplementation((path) => Promise.resolve(path === sidecarPath));
+
+        await sut.handleSidecarCheck({ id: asset.id });
+
+        expect(mocks.asset.upsertFile).toHaveBeenCalledExactlyOnceWith({
+          assetId: asset.id,
+          type: AssetFileType.Sidecar,
+          path: sidecarPath,
+        });
+      },
+    );
+
+    it.each([
+      { filename: 'photo.edit.jpg', sidecar: 'photo.edit.xmp' },
+      { filename: '.photo.jpg', sidecar: '.photo.xmp' },
+      { filename: 'quoted"雪.jpg', sidecar: 'quoted"雪.xmp' },
+    ])('should preserve the basename when finding the fallback for $filename', async ({ filename, sidecar }) => {
+      const asset = forSidecarJob({ originalPath: `/photos/${filename}` });
+      const sidecarPath = `/photos/${sidecar}`;
+      mocks.assetJob.getForSidecarCheckJob.mockResolvedValue(asset);
+      mocks.storage.checkFileExists.mockImplementation((path) => Promise.resolve(path === sidecarPath));
+
+      await sut.handleSidecarCheck({ id: asset.id });
+
+      expect(mocks.asset.upsertFile).toHaveBeenCalledExactlyOnceWith({
+        assetId: asset.id,
+        type: AssetFileType.Sidecar,
+        path: sidecarPath,
+      });
+    });
+
+    it.each([false, true])(
+      'should resolve shared JPG and RAW sidecars independently (extended JPG sidecar: %s)',
+      async (extended) => {
+        const jpg = forSidecarJob({ originalPath: '/photos/photo.jpg' });
+        const raw = forSidecarJob({ originalPath: '/photos/photo.nef' });
+        const shared = '/photos/photo.xmp';
+        const candidates = new Set([shared, ...(extended ? ['/photos/photo.jpg.xmp'] : [])]);
+        mocks.assetJob.getForSidecarCheckJob.mockResolvedValueOnce(jpg).mockResolvedValueOnce(raw);
+        mocks.storage.checkFileExists.mockImplementation((path) => Promise.resolve(candidates.has(path)));
+
+        await sut.handleSidecarCheck({ id: jpg.id });
+        await sut.handleSidecarCheck({ id: raw.id });
+
+        expect(mocks.asset.upsertFile.mock.calls).toEqual([
+          [{ assetId: jpg.id, type: AssetFileType.Sidecar, path: extended ? '/photos/photo.jpg.xmp' : shared }],
+          [{ assetId: raw.id, type: AssetFileType.Sidecar, path: shared }],
+        ]);
+      },
+    );
+
+    it('should not match xmp files across directories', async () => {
+      const first = forSidecarJob({ originalPath: '/photos/first/photo.jpg' });
+      const second = forSidecarJob({ originalPath: '/photos/second/photo.jpg' });
+      mocks.assetJob.getForSidecarCheckJob.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+      mocks.storage.checkFileExists.mockImplementation((path) => Promise.resolve(path === '/photos/second/photo.xmp'));
+
+      await sut.handleSidecarCheck({ id: first.id });
+      await sut.handleSidecarCheck({ id: second.id });
+
+      expect(mocks.asset.upsertFile).toHaveBeenCalledExactlyOnceWith({
+        assetId: second.id,
+        type: AssetFileType.Sidecar,
+        path: '/photos/second/photo.xmp',
+      });
     });
 
     it('should unset sidecar path if file no longer exist', async () => {
@@ -2519,26 +3064,11 @@ describe(MetadataService.name, () => {
 
       expect(mocks.asset.deleteFile).toHaveBeenCalledWith({ assetId: asset.id, type: AssetFileType.Sidecar });
     });
-
-    it('should do nothing if the sidecar file still exists', async () => {
-      const asset = forSidecarJob({
-        originalPath: '/path/to/IMG_123.jpg',
-        files: [{ id: 'sidecar', path: '/path/to/IMG_123.jpg.xmp', type: AssetFileType.Sidecar, isEdited: false }],
-      });
-
-      mocks.assetJob.getForSidecarCheckJob.mockResolvedValue(asset);
-      mocks.storage.checkFileExists.mockResolvedValueOnce(true);
-
-      await expect(sut.handleSidecarCheck({ id: asset.id })).resolves.toBe(JobStatus.Skipped);
-
-      expect(mocks.asset.upsertFile).not.toHaveBeenCalled();
-      expect(mocks.asset.deleteFile).not.toHaveBeenCalled();
-    });
   });
 
   describe('handleTagAsset', () => {
     it('should queue a sidecar write job', async () => {
-      await sut.handleTagAsset({ assetId: 'asset-1' });
+      await sut.handleTagAsset({ assetId: 'asset-1', userId: 'user-1' });
       expect(mocks.job.queue).toHaveBeenCalledWith({ name: JobName.SidecarWrite, data: { id: 'asset-1' } });
     });
   });
@@ -2757,10 +3287,12 @@ describe(MetadataService.name, () => {
         exists: vi.fn(),
         put: vi.fn(),
       };
-      vi.spyOn(StorageService, 'resolveBackendForKey').mockReturnValue(mockBackend as unknown as StorageBackend);
+      // the real resolver then sends relative keys here and disk paths to the disk backend
+      storageBackends.s3Backend = mockBackend as unknown as S3StorageBackend;
     });
 
     afterEach(() => {
+      storageBackends.s3Backend = undefined;
       vi.restoreAllMocks();
     });
 
@@ -2875,7 +3407,7 @@ describe(MetadataService.name, () => {
 
         await expect(sut.handleSidecarCheck({ id: asset.id })).resolves.toBe(JobStatus.Success);
 
-        expect(mockBackend.exists).toHaveBeenCalledWith('upload/user1/ab/cd/IMG_123.jpg.xmp');
+        expect(mockBackend.exists).toHaveBeenCalledWith('upload/user1/ab/cd/IMG_123.jpg.xmp', { readable: true });
         expect(mocks.storage.checkFileExists).not.toHaveBeenCalled();
         expect(mocks.asset.upsertFile).toHaveBeenCalledWith({
           assetId: asset.id,
@@ -2895,27 +3427,13 @@ describe(MetadataService.name, () => {
 
         await expect(sut.handleSidecarCheck({ id: asset.id })).resolves.toBe(JobStatus.Success);
 
-        expect(mockBackend.exists).toHaveBeenCalledWith('upload/user1/ab/cd/IMG_123.jpg.xmp');
-        expect(mockBackend.exists).toHaveBeenCalledWith('upload/user1/ab/cd/IMG_123.xmp');
+        expect(mockBackend.exists).toHaveBeenCalledWith('upload/user1/ab/cd/IMG_123.jpg.xmp', { readable: true });
+        expect(mockBackend.exists).toHaveBeenCalledWith('upload/user1/ab/cd/IMG_123.xmp', { readable: true });
         expect(mocks.asset.upsertFile).toHaveBeenCalledWith({
           assetId: asset.id,
           type: AssetFileType.Sidecar,
           path: 'upload/user1/ab/cd/IMG_123.xmp',
         });
-      });
-
-      it('should use checkFileExists for disk (absolute) paths', async () => {
-        const asset = forSidecarJob({
-          originalPath: '/path/to/IMG_123.jpg',
-          files: [],
-        });
-        mocks.assetJob.getForSidecarCheckJob.mockResolvedValue(asset);
-        mocks.storage.checkFileExists.mockResolvedValueOnce(true);
-
-        await expect(sut.handleSidecarCheck({ id: asset.id })).resolves.toBe(JobStatus.Success);
-
-        expect(mocks.storage.checkFileExists).toHaveBeenCalled();
-        expect(mockBackend.exists).not.toHaveBeenCalled();
       });
     });
 

@@ -3,11 +3,11 @@
     createCrossOwnerMergeHandlers,
     runMergeWithCrossOwnerConfirmation,
     runScopedMergeWithCrossOwnerConfirmation,
-  } from '$lib/utils/cross-owner-merge';
-  import { getGlobalPersonThumbnailUrl } from '$lib/utils/global-person-route';
-  import { handleError } from '$lib/utils/handle-error';
-  import { isSpaceScopedPerson, toScopedPersonRef } from '$lib/utils/scoped-person-ref';
-  import { mergePerson, type PersonResponseDto } from '@immich/sdk';
+  } from '#lib/utils/cross-owner-merge.ts';
+  import { getGlobalPersonThumbnailUrl } from '#lib/utils/global-person-route.ts';
+  import { handleError } from '#lib/utils/handle-error.ts';
+  import { isSpaceScopedPerson, toScopedPersonRef } from '#lib/utils/scoped-person-ref.ts';
+  import { mergePersonLegacy, type PersonResponseDto } from '@immich/sdk';
   import { FormModal, Icon, IconButton, toastManager } from '@immich/ui';
   import { mdiArrowLeft, mdiCallMerge, mdiSwapHorizontal } from '@mdi/js';
   import { onMount, tick } from 'svelte';
@@ -52,7 +52,7 @@
             )
           : await runMergeWithCrossOwnerConfirmation(
               (confirmCrossOwner) =>
-                mergePerson({
+                mergePersonLegacy({
                   id: personToBeMergedInto.id,
                   mergePersonDto: confirmCrossOwner
                     ? { ids: [personToMerge.id], confirmCrossOwner: true }
@@ -90,13 +90,16 @@
   <div class="flex items-center justify-center gap-2 py-4 md:h-36">
     {#if !choosePersonToMerge}
       <div class="flex size-20 items-center px-1 md:size-24 md:px-2">
-        <ImageThumbnail
-          circle
-          shadow
-          url={getGlobalPersonThumbnailUrl(personToMerge)}
-          altText={personToMerge.name}
-          widthStyle="100%"
-        />
+        <!-- Trigger a re-render on person change as <Image> captures only the first src -->
+        {#key personToMerge.id}
+          <ImageThumbnail
+            circle
+            shadow
+            url={getGlobalPersonThumbnailUrl(personToMerge)}
+            altText={personToMerge.name}
+            widthStyle="100%"
+          />
+        {/key}
       </div>
 
       <div class="grid grid-rows-3">
@@ -128,14 +131,16 @@
           }
         }}
       >
-        <ImageThumbnail
-          border={potentialMergePeople.length > 0}
-          circle
-          shadow
-          url={getGlobalPersonThumbnailUrl(personToBeMergedInto)}
-          altText={personToBeMergedInto.name}
-          widthStyle="100%"
-        />
+        {#key personToBeMergedInto.id}
+          <ImageThumbnail
+            border={potentialMergePeople.length > 0}
+            circle
+            shadow
+            url={getGlobalPersonThumbnailUrl(personToBeMergedInto)}
+            altText={personToBeMergedInto.name}
+            widthStyle="100%"
+          />
+        {/key}
       </button>
     {:else}
       <div class="grid w-full grid-cols-1 gap-2">
@@ -143,6 +148,7 @@
           <button type="button" onclick={() => (choosePersonToMerge = false)}> <Icon icon={mdiArrowLeft} /></button>
         </div>
         <div class="flex items-center justify-center">
+          <!-- eslint-disable-next-line better-tailwindcss/no-concatenated-classes -->
           <div class="flex flex-wrap justify-center md:grid md:grid-cols-{potentialMergePeople.length}">
             {#each potentialMergePeople as person (person.id)}
               <div class="size-24 md:size-28">

@@ -1,9 +1,9 @@
 import { DateTime } from 'luxon';
-import { MapAsset } from 'src/dtos/asset-response.dto';
-import { SharedLinkType } from 'src/enum';
-import { AssetFactory } from 'test/factories/asset.factory';
-import { authStub } from 'test/fixtures/auth.stub';
-import { userStub } from 'test/fixtures/user.stub';
+import { MapAsset } from 'src/dtos/asset-response.dto.js';
+import { SharedLinkType } from 'src/enum.js';
+import { AssetFactory } from 'test/factories/asset.factory.js';
+import { authStub } from 'test/fixtures/auth.stub.js';
+import { userStub } from 'test/fixtures/user.stub.js';
 
 const today = new Date();
 const tomorrow = DateTime.now().plus({ days: 1 }).toJSDate();
@@ -31,7 +31,6 @@ export const sharedLinkStub = {
     assets: [AssetFactory.create()],
     password: 'password',
     slug: null,
-    spaceId: null,
   }),
   valid: Object.freeze({
     id: '123',
@@ -50,7 +49,6 @@ export const sharedLinkStub = {
     assets: [] as MapAsset[],
     album: null,
     slug: null,
-    spaceId: null,
   }),
   expired: Object.freeze({
     id: '123',
@@ -69,7 +67,6 @@ export const sharedLinkStub = {
     assets: [] as MapAsset[],
     album: null,
     slug: null,
-    spaceId: null,
   }),
   passwordRequired: Object.freeze({
     id: '123',
@@ -82,7 +79,6 @@ export const sharedLinkStub = {
     allowDownload: true,
     showExif: true,
     slug: null,
-    spaceId: null,
     description: null,
     password: 'password',
     assets: [],

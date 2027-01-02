@@ -1,34 +1,38 @@
 import { Kysely } from 'kysely';
-import { StorageCore } from 'src/cores/storage.core';
-import { AlbumUserRole, AssetVisibility, JobName, JobStatus, TimeBucketSize } from 'src/enum';
-import { AccessRepository } from 'src/repositories/access.repository';
-import { AlbumUserRepository } from 'src/repositories/album-user.repository';
-import { AlbumRepository } from 'src/repositories/album.repository';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { ConfigRepository } from 'src/repositories/config.repository';
-import { DatabaseRepository } from 'src/repositories/database.repository';
-import { EventRepository } from 'src/repositories/event.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { PartnerRepository } from 'src/repositories/partner.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { SearchRepository } from 'src/repositories/search.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { StackRepository } from 'src/repositories/stack.repository';
-import { StorageRepository } from 'src/repositories/storage.repository';
-import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
-import { UserRepository } from 'src/repositories/user.repository';
-import { DB } from 'src/schema';
-import { AlbumService } from 'src/services/album.service';
-import { SharedSpaceService } from 'src/services/shared-space.service';
-import { TimelineService } from 'src/services/timeline.service';
-import { UserAdminService } from 'src/services/user-admin.service';
-import { UserService } from 'src/services/user.service';
-import { newMediumService } from 'test/medium.factory';
-import { factory, newEmbedding } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
-import { Mocked } from 'vitest';
+import { StorageCore } from 'src/cores/storage.core.js';
+import { AlbumUserRole, AssetVisibility, JobName, JobStatus, TimeBucketSize } from 'src/enum.js';
+import { FaceSearchRepository } from 'src/gallery/repositories/face-search.repository.js';
+import { GalleryAssetRepository } from 'src/gallery/repositories/gallery-asset.repository.js';
+import { QueueMaintenanceRepository } from 'src/gallery/repositories/queue-maintenance.repository.js';
+import { SpaceAlbumRepository } from 'src/gallery/repositories/space-album.repository.js';
+import { AccessRepository } from 'src/repositories/access.repository.js';
+import { AlbumUserRepository } from 'src/repositories/album-user.repository.js';
+import { AlbumRepository } from 'src/repositories/album.repository.js';
+import { AssetRepository } from 'src/repositories/asset.repository.js';
+import { ConfigRepository } from 'src/repositories/config.repository.js';
+import { DatabaseRepository } from 'src/repositories/database.repository.js';
+import { EventRepository } from 'src/repositories/event.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { PartnerRepository } from 'src/repositories/partner.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { ResourceRepository } from 'src/repositories/resource.repository.js';
+import { SearchRepository } from 'src/repositories/search.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { StackRepository } from 'src/repositories/stack.repository.js';
+import { StorageRepository } from 'src/repositories/storage.repository.js';
+import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+import { UserRepository } from 'src/repositories/user.repository.js';
+import { DB } from 'src/schema/index.js';
+import { AlbumService } from 'src/services/album.service.js';
+import { SharedSpaceService } from 'src/services/shared-space.service.js';
+import { TimelineService } from 'src/services/timeline.service.js';
+import { UserAdminService } from 'src/services/user-admin.service.js';
+import { UserService } from 'src/services/user.service.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { factory, newEmbedding } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
@@ -40,14 +44,15 @@ const setup = () => {
       AlbumRepository,
       AlbumUserRepository,
       AssetRepository,
+      GalleryAssetRepository,
       // L7: removeMember wraps the membership delete + owned-album unlink in
-      // this.databaseRepository.transaction() — needs a real connection to the test DB.
+      // this.databaseRepository.runInTransaction() — needs a real connection to the test DB.
       DatabaseRepository,
       SharedSpaceRepository,
       StackRepository,
       UserRepository,
     ],
-    mock: [EventRepository, LoggingRepository, JobRepository, StorageRepository],
+    mock: [ResourceRepository, EventRepository, LoggingRepository, JobRepository, StorageRepository],
   });
   result.ctx.getMock(JobRepository).queue.mockResolvedValue();
   return result;
@@ -62,6 +67,7 @@ const setupWithFaceMatch = () => {
       AlbumRepository,
       AlbumUserRepository,
       AssetRepository,
+      GalleryAssetRepository,
       SharedSpaceRepository,
       StackRepository,
       UserRepository,
@@ -70,13 +76,21 @@ const setupWithFaceMatch = () => {
       ConfigRepository,
       SystemMetadataRepository,
       SearchRepository,
+      FaceSearchRepository,
     ],
-    mock: [EventRepository, LoggingRepository, JobRepository, StorageRepository],
+    mock: [
+      ResourceRepository,
+      EventRepository,
+      LoggingRepository,
+      JobRepository,
+      QueueMaintenanceRepository,
+      StorageRepository,
+    ],
   });
-  const jobs = result.ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobs = result.ctx.getMock(JobRepository);
   jobs.queue.mockResolvedValue();
   jobs.queueAll.mockResolvedValue();
-  jobs.hasInFlightDedupChain.mockResolvedValue(false);
+  result.ctx.getMock(QueueMaintenanceRepository).hasInFlightDedupChain.mockResolvedValue(false);
   return { ...result, jobs, faceIdentityRepository: result.ctx.get(FaceIdentityRepository) };
 };
 
@@ -432,12 +446,12 @@ describe('SharedSpaceService — handleSharedSpaceAlbumFaceSync', () => {
 
     // Create a person + identity for Layer 1 matching
     const { result: person } = await ctx.newPerson({ ownerId: user.id, name: 'AlbumPerson' });
-    const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+    const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
 
     // Create asset, add to album, seed face + identity link
     const { asset } = await ctx.newAsset({ ownerId: user.id });
     await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
-    const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+    const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
     await ctx.database.insertInto('face_search').values({ faceId: assetFace.id, embedding: newEmbedding() }).execute();
     await faceIdentityRepository.linkFace({
       assetFaceId: assetFace.id,
@@ -493,12 +507,19 @@ describe('SharedSpaceService — handleSharedSpaceAlbumFaceSync', () => {
 const setupTimeline = () =>
   newMediumService(TimelineService, {
     database: defaultDatabase,
-    real: [AccessRepository, AssetRepository, PartnerRepository, SharedSpaceRepository],
-    mock: [LoggingRepository],
+    real: [AccessRepository, AssetRepository, GalleryAssetRepository, PartnerRepository, SharedSpaceRepository],
+    mock: [ResourceRepository, LoggingRepository],
   });
 
 describe('SharedSpaceService — linked-album assets in space timeline', () => {
-  it('includes album assets when showInTimeline is true, excludes them when false', async () => {
+  // #1041 (slice 8): this reads the VIEWER's PERSONAL /photos timeline (dto.userId +
+  // withSharedSpaces), not the space's own Photos tab (that's the sibling describe block below,
+  // "via direct spaceId timeline", which is correctly unchanged). The shared
+  // shared_space_album.showInTimeline flag governs only the space's own tab now (§2/§3) — it no
+  // longer reaches a personal timeline for a viewer who has not personally hidden the album. Before
+  // slice 8 this test toggled the shared flag and asserted the asset left the VIEWER's own /photos,
+  // which encoded exactly the #1041 bug report.
+  it('the shared showInTimeline flag does NOT reach a viewer who has not personally hidden the album', async () => {
     const { sut, ctx } = setupTimeline();
 
     // Owner creates the space and album
@@ -542,10 +563,11 @@ describe('SharedSpaceService — linked-album assets in space timeline', () => {
     const idsOn: string[] = JSON.parse(bucketRawOn).id;
     expect(idsOn).toContain(assetInA.id);
 
-    // Toggle showInTimeline off for the album
+    // Toggle showInTimeline off for the album (the SHARED, space-tab flag — see the describe-level
+    // #1041 comment: this no longer reaches the viewer's personal timeline).
     await ctx.get(SharedSpaceRepository).setAlbumShowInTimeline(space.id, album.id, false);
 
-    // Viewer reads again — asset should no longer appear
+    // Viewer reads again — the asset still appears: the viewer never personally hid the album.
     const bucketsOff = await sut.getTimeBuckets(viewerAuth, {
       userId: viewer.id,
       withSharedSpaces: true,
@@ -553,7 +575,7 @@ describe('SharedSpaceService — linked-album assets in space timeline', () => {
       bucketSize: TimeBucketSize.Month,
     });
     const bucketOff = bucketsOff.find((b) => b.timeBucket === '2024-03-01');
-    expect(bucketOff?.count ?? 0).toBe(0);
+    expect(bucketOff?.count ?? 0).toBe(1);
 
     const bucketRawOff = await sut.getTimeBucket(viewerAuth, {
       timeBucket: '2024-03-01',
@@ -563,7 +585,7 @@ describe('SharedSpaceService — linked-album assets in space timeline', () => {
       bucketSize: TimeBucketSize.Month,
     });
     const idsOff: string[] = JSON.parse(bucketRawOff).id;
-    expect(idsOff).not.toContain(assetInA.id);
+    expect(idsOff).toContain(assetInA.id);
   });
 });
 
@@ -648,14 +670,14 @@ describe('SharedSpaceService — space access lifecycle via album branch', () =>
     const accessRepo = ctx.get(AccessRepository);
 
     // Before removal: a1 is accessible
-    const before = await accessRepo.asset.checkSpaceAccess(viewer.id, new Set([a1.id]));
+    const before = await accessRepo.spaceAsset.checkSpaceAccess(viewer.id, new Set([a1.id]));
     expect(before).toContain(a1.id);
 
     // Remove a1 from the album
     await ctx.get(AlbumRepository).removeAssetIds(album.id, [a1.id]);
 
     // After removal: a1 is no longer accessible
-    const after = await accessRepo.asset.checkSpaceAccess(viewer.id, new Set([a1.id]));
+    const after = await accessRepo.spaceAsset.checkSpaceAccess(viewer.id, new Set([a1.id]));
     expect(after).not.toContain(a1.id);
   });
 
@@ -678,13 +700,13 @@ describe('SharedSpaceService — space access lifecycle via album branch', () =>
     const accessRepo = ctx.get(AccessRepository);
 
     // Confirm accessible before removal
-    const before = await accessRepo.asset.checkSpaceAccess(viewer.id, new Set([a2.id]));
+    const before = await accessRepo.spaceAsset.checkSpaceAccess(viewer.id, new Set([a2.id]));
     expect(before).toContain(a2.id);
 
     // Remove from album — direct path should preserve access
     await ctx.get(AlbumRepository).removeAssetIds(album.id, [a2.id]);
 
-    const after = await accessRepo.asset.checkSpaceAccess(viewer.id, new Set([a2.id]));
+    const after = await accessRepo.spaceAsset.checkSpaceAccess(viewer.id, new Set([a2.id]));
     expect(after).toContain(a2.id);
   });
 
@@ -706,7 +728,7 @@ describe('SharedSpaceService — space access lifecycle via album branch', () =>
     // Confirm link and access exist before deletion
     const linkBefore = await ctx.get(SharedSpaceRepository).hasAlbumLink(space.id, album.id);
     expect(linkBefore).toBe(true);
-    const accessBefore = await accessRepo.asset.checkSpaceAccess(viewer.id, new Set([assetInA.id]));
+    const accessBefore = await accessRepo.spaceAsset.checkSpaceAccess(viewer.id, new Set([assetInA.id]));
     expect(accessBefore).toContain(assetInA.id);
 
     // Hard-delete the album (FK ON DELETE CASCADE removes shared_space_album row)
@@ -717,7 +739,7 @@ describe('SharedSpaceService — space access lifecycle via album branch', () =>
     expect(linkAfter).toBe(false);
 
     // Access should be revoked
-    const accessAfter = await accessRepo.asset.checkSpaceAccess(viewer.id, new Set([assetInA.id]));
+    const accessAfter = await accessRepo.spaceAsset.checkSpaceAccess(viewer.id, new Set([assetInA.id]));
     expect(accessAfter).not.toContain(assetInA.id);
   });
 
@@ -743,7 +765,7 @@ describe('SharedSpaceService — space access lifecycle via album branch', () =>
     const viewerAuth = factory.auth({ user: { id: viewer.id, email: viewer.email } });
 
     // Access and timeline should include the asset before soft-delete
-    const accessBefore = await ctx.get(AccessRepository).asset.checkSpaceAccess(viewer.id, new Set([assetInA.id]));
+    const accessBefore = await ctx.get(AccessRepository).spaceAsset.checkSpaceAccess(viewer.id, new Set([assetInA.id]));
     expect(accessBefore).toContain(assetInA.id);
 
     const bucketsBefore = await timelineSut.getTimeBuckets(viewerAuth, {
@@ -758,7 +780,7 @@ describe('SharedSpaceService — space access lifecycle via album branch', () =>
     await ctx.softDeleteAsset(assetInA.id);
 
     // Access should be revoked
-    const accessAfter = await ctx.get(AccessRepository).asset.checkSpaceAccess(viewer.id, new Set([assetInA.id]));
+    const accessAfter = await ctx.get(AccessRepository).spaceAsset.checkSpaceAccess(viewer.id, new Set([assetInA.id]));
     expect(accessAfter).not.toContain(assetInA.id);
 
     // Asset should no longer appear in timeline
@@ -792,7 +814,7 @@ describe('SharedSpaceService — space access lifecycle via album branch', () =>
     const accessRepo = ctx.get(AccessRepository);
 
     // The motion video should be accessible via the still's livePhotoVideoId
-    const accessedIds = await accessRepo.asset.checkSpaceAccess(viewer.id, new Set([motion.id]));
+    const accessedIds = await accessRepo.spaceAsset.checkSpaceAccess(viewer.id, new Set([motion.id]));
     expect(accessedIds).toContain(motion.id);
   });
 
@@ -821,7 +843,7 @@ describe('SharedSpaceService — space access lifecycle via album branch', () =>
     await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: directLockedAsset.id });
 
     const accessRepo = ctx.get(AccessRepository);
-    const accessedIds = await accessRepo.asset.checkSpaceAccess(
+    const accessedIds = await accessRepo.spaceAsset.checkSpaceAccess(
       viewer.id,
       new Set([albumLockedAsset.id, directLockedAsset.id]),
     );
@@ -899,11 +921,11 @@ describe('onAlbumAssetsAdd (medium)', () => {
     const { result: album } = await ctx.newAlbum({ ownerId: user.id, albumName: 'AddSyncAlbum' });
 
     const { result: person } = await ctx.newPerson({ ownerId: user.id, name: 'AddedPerson' });
-    const identity = await faceIdentityRepository.ensurePersonIdentity(person.id);
+    const identity = await faceIdentityRepository.ensurePersonIdentity(person.personGroupId);
 
     const { asset } = await ctx.newAsset({ ownerId: user.id });
     await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
-    const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+    const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
     await ctx.database.insertInto('face_search').values({ faceId: assetFace.id, embedding: newEmbedding() }).execute();
     await faceIdentityRepository.linkFace({
       assetFaceId: assetFace.id,
@@ -1158,10 +1180,10 @@ describe('removeAssets (medium) — stack expansion bounded to direct members (S
 });
 
 /**
- * Wire SharedSpaceService + AlbumService sharing a real EventRepository so that
- * AlbumService.delete emits AlbumDelete and the SharedSpaceService.onAlbumDelete
- * handler fires synchronously (mirrors production: emit runs handlers before returning).
- */
+Wire SharedSpaceService + AlbumService sharing a real EventRepository so that
+AlbumService.delete emits AlbumDelete and the SharedSpaceService.onAlbumDelete
+handler fires synchronously (mirrors production: emit runs handlers before returning).
+*/
 const setupWithAlbumDelete = () => {
   // SharedSpaceService context — supplies all real face/space repos and the sut
   const spaceResult = newMediumService(SharedSpaceService, {
@@ -1171,10 +1193,11 @@ const setupWithAlbumDelete = () => {
       AlbumRepository,
       AlbumUserRepository,
       AssetRepository,
+      GalleryAssetRepository,
       SharedSpaceRepository,
       UserRepository,
     ],
-    mock: [EventRepository, LoggingRepository, JobRepository, StorageRepository],
+    mock: [ResourceRepository, EventRepository, LoggingRepository, JobRepository, StorageRepository],
   });
   spaceResult.ctx.getMock(JobRepository).queue.mockResolvedValue();
   spaceResult.ctx.getMock(JobRepository).queueAll.mockResolvedValue();
@@ -1195,8 +1218,8 @@ const setupWithAlbumDelete = () => {
   // AlbumService context — only needs AccessRepository + AlbumRepository to be real.
   const albumResult = newMediumService(AlbumService, {
     database: defaultDatabase,
-    real: [AccessRepository, AlbumRepository, UserRepository],
-    mock: [EventRepository, LoggingRepository],
+    real: [SpaceAlbumRepository, AccessRepository, AlbumRepository, UserRepository],
+    mock: [ResourceRepository, EventRepository, LoggingRepository],
   });
 
   // Swap the mocked eventRepository on AlbumService with our wired real one.
@@ -1416,15 +1439,15 @@ describe('SharedSpaceService — removeMember atomicity (L7)', () => {
 });
 
 /**
- * Wire SharedSpaceService + UserService sharing a real EventRepository so that
- * UserService.handleUserDelete emits AlbumDelete and SharedSpaceService.onAlbumDelete
- * fires BEFORE albums are hard-deleted (same emit-then-delete ordering that the GREEN
- * implementation must guarantee). Mirrors the setupWithAlbumDelete pattern above.
- *
- * Assets are owned by Bob (not Alice) so that when Alice's user row is hard-deleted
- * the asset rows — and their associated asset_face / shared_space_person_face rows —
- * are NOT cascade-deleted.  This gives us clean, inspectable state after the call.
- */
+Wire SharedSpaceService + UserService sharing a real EventRepository so that
+UserService.handleUserDelete emits AlbumDelete and SharedSpaceService.onAlbumDelete
+fires BEFORE albums are hard-deleted (same emit-then-delete ordering that the GREEN
+implementation must guarantee). Mirrors the setupWithAlbumDelete pattern above.
+
+Assets are owned by Bob (not Alice) so that when Alice's user row is hard-deleted
+the asset rows — and their associated asset_face / shared_space_person_face rows —
+are NOT cascade-deleted.  This gives us clean, inspectable state after the call.
+*/
 const setupWithUserDelete = () => {
   // SharedSpaceService context — supplies all real face/space repos and the sut
   const spaceResult = newMediumService(SharedSpaceService, {
@@ -1434,10 +1457,11 @@ const setupWithUserDelete = () => {
       AlbumRepository,
       AlbumUserRepository,
       AssetRepository,
+      GalleryAssetRepository,
       SharedSpaceRepository,
       UserRepository,
     ],
-    mock: [EventRepository, LoggingRepository, JobRepository, StorageRepository],
+    mock: [ResourceRepository, EventRepository, LoggingRepository, JobRepository, StorageRepository],
   });
   spaceResult.ctx.getMock(JobRepository).queue.mockResolvedValue();
   spaceResult.ctx.getMock(JobRepository).queueAll.mockResolvedValue();
@@ -1458,7 +1482,7 @@ const setupWithUserDelete = () => {
   const userResult = newMediumService(UserService, {
     database: defaultDatabase,
     real: [AlbumRepository, UserRepository, SystemMetadataRepository, ConfigRepository],
-    mock: [EventRepository, StorageRepository, LoggingRepository, JobRepository],
+    mock: [ResourceRepository, EventRepository, StorageRepository, LoggingRepository, JobRepository],
   });
 
   // handleUserDelete calls storageRepository.unlinkDir for each of five folder paths
@@ -1599,15 +1623,15 @@ describe('UserService — handleUserDelete: space face cleanup (faces F2)', () =
 });
 
 /**
- * Wire SharedSpaceService + UserAdminService sharing a real EventRepository so that
- * UserAdminService.delete() emits AlbumDelete and SharedSpaceService.onAlbumDelete fires
- * synchronously while the album_asset / shared_space_album rows still exist (mirrors the
- * setupWithUserDelete pattern above). The UserAdminService JobRepository is mocked so the
- * restore() re-projection queue calls can be asserted.
- *
- * Assets are owned by Bob (not Alice) so soft-deleting/restoring Alice's account leaves the
- * asset_face / shared_space_person_face rows intact for inspection.
- */
+Wire SharedSpaceService + UserAdminService sharing a real EventRepository so that
+UserAdminService.delete() emits AlbumDelete and SharedSpaceService.onAlbumDelete fires
+synchronously while the album_asset / shared_space_album rows still exist (mirrors the
+setupWithUserDelete pattern above). The UserAdminService JobRepository is mocked so the
+restore() re-projection queue calls can be asserted.
+
+Assets are owned by Bob (not Alice) so soft-deleting/restoring Alice's account leaves the
+asset_face / shared_space_person_face rows intact for inspection.
+*/
 const setupWithUserAdminDelete = () => {
   // SharedSpaceService context — supplies all real face/space repos and the onAlbumDelete handler
   const spaceResult = newMediumService(SharedSpaceService, {
@@ -1617,10 +1641,11 @@ const setupWithUserAdminDelete = () => {
       AlbumRepository,
       AlbumUserRepository,
       AssetRepository,
+      GalleryAssetRepository,
       SharedSpaceRepository,
       UserRepository,
     ],
-    mock: [EventRepository, LoggingRepository, JobRepository, StorageRepository],
+    mock: [ResourceRepository, EventRepository, LoggingRepository, JobRepository, StorageRepository],
   });
   spaceResult.ctx.getMock(JobRepository).queue.mockResolvedValue();
   spaceResult.ctx.getMock(JobRepository).queueAll.mockResolvedValue();
@@ -1642,9 +1667,9 @@ const setupWithUserAdminDelete = () => {
   const userAdminResult = newMediumService(UserAdminService, {
     database: defaultDatabase,
     real: [AlbumRepository, UserRepository, SharedSpaceRepository],
-    mock: [EventRepository, JobRepository, LoggingRepository],
+    mock: [ResourceRepository, EventRepository, JobRepository, LoggingRepository],
   });
-  const jobs = userAdminResult.ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobs = userAdminResult.ctx.getMock(JobRepository);
   jobs.queue.mockResolvedValue();
 
   // Swap the mocked eventRepository on UserAdminService with the real wired one so that
@@ -1779,12 +1804,12 @@ describe('UserAdminService — restore: space face re-projection (faces F3b)', (
 });
 
 /**
- * Emit-timing note: AssetDelete fires AFTER the asset row (and cascaded asset_face →
- * shared_space_person_face rows) are already deleted.  The onAssetDelete handler therefore
- * receives the affected (spaceId, personId) pairs pre-captured at the emit site in
- * asset.service.ts BEFORE deletion.  These tests exercise the handler directly with
- * the pre-captured payload and verify it correctly recounts surviving persons and removes orphans.
- */
+Emit-timing note: AssetDelete fires AFTER the asset row (and cascaded asset_face →
+shared_space_person_face rows) are already deleted.  The onAssetDelete handler therefore
+receives the affected (spaceId, personId) pairs pre-captured at the emit site in
+asset.service.ts BEFORE deletion.  These tests exercise the handler directly with
+the pre-captured payload and verify it correctly recounts surviving persons and removes orphans.
+*/
 describe('SharedSpaceService — onAssetDelete face cleanup', () => {
   it('getSpacePersonsForAsset returns (spaceId, personId) pairs for faces on the asset', async () => {
     const { ctx } = setup();

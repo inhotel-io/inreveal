@@ -1,13 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:immich_mobile/domain/models/settings_key.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
-import 'package:immich_mobile/extensions/translate_extensions.dart';
+import 'package:immich_mobile/gallery/networking/endpoint_input.dart';
+import 'package:immich_mobile/gallery/networking/external_endpoints.dart';
+import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/models/auth/auxilary_endpoint.model.dart';
-import 'package:immich_mobile/providers/api.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
-import 'package:immich_mobile/widgets/settings/networking_settings/endpoint_input.dart';
 
 class ExternalNetworkPreference extends HookConsumerWidget {
   const ExternalNetworkPreference({super.key, required this.enabled});
@@ -17,40 +18,26 @@ class ExternalNetworkPreference extends HookConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final entries = useState([const AuxilaryEndpoint(url: '', status: AuxCheckStatus.unknown)]);
-    final canSave = useState(false);
+    Future<void> saveEndpointList() => saveExternalEndpointList(ref, entries.value);
 
-    saveEndpointList() {
-      canSave.value = entries.value.every((e) => e.status == AuxCheckStatus.valid);
-
-      final urls = entries.value
-          .where((e) => e.status == AuxCheckStatus.valid && e.url.isNotEmpty)
-          .map((e) => e.url)
-          .toList();
-
-      return ref.read(settingsProvider).write(SettingsKey.networkExternalEndpointList, urls);
-    }
-
-    updateValidationStatus(String url, int index, AuxCheckStatus status) async {
+    Future<void> updateValidationStatus(String url, int index, AuxCheckStatus status) async {
       entries.value[index] = entries.value[index].copyWith(url: url, status: status);
 
       await saveEndpointList();
-      if (status == AuxCheckStatus.valid) {
-        await ref.read(apiServiceProvider).updateHeaders();
-      }
     }
 
-    handleReorder(int oldIndex, int newIndex) {
+    void handleReorder(int oldIndex, int newIndex) {
       final entry = entries.value.removeAt(oldIndex);
       entries.value.insert(newIndex, entry);
       entries.value = [...entries.value];
 
-      saveEndpointList();
+      unawaited(saveEndpointList());
     }
 
-    handleDismiss(int index) {
+    void handleDismiss(int index) {
       entries.value = [...entries.value..removeAt(index)];
 
-      saveEndpointList();
+      unawaited(saveEndpointList());
     }
 
     Widget proxyDecorator(Widget child, int _, Animation<double> animation) {
@@ -74,7 +61,8 @@ class ExternalNetworkPreference extends HookConsumerWidget {
         return null;
       }
 
-      entries.value = urls.map((url) => AuxilaryEndpoint(url: url, status: .valid)).toList();
+      // gallery-fork: a saved URL may never have passed its check (#1220), so it loads unchecked.
+      entries.value = urls.map((url) => AuxilaryEndpoint(url: url, status: .unknown)).toList();
       return null;
     }, const []);
 
@@ -101,7 +89,7 @@ class ExternalNetworkPreference extends HookConsumerWidget {
               children: [
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 4.0, horizontal: 24),
-                  child: Text("external_network_sheet_info".t(context: context), style: context.textTheme.bodyMedium),
+                  child: Text(context.t.external_network_sheet_info, style: context.textTheme.bodyMedium),
                 ),
                 const SizedBox(height: 4),
                 Divider(color: context.colorScheme.surfaceContainerHighest),
@@ -115,7 +103,7 @@ class ExternalNetworkPreference extends HookConsumerWidget {
                     itemCount: entries.value.length,
                     onReorderItem: handleReorder,
                     itemBuilder: (context, index) {
-                      return EndpointInput(
+                      return GalleryEndpointInput(
                         key: Key(index.toString()),
                         index: index,
                         initialValue: entries.value[index],
@@ -133,7 +121,7 @@ class ExternalNetworkPreference extends HookConsumerWidget {
                     height: 48,
                     child: OutlinedButton.icon(
                       icon: const Icon(Icons.add),
-                      label: Text('add_endpoint'.t(context: context)),
+                      label: Text(context.t.add_endpoint),
                       onPressed: enabled
                           ? () {
                               entries.value = [

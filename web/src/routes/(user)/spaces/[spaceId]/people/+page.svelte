@@ -1,32 +1,36 @@
 <script lang="ts">
-  import { goto } from '$app/navigation';
-  import { page } from '$app/stores';
-  import { QueryParameter, timeBeforeShowLoadingSpinner } from '$lib/constants';
-  import Dropdown from '$lib/elements/Dropdown.svelte';
-  import SearchBar from '$lib/elements/SearchBar.svelte';
-  import PeopleFaceStatisticsInfo from '$lib/components/people/people-face-statistics-info.svelte';
-  import PeopleManagementGrid from '$lib/components/people/people-management-grid.svelte';
-  import PeopleMergeSelector from '$lib/components/people/people-merge-selector.svelte';
-  import type { ManagedPerson } from '$lib/components/people/people-types';
-  import ManageSpacePeopleVisibility from '$lib/components/spaces/manage-space-people-visibility.svelte';
-  import ButtonContextMenu from '$lib/components/shared-components/context-menu/ButtonContextMenu.svelte';
-  import MenuOption from '$lib/components/shared-components/context-menu/MenuOption.svelte';
-  import { authManager } from '$lib/managers/auth-manager.svelte';
-  import { featureFlagsManager } from '$lib/managers/feature-flags-manager.svelte';
-  import PersonEditBirthDateModal from '$lib/modals/PersonEditBirthDateModal.svelte';
-  import { locale, PeopleSortBy, peopleViewSettings } from '$lib/stores/preferences.store';
-  import { createUrl, handlePromiseError } from '$lib/utils';
-  import { createCrossOwnerMergeHandlers, runMergeWithCrossOwnerConfirmation } from '$lib/utils/cross-owner-merge';
-  import { handleError } from '$lib/utils/handle-error';
-  import { clearQueryParam } from '$lib/utils/navigation';
-  import { sortPeople } from '$lib/utils/people-utils';
-  import { formatPeopleHeaderDescription } from '$lib/utils/people-statistics';
+  import PeopleFaceStatisticsInfo from '#lib/components/people/people-face-statistics-info.svelte';
+  import PeopleManagementGrid from '#lib/components/people/people-management-grid.svelte';
+  import PeopleMergeSelector from '#lib/components/people/people-merge-selector.svelte';
+  import type { ManagedPerson } from '#lib/components/people/people-types.ts';
+  import ButtonContextMenu from '#lib/components/shared-components/context-menu/ButtonContextMenu.svelte';
+  import MenuOption from '#lib/components/shared-components/context-menu/MenuOption.svelte';
+  import ManageSpacePeopleVisibility from '#lib/components/spaces/manage-space-people-visibility.svelte';
+  import { QueryParameter, timeBeforeShowLoadingSpinner } from '#lib/constants.ts';
+  import Dropdown from '#lib/elements/Dropdown.svelte';
+  import SearchBar from '#lib/elements/SearchBar.svelte';
+  import { confirmAndMergeSpacePerson, findSpacePersonNamed } from '#lib/gallery/people/space-person-name-merge.ts';
+  import { PeopleFilterBy, PeopleSortBy, peopleViewSettings } from '#lib/gallery/stores/preferences.store.ts';
+  import { clearQueryParam } from '#lib/gallery/utils/clear-query-param.ts';
+  import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+  import { featureFlagsManager } from '#lib/managers/feature-flags-manager.svelte.ts';
+  import PersonEditBirthDateModal from '#lib/modals/PersonEditBirthDateModal.svelte';
+  import { locale } from '#lib/stores/preferences.store.ts';
+  import { handlePromiseError } from '#lib/utils.ts';
+  import { createCrossOwnerMergeHandlers, runMergeWithCrossOwnerConfirmation } from '#lib/utils/cross-owner-merge.ts';
+  import { getSpacePersonThumbnailUrl } from '#lib/utils/global-person-route.ts';
+  import { handleError } from '#lib/utils/handle-error.ts';
+  import { peopleFilterToTypeParam as filterToTypeParam, resolvePeopleFilterBy } from '#lib/utils/people-filter.ts';
+  import { formatPeopleHeaderDescription } from '#lib/utils/people-statistics.ts';
+  import { appendUniqueById, sortPeople } from '#lib/utils/people-utils.ts';
   import {
+    SharedSpaceRole,
+    favoriteSpacePerson,
     getSpacePeople,
     getSpacePeopleFaceStatistics,
     getSpacePeopleStatistics,
     mergeSpacePeople,
-    SharedSpaceRole,
+    unfavoriteSpacePerson,
     updateSpacePerson,
     type SharedSpaceMemberResponseDto,
     type SharedSpacePeopleStatisticsResponseDto,
@@ -37,17 +41,23 @@
   import {
     mdiAccountGroupOutline,
     mdiAccountMultipleCheckOutline,
+    mdiAccountMultipleOutline,
     mdiCalendarEditOutline,
     mdiDotsVertical,
     mdiEyeOffOutline,
     mdiEyeOutline,
+    mdiHeartMinusOutline,
+    mdiHeartOutline,
+    mdiPaw,
     mdiSortAlphabeticalAscending,
     mdiSortNumericDescending,
   } from '@mdi/js';
   import { onMount } from 'svelte';
-  import { fly } from 'svelte/transition';
-  import { quintOut } from 'svelte/easing';
   import { t } from 'svelte-i18n';
+  import { quintOut } from 'svelte/easing';
+  import { fly } from 'svelte/transition';
+  import { goto } from '$app/navigation';
+  import { page } from '$app/state';
   import type { PageData } from './$types';
 
   interface Props {
@@ -61,6 +71,13 @@
   const space: SharedSpaceResponseDto = $derived(data.space);
   const members: SharedSpaceMemberResponseDto[] = $derived(data.members);
   let people = $state<SharedSpacePersonResponseDto[]>([]);
+  // How many rows the SERVER has served, which is what OFFSET counts -- not `people.length`, which
+  // is what survived `appendUniqueById`. The two diverge the moment a shifted window repeats a row,
+  // and paging on the kept count would then re-request every dropped row (and, for a page that is
+  // all duplicates, re-request the same window forever). Same reasoning as the activity feed's
+  // `activityOffset`. One counter per list, since the two page independently.
+  let peopleOffset = $state(0);
+  let visibilityOffset = $state(0);
   let peopleStatistics = $state<SharedSpacePeopleStatisticsResponseDto | null>(null);
   let loadedSpaceId = $state('');
   let loading = $state(false);
@@ -86,6 +103,23 @@
       ? $peopleViewSettings.sortBy
       : PeopleSortBy.PhotoCount,
   );
+
+  // Space People type filter. Server-side rather than a filter over `people`: the tab pages at
+  // PAGE_SIZE and pets are a small fraction of a real library, so filtering only what has loaded
+  // would show a near-empty grid until scrolled to the end. Mirrors `/people/+page.svelte`.
+  const peopleFilterOptions = [PeopleFilterBy.All, PeopleFilterBy.People, PeopleFilterBy.Pets];
+  const peopleFilterIcons: Record<PeopleFilterBy, string> = {
+    [PeopleFilterBy.All]: mdiAccountGroupOutline,
+    [PeopleFilterBy.People]: mdiAccountMultipleOutline,
+    [PeopleFilterBy.Pets]: mdiPaw,
+  };
+  let peopleFilterNames: Record<PeopleFilterBy, string> = $derived({
+    [PeopleFilterBy.All]: $t('all'),
+    [PeopleFilterBy.People]: $t('people'),
+    [PeopleFilterBy.Pets]: $t('pets'),
+  });
+  let peopleFilterBy = $derived(resolvePeopleFilterBy($peopleViewSettings.filterBy));
+
   const visiblePeople = $derived(
     sortPeople(
       people.filter((p) => !p.isHidden),
@@ -93,9 +127,17 @@
     ),
   );
   const countVisiblePeople = $derived(peopleStatistics ? peopleStatistics.total - peopleStatistics.hidden : 0);
-  const hasSearchablePeople = $derived(countVisiblePeople > 0 || visiblePeople.length > 0 || !!searchName.trim());
+  // The Pets filter (or People, in a space with only pets) legitimately zeroes countVisiblePeople,
+  // visiblePeople and peopleStatistics — none of that means the space itself has no people. Without
+  // `peopleFilterBy !== PeopleFilterBy.All` here, a zero-result filter would hide the search bar and
+  // both dropdowns, including the filter dropdown itself, trapping the user on the filtered view with
+  // no way back to All (S1-style dead end; the filter must stay a fixed three-option control per the
+  // design, not one whose shape shifts under the user mid-session).
+  const hasSearchablePeople = $derived(
+    countVisiblePeople > 0 || visiblePeople.length > 0 || !!searchName.trim() || peopleFilterBy !== PeopleFilterBy.All,
+  );
   const activeSearchFilterName = $derived(
-    searchName.trim() || ($page.url.searchParams.get(QueryParameter.SEARCHED_PEOPLE) ?? '').trim(),
+    searchName.trim() || (page.url.searchParams.get(QueryParameter.SEARCHED_PEOPLE) ?? '').trim(),
   );
   const activeStatisticsSearchName = $derived(activeSearchFilterName || null);
   const peopleStatisticsEnabled = $derived(featureFlagsManager.value.peopleStatistics);
@@ -123,6 +165,13 @@
   );
   let allPeople = $state<SharedSpacePersonResponseDto[]>([]);
   let mergingPerson = $state<SharedSpacePersonResponseDto>();
+  // Whether the space has any people at all, ignoring the type filter — it gates show/hide access
+  // (canManageVisibility below). `peopleStatistics` gets re-fetched WITH the active type filter on
+  // every filter/search change, so it legitimately reads 0 under a Pets filter with no pets; that
+  // must not take the show/hide screen with it, since it's the one place a misdetected species
+  // bucket can be corrected. `load` resolves this, so it is set once and left alone by
+  // refreshPeople/searchPeople.
+  let hasSpacePeople = $state(false);
 
   $effect(() => {
     if (data.space.id === loadedSpaceId) {
@@ -130,7 +179,9 @@
     }
 
     people = data.people;
+    peopleOffset = data.people.length;
     peopleStatistics = data.peopleStatistics;
+    hasSpacePeople = data.hasSpacePeople;
     statisticsSearchName = null;
     hasMore = data.people.length >= PAGE_SIZE;
     mergingPerson = undefined;
@@ -140,30 +191,27 @@
   const currentMember = $derived(members.find((m) => m.userId === authManager.user.id));
   const isOwner = $derived(currentMember?.role === SharedSpaceRole.Owner);
   const isEditor = $derived(isOwner || currentMember?.role === SharedSpaceRole.Editor);
-  const canManageVisibility = $derived(isEditor && (peopleStatistics?.total ?? people.length) > 0);
+  const canManageVisibility = $derived(isEditor && hasSpacePeople);
 
   onMount(() => {
-    const searchedPeople = $page.url.searchParams.get(QueryParameter.SEARCHED_PEOPLE);
+    const searchedPeople = page.url.searchParams.get(QueryParameter.SEARCHED_PEOPLE);
     if (searchedPeople) {
       searchName = searchedPeople;
       handlePromiseError(searchPeople(searchedPeople));
     }
   });
 
-  const getThumbUrl = (person: SharedSpacePersonResponseDto): string => {
-    return createUrl(`/shared-spaces/${space.id}/people/${person.id}/thumbnail`, { updatedAt: person.updatedAt });
-  };
-
   const toManagedPerson = (person: SharedSpacePersonResponseDto): ManagedPerson => ({
     id: person.id,
     displayName: person.name || '',
     canonicalName: person.name,
-    thumbnailUrl: getThumbUrl(person),
+    thumbnailUrl: getSpacePersonThumbnailUrl(person),
     href: `/spaces/${space.id}/people/${person.id}`,
     isHidden: person.isHidden,
     type: person.type,
     assetCount: person.assetCount,
     faceCount: person.faceCount,
+    isFavorite: person.isFavorite,
   });
 
   const getPeopleQuery = (
@@ -172,9 +220,13 @@
     spaceId = space.id,
   ) => {
     const name = searchFilter.trim();
-    return { id: spaceId, ...(name && { name }), ...query };
+    const type = filterToTypeParam(peopleFilterBy);
+    return { id: spaceId, ...(name && { name }), ...(type && { $type: type }), ...query };
   };
 
+  // Shared by TWO endpoints — getSpacePeopleStatistics and getSpacePeopleFaceStatistics. Do NOT
+  // add the type filter here: face statistics deliberately stay whole-space and ignore it. Add
+  // `$type` at the getSpacePeopleStatistics call sites only.
   const getStatisticsQuery = (searchFilter = searchName, spaceId = space.id) => {
     const name = searchFilter.trim();
     return { id: spaceId, ...(name && { name }) };
@@ -197,27 +249,32 @@
   };
 
   async function updateSearchQueryParam() {
-    const currentSearch = $page.url.searchParams.get(QueryParameter.SEARCHED_PEOPLE) ?? '';
+    const currentSearch = page.url.searchParams.get(QueryParameter.SEARCHED_PEOPLE) ?? '';
     if (currentSearch === searchName) {
       return;
     }
 
+    const url = new URL(page.url.href);
     if (searchName) {
-      $page.url.searchParams.set(QueryParameter.SEARCHED_PEOPLE, searchName);
+      url.searchParams.set(QueryParameter.SEARCHED_PEOPLE, searchName);
     } else {
-      $page.url.searchParams.delete(QueryParameter.SEARCHED_PEOPLE);
+      url.searchParams.delete(QueryParameter.SEARCHED_PEOPLE);
     }
 
-    await goto($page.url, { keepFocus: true });
+    await goto(url, { reset: false });
   }
 
   async function refreshPeople() {
     const requestSpaceId = space.id;
     const requestSearchName = searchName.trim();
+    const type = filterToTypeParam(peopleFilterBy);
     try {
       const [newPeople, newStatistics] = await Promise.all([
         getSpacePeople(getPeopleQuery({ limit: PAGE_SIZE }, requestSearchName, requestSpaceId)),
-        getSpacePeopleStatistics(getStatisticsQuery(requestSearchName, requestSpaceId)).catch((error) => {
+        getSpacePeopleStatistics({
+          ...getStatisticsQuery(requestSearchName, requestSpaceId),
+          ...(type && { $type: type }),
+        }).catch((error) => {
           if (statisticsScopeMatches(requestSpaceId, requestSearchName)) {
             handleError(error, $t('spaces_error_loading_people'));
           }
@@ -230,6 +287,7 @@
       }
 
       people = newPeople;
+      peopleOffset = newPeople.length;
       peopleStatistics = newStatistics;
       statisticsSearchName = requestSearchName || null;
       hasMore = people.length >= PAGE_SIZE;
@@ -256,15 +314,17 @@
     const controller = new AbortController();
     abortController = controller;
     searchTimeout = setTimeout(() => (showLoadingSpinner = true), timeBeforeShowLoadingSpinner);
+    const type = filterToTypeParam(peopleFilterBy);
 
     try {
       const [newPeople, newStatistics] = await Promise.all([
         getSpacePeople(getPeopleQuery({ limit: PAGE_SIZE }, requestSearchName, requestSpaceId), {
           signal: controller.signal,
         }),
-        getSpacePeopleStatistics(getStatisticsQuery(requestSearchName, requestSpaceId), {
-          signal: controller.signal,
-        }).catch((error) => {
+        getSpacePeopleStatistics(
+          { ...getStatisticsQuery(requestSearchName, requestSpaceId), ...(type && { $type: type }) },
+          { signal: controller.signal },
+        ).catch((error) => {
           if (!controller.signal.aborted && statisticsScopeMatches(requestSpaceId, requestSearchName)) {
             handleError(error, $t('spaces_error_loading_people'));
           }
@@ -277,6 +337,7 @@
       }
 
       people = newPeople;
+      peopleOffset = newPeople.length;
       peopleStatistics = newStatistics;
       statisticsSearchName = requestSearchName || null;
       hasMore = people.length >= PAGE_SIZE;
@@ -300,7 +361,18 @@
   async function onResetSearchBar() {
     searchName = '';
     cancelSearchRequest();
-    await clearQueryParam(QueryParameter.SEARCHED_PEOPLE, $page.url);
+    await clearQueryParam(QueryParameter.SEARCHED_PEOPLE, new URL(page.url.href));
+    await refreshPeople();
+  }
+
+  async function handleFilterChange(filterBy: PeopleFilterBy) {
+    $peopleViewSettings.filterBy = filterBy;
+    // Cancel any in-flight search request first: without this, a request outstanding when the
+    // filter dropdown is used resolves against the pre-filter abortController/statisticsScopeMatches
+    // and overwrites `people` with the pre-filter list (mirrors onResetSearchBar above).
+    cancelSearchRequest();
+    // refreshPeople re-fetches from offset 0, so switching filters replaces the loaded list
+    // rather than appending onto it, and carries the active search along.
     await refreshPeople();
   }
 
@@ -310,8 +382,13 @@
     }
     loading = true;
     try {
-      const more = await getSpacePeople(getPeopleQuery({ limit: PAGE_SIZE, offset: people.length }));
-      people = [...people, ...more];
+      const more = await getSpacePeople(getPeopleQuery({ limit: PAGE_SIZE, offset: peopleOffset }));
+      peopleOffset += more.length;
+      // Merged by id, not concatenated: the ordering this pages over keys on hidden state, name and
+      // asset count, and every face attach/detach recounts those -- so a shifted window can re-emit
+      // a row page 1 already returned, and a repeated key kills the keyed grid outright. Same
+      // reasoning, same helper, as the global people page.
+      people = appendUniqueById(people, more);
       hasMore = more.length >= PAGE_SIZE;
     } catch (error) {
       handleError(error, $t('spaces_error_loading_people'));
@@ -323,6 +400,7 @@
   async function openVisibilityModal() {
     try {
       allPeople = await getSpacePeople({ id: space.id, withHidden: true, limit: PAGE_SIZE });
+      visibilityOffset = allPeople.length;
     } catch (error) {
       handleError(error, $t('spaces_error_loading_people'));
       return;
@@ -344,9 +422,11 @@
         id: space.id,
         withHidden: true,
         limit: PAGE_SIZE,
-        offset: allPeople.length,
+        offset: visibilityOffset,
       });
-      allPeople = [...allPeople, ...more];
+      visibilityOffset += more.length;
+      // Same merge, same reason, as loadMore above -- this grid is keyed on the person id too.
+      allPeople = appendUniqueById(allPeople, more);
       hasMoreVisibility = more.length >= PAGE_SIZE;
     } catch (error) {
       handleError(error, $t('spaces_error_loading_people'));
@@ -355,10 +435,51 @@
     }
   }
 
+  const mergeIntoExistingPerson = async (
+    existingPerson: SharedSpacePersonResponseDto,
+    person: SharedSpacePersonResponseDto,
+  ) => {
+    const outcome = await confirmAndMergeSpacePerson({
+      spaceId: space.id,
+      sourceId: person.id,
+      targetId: existingPerson.id,
+    });
+    if (outcome === 'merged') {
+      await refreshPeople();
+    }
+    return outcome;
+  };
+
+  const searchNameSuggestions = async (name: string) => {
+    try {
+      return await getSpacePeople({ id: space.id, name, named: true, limit: 6 });
+    } catch (error) {
+      handleError(error, $t('errors.cant_search_people'));
+      return [];
+    }
+  };
+
+  const onSuggestionSelect = async (suggestion: SharedSpacePersonResponseDto, person: SharedSpacePersonResponseDto) => {
+    try {
+      await mergeIntoExistingPerson(suggestion, person);
+    } catch (error) {
+      handleError(error, $t('cannot_merge_people'));
+    }
+  };
+
   const onNameSubmit = async (name: string, person: SharedSpacePersonResponseDto) => {
     try {
       if (name === person.name) {
         return;
+      }
+      // Typing a name the space already has is almost always the same identity, so offer the merge
+      // first and only rename when it is declined (#1100). A merge that was wanted but refused
+      // leaves the name alone: renaming then would create the duplicate.
+      if (name.trim()) {
+        const existingPerson = await findSpacePersonNamed(space.id, name, person.id);
+        if (existingPerson && (await mergeIntoExistingPerson(existingPerson, person)) !== 'declined') {
+          return;
+        }
       }
       const updatedPerson = await updateSpacePerson({
         id: space.id,
@@ -433,6 +554,20 @@
     });
   }
 
+  async function handleFavorite(person: SharedSpacePersonResponseDto, isFavorite: boolean) {
+    try {
+      const request = { id: space.id, personId: person.id };
+      await (isFavorite ? favoriteSpacePerson(request) : unfavoriteSpacePerson(request));
+      const idx = people.findIndex((p) => p.id === person.id);
+      if (idx !== -1) {
+        people[idx] = { ...people[idx], isFavorite };
+      }
+      toastManager.primary($t(isFavorite ? 'added_to_favorites' : 'removed_from_favorites'));
+    } catch (error) {
+      handleError(error, $t('errors.unable_to_add_remove_favorites', { values: { favorite: isFavorite } }));
+    }
+  }
+
   async function handleHide(person: SharedSpacePersonResponseDto) {
     try {
       await updateSpacePerson({
@@ -484,6 +619,13 @@
               </div>
             </div>
             <Dropdown
+              title={$t('filter_people_by')}
+              options={peopleFilterOptions}
+              selectedOption={peopleFilterBy}
+              onSelect={(filterBy) => handlePromiseError(handleFilterChange(filterBy))}
+              render={(filterBy) => ({ title: peopleFilterNames[filterBy], icon: peopleFilterIcons[filterBy] })}
+            />
+            <Dropdown
               title={$t('sort_people_by')}
               options={peopleSortOptions}
               selectedOption={peopleSortBy}
@@ -497,8 +639,10 @@
               onclick={openVisibilityModal}
               size="small"
               variant="ghost"
-              color="secondary">{$t('show_and_hide_people')}</Button
+              color="secondary"
             >
+              {$t('show_and_hide_people')}
+            </Button>
           {/if}
         </div>
       {/if}
@@ -529,8 +673,10 @@
         {loading}
         loadNextPage={loadMore}
         canEditNames={isEditor}
-        canShowActions={isEditor}
+        canShowActions
         {onNameSubmit}
+        {searchNameSuggestions}
+        {onSuggestionSelect}
       >
         {#snippet actions(person)}
           <ButtonContextMenu
@@ -541,17 +687,32 @@
             icon={mdiDotsVertical}
             title={$t('show_person_options')}
           >
-            <MenuOption
-              onClick={() => void openBirthDateModal(person)}
-              icon={mdiCalendarEditOutline}
-              text={$t('set_date_of_birth')}
-            />
-            <MenuOption onClick={() => handleHide(person)} icon={mdiEyeOffOutline} text={$t('hide_person')} />
-            <MenuOption
-              onClick={() => (mergingPerson = person)}
-              icon={mdiAccountMultipleCheckOutline}
-              text={$t('merge_people')}
-            />
+            {#if isEditor}
+              <MenuOption
+                onClick={() => void openBirthDateModal(person)}
+                icon={mdiCalendarEditOutline}
+                text={$t('set_date_of_birth')}
+              />
+              <MenuOption onClick={() => handleHide(person)} icon={mdiEyeOffOutline} text={$t('hide_person')} />
+              <MenuOption
+                onClick={() => (mergingPerson = person)}
+                icon={mdiAccountMultipleCheckOutline}
+                text={$t('merge_people')}
+              />
+            {/if}
+            {#if person.isFavorite}
+              <MenuOption
+                onClick={() => handleFavorite(person, false)}
+                icon={mdiHeartMinusOutline}
+                text={$t('unfavorite')}
+              />
+            {:else}
+              <MenuOption
+                onClick={() => handleFavorite(person, true)}
+                icon={mdiHeartOutline}
+                text={$t('to_favorite')}
+              />
+            {/if}
           </ButtonContextMenu>
         {/snippet}
       </PeopleManagementGrid>
@@ -562,7 +723,7 @@
     <PeopleMergeSelector
       person={mergingPerson}
       getDisplayName={getMergeDisplayName}
-      getThumbnailUrl={getThumbUrl}
+      getThumbnailUrl={(candidate) => getSpacePersonThumbnailUrl(candidate)}
       loadPeople={loadMergePeople}
       {mergePeople}
       onBack={() => (mergingPerson = undefined)}

@@ -1,10 +1,11 @@
 import { ExpressionBuilder, Insertable, Kysely, Selectable, sql } from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
 import { PostgresError } from 'postgres';
-import { SourceType } from 'src/enum';
-import { DB } from 'src/schema';
-import { FaceRepairScanTable } from 'src/schema/tables/face-repair-scan.table';
-import { reviewableAssetVisibility } from 'src/utils/face-review';
+import { SourceType } from 'src/enum.js';
+import { personDisplayName, trimPersonDisplayName } from 'src/gallery/utils/person-display-name.js';
+import { DB } from 'src/schema/index.js';
+import { FaceRepairScanTable } from 'src/schema/tables/face-repair-scan.table.js';
+import { FaceWithPhotoContext, reviewableAssetVisibility } from 'src/utils/face-review.js';
 
 // The partial unique index enforcing at most one in-flight scan (see face-repair-scan.table.ts).
 const IN_FLIGHT_INDEX = 'face_repair_scan_in_flight_uq';
@@ -36,7 +37,7 @@ export interface RepairScanSuspectedOwner {
 }
 
 export interface RepairScanPerson {
-  personId: string;
+  personGroupId: string;
   ownerId: string;
   personName: string | null;
   faceCount: number;
@@ -170,16 +171,16 @@ export class FaceRepairScanRepository {
   // Drop the given persons from the latest scan's persisted report after they have been applied, and keep the
   // headline `flaggedFaces`/`affectedPersons` totals coherent with the trimmed list. The report is a
   // point-in-time snapshot; without this an applied row reappears the next time the console refetches it.
-  async removePersonsFromLatestScan(personIds: string[]): Promise<void> {
-    if (personIds.length === 0) {
+  async removePersonsFromLatestScan(personGroupIds: string[]): Promise<void> {
+    if (personGroupIds.length === 0) {
       return;
     }
     const latest = await this.getLatestScan();
     if (!latest?.persons) {
       return;
     }
-    const remove = new Set(personIds);
-    const persons = (latest.persons as unknown as RepairScanPerson[]).filter((p) => !remove.has(p.personId));
+    const remove = new Set(personGroupIds);
+    const persons = (latest.persons as unknown as RepairScanPerson[]).filter((p) => !remove.has(p.personGroupId));
     const totals = latest.totals
       ? {
           ...(latest.totals as unknown as RepairScanTotals),
@@ -215,12 +216,14 @@ export class FaceRepairScanRepository {
   // thumbnails at read time so the console reflects reality without forcing a full, expensive re-scan. Flagging
   // numbers stay as scanned. A cluster that has since been named is also promoted to `review-first` (reason
   // `named`) so it is never silently bulk-applied.
-  async withCurrentNames(scan: RepairScanRow): Promise<RepairScanRow> {
+  async withCurrentNames(scan: RepairScanRow, viewerId: string): Promise<RepairScanRow> {
     const persons = (scan.persons ?? []) as unknown as RepairScanPerson[];
     if (persons.length === 0) {
       return scan;
     }
-    const ids = [...new Set(persons.flatMap((p) => [p.personId, ...p.suspectedOwners.map((o) => o.ownerPersonId)]))];
+    const ids = [
+      ...new Set(persons.flatMap((p) => [p.personGroupId, ...p.suspectedOwners.map((o) => o.ownerPersonId)])),
+    ];
     // The join predicate must stay identical to FaceRepairRepository.getPersonMetadata and .searchOwnerPeople:
     // the review page renders this count next to the picker's, and a disagreement reads as a bug. It is covered
     // by the partial index asset_face_personId_assetId_notDeleted_isVisible_idx.
@@ -228,35 +231,50 @@ export class FaceRepairScanRepository {
       .selectFrom('person')
       .leftJoin('asset_face', (join) =>
         join
-          .onRef('asset_face.personId', '=', 'person.id')
+          .onRef('asset_face.personGroupId', '=', 'person.personGroupId')
           .on('asset_face.deletedAt', 'is', null)
           .on('asset_face.isVisible', '=', true),
       )
-      .select(['person.id as id', 'person.name as name', 'person.faceAssetId as faceAssetId'])
+      .select([
+        'person.personGroupId as id',
+        sql<string | null>`${personDisplayName('person', viewerId)}`.as('name'),
+        'person.faceAssetId as faceAssetId',
+      ])
       .select((eb) => eb.fn.count('asset_face.id').as('faceCount'))
-      .where('person.id', 'in', ids)
-      .groupBy(['person.id'])
+      .where('person.personGroupId', 'in', ids)
+      // group by the composite PRIMARY KEY: Postgres infers functional dependency only from a
+      // primary key, never from the unique index on personGroupId, so name/faceAssetId would
+      // otherwise be ungrouped.
+      .groupBy(['person.ownerId', 'person.personGroupId'])
       .execute();
     const byId = new Map(rows.map((r) => [r.id, r]));
-    const nameOf = (id: string) => (byId.get(id)?.name ? byId.get(id)!.name : null);
+    const nameOf = (id: string) => trimPersonDisplayName(byId.get(id)?.name) || null;
     const thumbOf = (id: string) => byId.get(id)?.faceAssetId ?? null;
     // count() is bigint, which the driver returns as a STRING. Every other face count in this service converts
     // (getPersonMetadata:108); leaving it a string fails z.number() and breaks {count, number} in the web.
     const faceCountOf = (id: string) => Number(byId.get(id)?.faceCount ?? 0);
 
     const refreshed = persons.map((p) => {
-      const personName = nameOf(p.personId);
+      const personName = nameOf(p.personGroupId);
       const namedNow = personName !== null;
-      const reviewReasons =
-        namedNow && !p.reviewReasons.includes('named') ? ['named', ...p.reviewReasons] : p.reviewReasons;
+      const otherReasons = p.reviewReasons.filter((reason) => reason !== 'named');
+      const reviewReasons = namedNow
+        ? p.reviewReasons.includes('named')
+          ? p.reviewReasons
+          : ['named', ...otherReasons]
+        : otherReasons;
       return {
         ...p,
         personName,
-        thumbnailFaceId: thumbOf(p.personId),
+        thumbnailFaceId: thumbOf(p.personGroupId),
         // Live, like the name and thumbnail beside it. A cluster whose row is gone keeps its snapshot count
         // rather than claiming the cluster the admin is looking at has zero faces.
-        faceCount: byId.has(p.personId) ? faceCountOf(p.personId) : p.faceCount,
-        recommendation: (namedNow ? 'review-first' : p.recommendation) as RepairScanPerson['recommendation'],
+        faceCount: byId.has(p.personGroupId) ? faceCountOf(p.personGroupId) : p.faceCount,
+        // The stored `named` reason was classified with the scan requester's visibility. Recompute the
+        // viewer-consistent reasons so an admin outside the naming space is not told an unnamed cluster is
+        // "named" — and re-derive the lane from those reasons, since `named` may be the only reason that put
+        // the row in review-first at scan time.
+        recommendation: (reviewReasons.length > 0 ? 'review-first' : 'confident') as RepairScanPerson['recommendation'],
         reviewReasons,
         suspectedOwners: p.suspectedOwners.map((o) => ({
           ...o,
@@ -272,7 +290,7 @@ export class FaceRepairScanRepository {
 
   async replaceScanFlaggedFaces(
     scanId: string,
-    faces: { assetFaceId: string; personId: string; suspectedOwnerId: string }[],
+    faces: { assetFaceId: string; personGroupId: string; suspectedOwnerId: string }[],
   ): Promise<void> {
     await this.db.deleteFrom('face_repair_scan_flagged_face').where('scanId', '=', scanId).execute();
     for (let index = 0; index < faces.length; index += 1000) {
@@ -283,7 +301,7 @@ export class FaceRepairScanRepository {
           chunk.map((face) => ({
             scanId,
             assetFaceId: face.assetFaceId,
-            personId: face.personId,
+            personGroupId: face.personGroupId,
             suspectedOwnerId: face.suspectedOwnerId,
           })),
         )
@@ -293,18 +311,28 @@ export class FaceRepairScanRepository {
 
   async getScanFlaggedFaces(
     scanId: string,
-    personId: string,
-  ): Promise<{ assetFaceId: string; suspectedOwnerId: string }[]> {
+    personGroupId: string,
+  ): Promise<(FaceWithPhotoContext & { suspectedOwnerId: string })[]> {
     return (
       this.db
         .selectFrom('face_repair_scan_flagged_face as ff')
         .innerJoin('asset_face', 'asset_face.id', 'ff.assetFaceId')
         .innerJoin('asset', 'asset.id', 'asset_face.assetId')
         .innerJoin('face_search', 'face_search.faceId', 'asset_face.id')
-        .select(['ff.assetFaceId as assetFaceId', 'ff.suspectedOwnerId as suspectedOwnerId'])
+        .select([
+          'ff.assetFaceId as assetFaceId',
+          'ff.suspectedOwnerId as suspectedOwnerId',
+          'asset.localDateTime',
+          'asset_face.boundingBoxX1',
+          'asset_face.boundingBoxY1',
+          'asset_face.boundingBoxX2',
+          'asset_face.boundingBoxY2',
+          'asset_face.imageWidth',
+          'asset_face.imageHeight',
+        ])
         .where('ff.scanId', '=', scanId)
-        .where('ff.personId', '=', personId)
-        .where('asset_face.personId', '=', personId)
+        .where('ff.personGroupId', '=', personGroupId)
+        .where('asset_face.personGroupId', '=', personGroupId)
         .where('asset_face.sourceType', '=', sql.lit(SourceType.MachineLearning))
         .where('asset_face.deletedAt', 'is', null)
         .where('asset_face.isVisible', '=', true)
@@ -322,14 +350,14 @@ export class FaceRepairScanRepository {
   // Multi-person variant of getScanFlaggedFaces used by the apply path: read the persisted flagged-face
   // snapshot for a set of approved persons instead of recomputing the plan via per-face ANN in the request
   // (the scan already computed and stored exactly these rows). The eligibility join mirrors
-  // streamEligibleFaces / getScanFlaggedFaces exactly, and `asset_face.personId = ff.personId` keeps the read
+  // streamEligibleFaces / getScanFlaggedFaces exactly, and `asset_face.personGroupId = ff.personGroupId` keeps the read
   // self-correcting: a face moved off its recorded person since the scan is silently dropped, so applying the
-  // stored snapshot is safe. `personId` is returned so the caller can route each face from its recorded person.
+  // stored snapshot is safe. `personGroupId` is returned so the caller can route each face from its recorded person.
   async getScanFlaggedFacesForPersons(
     scanId: string,
-    personIds: string[],
-  ): Promise<{ assetFaceId: string; personId: string; suspectedOwnerId: string }[]> {
-    if (personIds.length === 0) {
+    personGroupIds: string[],
+  ): Promise<{ assetFaceId: string; personGroupId: string; suspectedOwnerId: string }[]> {
+    if (personGroupIds.length === 0) {
       return [];
     }
     return (
@@ -338,10 +366,14 @@ export class FaceRepairScanRepository {
         .innerJoin('asset_face', 'asset_face.id', 'ff.assetFaceId')
         .innerJoin('asset', 'asset.id', 'asset_face.assetId')
         .innerJoin('face_search', 'face_search.faceId', 'asset_face.id')
-        .select(['ff.assetFaceId as assetFaceId', 'ff.personId as personId', 'ff.suspectedOwnerId as suspectedOwnerId'])
+        .select([
+          'ff.assetFaceId as assetFaceId',
+          'ff.personGroupId as personGroupId',
+          'ff.suspectedOwnerId as suspectedOwnerId',
+        ])
         .where('ff.scanId', '=', scanId)
-        .where('ff.personId', 'in', personIds)
-        .whereRef('asset_face.personId', '=', 'ff.personId')
+        .where('ff.personGroupId', 'in', personGroupIds)
+        .whereRef('asset_face.personGroupId', '=', 'ff.personGroupId')
         .where('asset_face.sourceType', '=', sql.lit(SourceType.MachineLearning))
         .where('asset_face.deletedAt', 'is', null)
         .where('asset_face.isVisible', '=', true)
@@ -357,24 +389,30 @@ export class FaceRepairScanRepository {
 
   async enrichReportPersons(
     rows: Array<{
-      personId: string;
+      personGroupId: string;
       eligible: number;
       flagged: number;
       flaggedFraction: number;
       suspectedOwnerIds: string[];
     }>,
+    viewerId: string,
   ): Promise<RepairScanPerson[]> {
-    const personIds = [...new Set(rows.flatMap((r) => [r.personId, ...r.suspectedOwnerIds]))];
-    if (personIds.length === 0) {
+    const personGroupIds = [...new Set(rows.flatMap((r) => [r.personGroupId, ...r.suspectedOwnerIds]))];
+    if (personGroupIds.length === 0) {
       return [];
     }
     const people = await this.db
       .selectFrom('person')
-      .select(['id', 'ownerId', 'name', 'faceAssetId'])
-      .where('id', 'in', personIds)
+      .select([
+        'personGroupId as id',
+        'ownerId',
+        sql<string | null>`${personDisplayName('person', viewerId)}`.as('name'),
+        'faceAssetId',
+      ])
+      .where('personGroupId', 'in', personGroupIds)
       .execute();
     const byId = new Map(people.map((person) => [person.id, person]));
-    const nameOf = (id: string) => (byId.get(id)?.name ? byId.get(id)!.name : null);
+    const nameOf = (id: string) => trimPersonDisplayName(byId.get(id)?.name) || null;
     const thumbOf = (id: string) => byId.get(id)?.faceAssetId ?? null;
 
     return rows.map((row) => {
@@ -383,11 +421,11 @@ export class FaceRepairScanRepository {
         counts.set(ownerId, (counts.get(ownerId) ?? 0) + 1);
       }
       return {
-        personId: row.personId,
-        ownerId: byId.get(row.personId)?.ownerId ?? '',
-        personName: nameOf(row.personId),
+        personGroupId: row.personGroupId,
+        ownerId: byId.get(row.personGroupId)?.ownerId ?? '',
+        personName: nameOf(row.personGroupId),
         faceCount: row.eligible,
-        thumbnailFaceId: thumbOf(row.personId),
+        thumbnailFaceId: thumbOf(row.personGroupId),
         eligible: row.eligible,
         flagged: row.flagged,
         flaggedFraction: row.flaggedFraction,

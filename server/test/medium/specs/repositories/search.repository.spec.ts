@@ -1,30 +1,49 @@
 import { Kysely } from 'kysely';
-import { AlbumUserRole, AssetType, AssetVisibility } from 'src/enum';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { SearchRepository } from 'src/repositories/search.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { TagRepository } from 'src/repositories/tag.repository';
-import { DB } from 'src/schema';
-import { BaseService } from 'src/services/base.service';
-import { upsertTags } from 'src/utils/tag';
-import { newMediumService } from 'test/medium.factory';
-import { newEmbedding } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
+import { AlbumUserRole, AssetType, AssetVisibility } from 'src/enum.js';
+import { FaceSearchRepository } from 'src/gallery/repositories/face-search.repository.js';
+import { FilterSuggestionRepository } from 'src/gallery/repositories/filter-suggestion.repository.js';
+import { SmartFacetRepository } from 'src/gallery/repositories/smart-facet.repository.js';
+import { AssetRepository } from 'src/repositories/asset.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { SearchRepository } from 'src/repositories/search.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { TagRepository } from 'src/repositories/tag.repository.js';
+import { DB } from 'src/schema/index.js';
+import { BaseService } from 'src/services/base.service.js';
+import { upsertTags } from 'src/utils/tag.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { newEmbedding } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
 const matchingEmbedding = `[${Array.from({ length: 512 }, () => '0.01').join(',')}]`;
 const farEmbedding = `[${Array.from({ length: 512 }, () => '-0.01').join(',')}]`;
 
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const setup = (db?: Kysely<DB>) => {
   const { ctx } = newMediumService(BaseService, {
     database: db || defaultDatabase,
-    real: [AssetRepository, SearchRepository, PersonRepository, SharedSpaceRepository, TagRepository],
+    real: [
+      AssetRepository,
+      FilterSuggestionRepository,
+      SearchRepository,
+      FaceSearchRepository,
+      SmartFacetRepository,
+      PersonRepository,
+      SharedSpaceRepository,
+      TagRepository,
+    ],
     mock: [LoggingRepository],
   });
-  return { ctx, sut: ctx.get(SearchRepository) };
+  return {
+    ctx,
+    sut: ctx.get(SearchRepository),
+    facets: ctx.get(SmartFacetRepository),
+    suggestions: ctx.get(FilterSuggestionRepository),
+    faceSearch: ctx.get(FaceSearchRepository),
+  };
 };
 
 const addEmbedding = async (db: Kysely<DB>, assetId: string, embedding = matchingEmbedding) => {
@@ -32,9 +51,9 @@ const addEmbedding = async (db: Kysely<DB>, assetId: string, embedding = matchin
 };
 
 /**
- * Two Canon bodies on one owner: an R5 image and a 7D image. Every #858 test narrows some
- * dimension so that only the R5 asset survives, then asserts the 7D model disappeared.
- */
+Two Canon bodies on one owner: an R5 image and a 7D image. Every #858 test narrows some
+dimension so that only the R5 asset survives, then asserts the 7D model disappeared.
+*/
 const newCanonPair = async (ctx: Awaited<ReturnType<typeof setup>>['ctx'], userId: string) => {
   const { asset: r5 } = await ctx.newAsset({ ownerId: userId });
   await ctx.newExif({ assetId: r5.id, make: 'Canon', model: 'Canon EOS R5' });
@@ -52,7 +71,7 @@ beforeAll(async () => {
 describe(SearchRepository.name, () => {
   describe('getSmartSearchFacets', () => {
     it('aggregates exact facets from all smart-search candidates and ignores nonmatching embeddings', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { user: otherUser } = await ctx.newUser();
       const { asset: january } = await ctx.newAsset({
@@ -63,7 +82,6 @@ describe(SearchRepository.name, () => {
       const { asset: february } = await ctx.newAsset({
         ownerId: user.id,
         type: AssetType.Video,
-        isFavorite: true,
         fileCreatedAt: new Date('2024-02-20T10:00:00.000Z'),
         localDateTime: new Date('2024-02-20T10:00:00.000Z'),
       });
@@ -111,9 +129,9 @@ describe(SearchRepository.name, () => {
       await ctx.newTagAsset({ tagIds: [travel.id], assetIds: [january.id, february.id] });
 
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Ada' });
-      await ctx.newAssetFace({ assetId: january.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: january.id, personGroupId: person.personGroupId });
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         embedding: matchingEmbedding,
         userIds: [user.id],
         maxDistance: 0.01,
@@ -130,7 +148,7 @@ describe(SearchRepository.name, () => {
       expect(result.cameraModels).toEqual(['A7', 'R5']);
       expect(result.tags).toEqual([{ id: travel.id, value: 'Travel' }]);
       expect(result.people).toEqual([
-        { id: person.id, name: 'Ada', primaryProfile: { type: 'user-person', id: person.id } },
+        { id: person.personGroupId, name: 'Ada', primaryProfile: { type: 'user-person', id: person.personGroupId } },
       ]);
       expect(result.ratings).toEqual([4, 5]);
       expect(result.mediaTypes).toEqual(['IMAGE', 'VIDEO']);
@@ -138,7 +156,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('applies date filters to total while timeBuckets exclude the date filter group', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset: january } = await ctx.newAsset({
         ownerId: user.id,
@@ -153,7 +171,7 @@ describe(SearchRepository.name, () => {
       await addEmbedding(ctx.database, january.id);
       await addEmbedding(ctx.database, february.id);
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         embedding: matchingEmbedding,
         userIds: [user.id],
         maxDistance: 0.01,
@@ -169,7 +187,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('uses localDateTime for smart facet time buckets to match timeline buckets', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset } = await ctx.newAsset({
         ownerId: user.id,
@@ -178,7 +196,7 @@ describe(SearchRepository.name, () => {
       });
       await addEmbedding(ctx.database, asset.id);
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         embedding: matchingEmbedding,
         userIds: [user.id],
         maxDistance: 0,
@@ -188,7 +206,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('uses all embedded accessible assets when maxDistance is disabled', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
 
       for (let index = 0; index < 125; index++) {
@@ -197,7 +215,7 @@ describe(SearchRepository.name, () => {
         await addEmbedding(ctx.database, asset.id, index % 2 === 0 ? matchingEmbedding : farEmbedding);
       }
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         embedding: matchingEmbedding,
         userIds: [user.id],
         maxDistance: 0,
@@ -208,7 +226,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('treats rating null as an unrated filter and numeric rating as an inclusive minimum', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset: unrated } = await ctx.newAsset({ ownerId: user.id });
       const { asset: ratedThree } = await ctx.newAsset({ ownerId: user.id });
@@ -221,15 +239,15 @@ describe(SearchRepository.name, () => {
       await addEmbedding(ctx.database, ratedFive.id);
 
       await expect(
-        sut.getSmartSearchFacets({ embedding: matchingEmbedding, userIds: [user.id], maxDistance: 0, rating: null }),
+        facets.getSmartSearchFacets({ embedding: matchingEmbedding, userIds: [user.id], maxDistance: 0, rating: null }),
       ).resolves.toMatchObject({ total: 1 });
       await expect(
-        sut.getSmartSearchFacets({ embedding: matchingEmbedding, userIds: [user.id], maxDistance: 0, rating: 4 }),
+        facets.getSmartSearchFacets({ embedding: matchingEmbedding, userIds: [user.id], maxDistance: 0, rating: 4 }),
       ).resolves.toMatchObject({ total: 1, ratings: [3, 5] });
     });
 
     it('applies null country filters to total and dependent city facets', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset: withoutCountry } = await ctx.newAsset({ ownerId: user.id });
       const { asset: withCountry } = await ctx.newAsset({ ownerId: user.id });
@@ -238,7 +256,7 @@ describe(SearchRepository.name, () => {
       await addEmbedding(ctx.database, withoutCountry.id);
       await addEmbedding(ctx.database, withCountry.id);
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         embedding: matchingEmbedding,
         userIds: [user.id],
         maxDistance: 0,
@@ -250,7 +268,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('applies tagIds null as an untagged filter outside the tag facet group', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset: untagged } = await ctx.newAsset({ ownerId: user.id });
       const { asset: tagged } = await ctx.newAsset({ ownerId: user.id });
@@ -261,7 +279,7 @@ describe(SearchRepository.name, () => {
       const [travel] = await upsertTags(ctx.get(TagRepository), { userId: user.id, tags: ['Travel'] });
       await ctx.newTagAsset({ tagIds: [travel.id], assetIds: [tagged.id] });
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         embedding: matchingEmbedding,
         userIds: [user.id],
         maxDistance: 0,
@@ -274,7 +292,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('keeps country/city and make/model dependent facet semantics', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const fixtures = [
         { country: 'Germany', city: 'Berlin', make: 'Sony', model: 'A7' },
@@ -288,7 +306,7 @@ describe(SearchRepository.name, () => {
         await addEmbedding(ctx.database, asset.id);
       }
 
-      const locationResult = await sut.getSmartSearchFacets({
+      const locationResult = await facets.getSmartSearchFacets({
         embedding: matchingEmbedding,
         userIds: [user.id],
         maxDistance: 0,
@@ -296,7 +314,7 @@ describe(SearchRepository.name, () => {
         city: 'Berlin',
       });
 
-      const cameraResult = await sut.getSmartSearchFacets({
+      const cameraResult = await facets.getSmartSearchFacets({
         embedding: matchingEmbedding,
         userIds: [user.id],
         maxDistance: 0,
@@ -313,10 +331,10 @@ describe(SearchRepository.name, () => {
     });
 
     it('returns empty facets and total 0 when no candidates match', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         embedding: matchingEmbedding,
         userIds: [user.id],
         maxDistance: 0.01,
@@ -337,11 +355,13 @@ describe(SearchRepository.name, () => {
         hasFavorites: false,
         hasAssetsInAlbum: false,
         hasAssetsNotInAlbum: false,
+        aspectClasses: [],
+        hasUnidentifiedPeople: false,
       });
     });
 
     it('excludes hidden and deleted asset faces from global people facets', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset: visibleAsset } = await ctx.newAsset({ ownerId: user.id });
       const { asset: hiddenFaceAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -360,31 +380,43 @@ describe(SearchRepository.name, () => {
         name: 'Temporary',
         isHidden: true,
       });
-      await ctx.database.updateTable('person').set({ name: '' }).where('id', '=', hiddenUnnamedPerson.id).execute();
+      await ctx.database
+        .updateTable('person')
+        .set({ name: '' })
+        .where('personGroupId', '=', hiddenUnnamedPerson.personGroupId)
+        .execute();
 
-      await ctx.newAssetFace({ assetId: visibleAsset.id, personId: visiblePerson.id });
-      await ctx.newAssetFace({ assetId: hiddenFaceAsset.id, personId: hiddenFacePerson.id, isVisible: false });
+      await ctx.newAssetFace({ assetId: visibleAsset.id, personGroupId: visiblePerson.personGroupId });
+      await ctx.newAssetFace({
+        assetId: hiddenFaceAsset.id,
+        personGroupId: hiddenFacePerson.personGroupId,
+        isVisible: false,
+      });
       await ctx.newAssetFace({
         assetId: deletedFaceAsset.id,
-        personId: deletedFacePerson.id,
+        personGroupId: deletedFacePerson.personGroupId,
         deletedAt: new Date('2024-01-01T00:00:00.000Z'),
       });
-      await ctx.newAssetFace({ assetId: hiddenUnnamedAsset.id, personId: hiddenUnnamedPerson.id });
+      await ctx.newAssetFace({ assetId: hiddenUnnamedAsset.id, personGroupId: hiddenUnnamedPerson.personGroupId });
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         embedding: matchingEmbedding,
         userIds: [user.id],
         maxDistance: 0,
       });
 
       expect(result.people).toEqual([
-        { id: visiblePerson.id, name: 'Visible Ada', primaryProfile: { type: 'user-person', id: visiblePerson.id } },
+        {
+          id: visiblePerson.personGroupId,
+          name: 'Visible Ada',
+          primaryProfile: { type: 'user-person', id: visiblePerson.personGroupId },
+        },
       ]);
       expect(result.hasUnnamedPeople).toBe(false);
     });
 
     it('returns shared-space person ids when spaceId is set', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user: owner } = await ctx.newUser();
       const { user: member } = await ctx.newUser();
       const { asset } = await ctx.newAsset({ ownerId: owner.id });
@@ -396,7 +428,7 @@ describe(SearchRepository.name, () => {
       await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
 
       const { person } = await ctx.newPerson({ ownerId: owner.id, name: 'Personal Ada' });
-      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
       const sharedPerson = await ctx.database
         .insertInto('shared_space_person')
         .values({
@@ -412,7 +444,7 @@ describe(SearchRepository.name, () => {
         .values({ personId: sharedPerson.id, assetFaceId: assetFace.id })
         .execute();
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         embedding: matchingEmbedding,
         userIds: [member.id],
         maxDistance: 0.01,
@@ -429,7 +461,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('excludes hidden and deleted asset faces from shared-space people facets', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user: owner } = await ctx.newUser();
       const { user: member } = await ctx.newUser();
       const { space } = await ctx.newSharedSpace({ createdById: owner.id });
@@ -457,7 +489,7 @@ describe(SearchRepository.name, () => {
       await makeSharedPerson('Hidden Space Face', false);
       await makeSharedPerson('Deleted Space Face', true, new Date('2024-01-01T00:00:00.000Z'));
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         embedding: matchingEmbedding,
         userIds: [member.id],
         maxDistance: 0,
@@ -475,15 +507,19 @@ describe(SearchRepository.name, () => {
     });
 
     it('computes hasFavorites ignoring its own isFavorite filter (#910)', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset: favourite } = await ctx.newAsset({ ownerId: user.id, isFavorite: true });
       await addEmbedding(defaultDatabase, favourite.id);
       const { asset: plain } = await ctx.newAsset({ ownerId: user.id });
       await addEmbedding(defaultDatabase, plain.id);
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         userIds: [user.id],
+        // #763: hasFavorites is per-caller, so the caller has to be named. Without it the facet
+        // fail-safes to false (pinned by the sibling test below) rather than answering for whoever
+        // happens to head `userIds`.
+        callerId: user.id,
         embedding: matchingEmbedding,
         isFavorite: false,
       });
@@ -496,7 +532,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('honours the other active dimensions on the smart-search path (tag) (#910)', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset: favourite } = await ctx.newAsset({ ownerId: user.id, isFavorite: true });
       await addEmbedding(defaultDatabase, favourite.id);
@@ -508,7 +544,7 @@ describe(SearchRepository.name, () => {
 
       // The only favourite carries tag A, so filtering to tag B must report no favourites — the
       // smart-search mirror of the browse-path tag case above.
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         userIds: [user.id],
         embedding: matchingEmbedding,
         tagIds: [tagB.id],
@@ -518,7 +554,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('computes album membership ignoring its own isNotInAlbum filter (#910)', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset: filed } = await ctx.newAsset({ ownerId: user.id });
       await addEmbedding(defaultDatabase, filed.id);
@@ -527,7 +563,7 @@ describe(SearchRepository.name, () => {
       const { album } = await ctx.newAlbum({ ownerId: user.id });
       await ctx.newAlbumAsset({ albumId: album.id, assetId: filed.id });
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         userIds: [user.id],
         embedding: matchingEmbedding,
         isNotInAlbum: true,
@@ -538,7 +574,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('still applies isNotInAlbum to the non-album facets (#910)', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset: filed } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: filed.id, make: 'Canon' });
@@ -549,7 +585,7 @@ describe(SearchRepository.name, () => {
       const { album } = await ctx.newAlbum({ ownerId: user.id });
       await ctx.newAlbumAsset({ albumId: album.id, assetId: filed.id });
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         userIds: [user.id],
         embedding: matchingEmbedding,
         isNotInAlbum: true,
@@ -560,7 +596,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('still applies isInAlbum to the non-album facets (#910)', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset: filed } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: filed.id, make: 'Canon' });
@@ -571,7 +607,7 @@ describe(SearchRepository.name, () => {
       const { album } = await ctx.newAlbum({ ownerId: user.id });
       await ctx.newAlbumAsset({ albumId: album.id, assetId: filed.id });
 
-      const result = await sut.getSmartSearchFacets({
+      const result = await facets.getSmartSearchFacets({
         userIds: [user.id],
         embedding: matchingEmbedding,
         isInAlbum: true,
@@ -582,7 +618,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('reports no favourites and mixed album membership on the smart path (#910)', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset: filed } = await ctx.newAsset({ ownerId: user.id });
       await addEmbedding(defaultDatabase, filed.id);
@@ -591,7 +627,7 @@ describe(SearchRepository.name, () => {
       const { album } = await ctx.newAlbum({ ownerId: user.id });
       await ctx.newAlbumAsset({ albumId: album.id, assetId: filed.id });
 
-      const result = await sut.getSmartSearchFacets({ userIds: [user.id], embedding: matchingEmbedding });
+      const result = await facets.getSmartSearchFacets({ userIds: [user.id], embedding: matchingEmbedding });
 
       expect(result.total).toBe(2);
       expect(result.hasFavorites).toBe(false);
@@ -600,14 +636,14 @@ describe(SearchRepository.name, () => {
     });
 
     it('reports hasAssetsNotInAlbum false on the smart path when everything is filed (#910)', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset } = await ctx.newAsset({ ownerId: user.id });
       await addEmbedding(defaultDatabase, asset.id);
       const { album } = await ctx.newAlbum({ ownerId: user.id });
       await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
 
-      const result = await sut.getSmartSearchFacets({ userIds: [user.id], embedding: matchingEmbedding });
+      const result = await facets.getSmartSearchFacets({ userIds: [user.id], embedding: matchingEmbedding });
 
       expect(result.total).toBe(1);
       expect(result.hasAssetsInAlbum).toBe(true);
@@ -615,12 +651,12 @@ describe(SearchRepository.name, () => {
     });
 
     it('reports hasAssetsInAlbum false on the smart path when nothing is filed (#910)', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset } = await ctx.newAsset({ ownerId: user.id });
       await addEmbedding(defaultDatabase, asset.id);
 
-      const result = await sut.getSmartSearchFacets({ userIds: [user.id], embedding: matchingEmbedding });
+      const result = await facets.getSmartSearchFacets({ userIds: [user.id], embedding: matchingEmbedding });
 
       expect(result.total).toBe(1);
       expect(result.hasAssetsInAlbum).toBe(false);
@@ -628,23 +664,181 @@ describe(SearchRepository.name, () => {
     });
 
     it('reports hasFavorites true on the smart path when a favourite is present (#910)', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, facets } = setup();
       const { user } = await ctx.newUser();
       const { asset: favourite } = await ctx.newAsset({ ownerId: user.id, isFavorite: true });
       await addEmbedding(defaultDatabase, favourite.id);
       const { asset: plain } = await ctx.newAsset({ ownerId: user.id });
       await addEmbedding(defaultDatabase, plain.id);
 
-      const result = await sut.getSmartSearchFacets({ userIds: [user.id], embedding: matchingEmbedding });
+      // #763: `callerId` is what makes hasFavorites answerable — see the sibling test below, which
+      // pins that omitting it yields false rather than another user's favourite state.
+      const result = await facets.getSmartSearchFacets({
+        userIds: [user.id],
+        callerId: user.id,
+        embedding: matchingEmbedding,
+      });
 
       expect(result.total).toBe(2);
       expect(result.hasFavorites).toBe(true);
+    });
+
+    // #763: the same fixture as above, minus the caller. `hasFavorites` is a per-user question, so
+    // with no caller identity in the options there is no answer to give and the facet must stay
+    // false — the section is not offered rather than being answered for the wrong user.
+    //
+    // Seeding a real favourite is what makes this a pin rather than a tautology: the assertion can
+    // only pass because the caller is absent, not because the scope is empty. It also guards the
+    // reverse regression — resolving the caller from `userIds[0]` would report `true` here, which
+    // is another user's favourite state leaking into this viewer's facets.
+    it('reports hasFavorites false on the smart path when no caller identity is supplied (#763)', async () => {
+      const { ctx, facets } = setup();
+      const { user } = await ctx.newUser();
+      const { asset: favourite } = await ctx.newAsset({ ownerId: user.id });
+      await ctx.database.insertInto('asset_favorite').values({ userId: user.id, assetId: favourite.id }).execute();
+      await addEmbedding(defaultDatabase, favourite.id);
+
+      const result = await facets.getSmartSearchFacets({ userIds: [user.id], embedding: matchingEmbedding });
+
+      expect(result.total).toBe(1);
+      expect(result.hasFavorites).toBe(false);
+    });
+  });
+
+  // #763 slice 1 Task 3: isFavorite must resolve against the per-user asset_favorite overlay, not
+  // the owner's asset.isFavorite column. Only a direct asset_favorite insert marks the caller's favorite.
+  describe('isFavorite overlay (#763)', () => {
+    it('searchMetadata filters isFavorite from the callers overlay, not asset.isFavorite', async () => {
+      const { ctx, sut } = setup();
+      const { user } = await ctx.newUser();
+      const { asset: favorited } = await ctx.newAsset({ ownerId: user.id });
+      const { asset: notFavorited } = await ctx.newAsset({ ownerId: user.id });
+      await ctx.database.insertInto('asset_favorite').values({ userId: user.id, assetId: favorited.id }).execute();
+
+      const { items: favoriteItems } = await sut.searchMetadata(
+        { page: 1, size: 100 },
+        { userIds: [user.id], authUserId: user.id, isFavorite: true },
+      );
+      expect(favoriteItems.map((item) => item.id)).toEqual([favorited.id]);
+
+      const { items: nonFavoriteItems } = await sut.searchMetadata(
+        { page: 1, size: 100 },
+        { userIds: [user.id], authUserId: user.id, isFavorite: false },
+      );
+      expect(nonFavoriteItems.map((item) => item.id)).toEqual([notFavorited.id]);
+    });
+
+    it('getSmartSearchFacets scopes isFavorite totals to the callers overlay', async () => {
+      const { ctx, facets } = setup();
+      const { user } = await ctx.newUser();
+      const { asset: favorited } = await ctx.newAsset({ ownerId: user.id });
+      const { asset: notFavorited } = await ctx.newAsset({ ownerId: user.id });
+      await addEmbedding(ctx.database, favorited.id);
+      await addEmbedding(ctx.database, notFavorited.id);
+      await ctx.database.insertInto('asset_favorite').values({ userId: user.id, assetId: favorited.id }).execute();
+
+      const result = await facets.getSmartSearchFacets({
+        embedding: matchingEmbedding,
+        userIds: [user.id],
+        authUserId: user.id,
+        maxDistance: 0.01,
+        isFavorite: true,
+      });
+
+      expect(result.total).toBe(1);
+    });
+
+    it('getFilterSuggestions (buildFilteredAssetIds) scopes isFavorite to the callers overlay', async () => {
+      const { ctx, suggestions } = setup();
+      const { user } = await ctx.newUser();
+      const { asset: favorited } = await ctx.newAsset({ ownerId: user.id });
+      const { asset: notFavorited } = await ctx.newAsset({ ownerId: user.id });
+      await ctx.newExif({ assetId: favorited.id, country: 'Germany' });
+      await ctx.newExif({ assetId: notFavorited.id, country: 'France' });
+      await ctx.database.insertInto('asset_favorite').values({ userId: user.id, assetId: favorited.id }).execute();
+
+      const result = await suggestions.getFilterSuggestions([user.id], { isFavorite: true });
+
+      expect(result.countries).toEqual(['Germany']);
+    });
+  });
+
+  // #763 slice 1b Task 2 — mapAsset now reads `isFavoriteForUser` exclusively (slice 1b Task 1),
+  // so every row-returning search path must project the per-user asset_favorite overlay keyed to
+  // the CALLER (authUserId) — never to userIds[0] or the asset owner (slice 1 proved that wrong
+  // for the space-browse path, where userIds can be undefined entirely).
+  describe('isFavoriteForUser projection (#763 slice 1b)', () => {
+    it('searchMetadata projects isFavoriteForUser from authUserId, not from userIds[0] or the owner', async () => {
+      const { ctx, sut } = setup();
+      const { user: owner } = await ctx.newUser();
+      const { user: viewer } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ ownerId: owner.id });
+      await ctx.database.insertInto('asset_favorite').values({ userId: viewer.id, assetId: asset.id }).execute();
+
+      const { items: asOwner } = await sut.searchMetadata(
+        { page: 1, size: 100 },
+        { userIds: [owner.id], authUserId: owner.id },
+      );
+      expect(asOwner.find((item) => item.id === asset.id)?.isFavoriteForUser).toBe(false);
+
+      const { items: asViewer } = await sut.searchMetadata(
+        { page: 1, size: 100 },
+        { userIds: [owner.id], authUserId: viewer.id },
+      );
+      expect(asViewer.find((item) => item.id === asset.id)?.isFavoriteForUser).toBe(true);
+    });
+
+    it('searchRandom projects isFavoriteForUser for the requesting user', async () => {
+      const { ctx, sut } = setup();
+      const { user: owner } = await ctx.newUser();
+      const { user: viewer } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ ownerId: owner.id });
+      await ctx.database.insertInto('asset_favorite').values({ userId: viewer.id, assetId: asset.id }).execute();
+
+      const asViewer = await sut.searchRandom(100, { userIds: [owner.id], authUserId: viewer.id });
+      expect(asViewer.find((item) => item.id === asset.id)?.isFavoriteForUser).toBe(true);
+
+      const asOwner = await sut.searchRandom(100, { userIds: [owner.id], authUserId: owner.id });
+      expect(asOwner.find((item) => item.id === asset.id)?.isFavoriteForUser).toBe(false);
+    });
+
+    it('searchLargeAssets projects isFavoriteForUser for the requesting user', async () => {
+      const { ctx, sut } = setup();
+      const { user: owner } = await ctx.newUser();
+      const { user: viewer } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ ownerId: owner.id });
+      await ctx.newExif({ assetId: asset.id, fileSizeInByte: 5000 });
+      await ctx.database.insertInto('asset_favorite').values({ userId: viewer.id, assetId: asset.id }).execute();
+
+      const asViewer = await sut.searchLargeAssets(100, { userIds: [owner.id], authUserId: viewer.id });
+      expect(asViewer.find((item) => item.id === asset.id)?.isFavoriteForUser).toBe(true);
+
+      const asOwner = await sut.searchLargeAssets(100, { userIds: [owner.id], authUserId: owner.id });
+      expect(asOwner.find((item) => item.id === asset.id)?.isFavoriteForUser).toBe(false);
+    });
+
+    it('getAssetsByCity projects isFavoriteForUser for the requesting user', async () => {
+      const { ctx, sut } = setup();
+      const { user: owner } = await ctx.newUser();
+      const { user: viewer } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ ownerId: owner.id, type: AssetType.Image });
+      await ctx.newExif({ assetId: asset.id, city: 'Berlin' });
+      await ctx.database.insertInto('asset_favorite').values({ userId: viewer.id, assetId: asset.id }).execute();
+
+      const asViewer = await sut.getAssetsByCity([owner.id], undefined, viewer.id);
+      expect(asViewer.find((item) => item.id === asset.id)?.isFavoriteForUser).toBe(true);
+
+      const asOwner = await sut.getAssetsByCity([owner.id], undefined, owner.id);
+      expect(asOwner.find((item) => item.id === asset.id)?.isFavoriteForUser).toBe(false);
+
+      const withoutAuthUserId = await sut.getAssetsByCity([owner.id]);
+      expect(withoutAuthUserId.find((item) => item.id === asset.id)?.isFavoriteForUser).toBeUndefined();
     });
   });
 
   describe('getFilterSuggestions', () => {
     it('returns album facets for a viewer who owns none of the shared album assets', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user: owner } = await ctx.newUser();
       const { user: viewer } = await ctx.newUser();
 
@@ -655,14 +849,14 @@ describe(SearchRepository.name, () => {
       await ctx.newTagAsset({ tagIds: [travel.id], assetIds: [asset.id] });
 
       const { person } = await ctx.newPerson({ ownerId: owner.id, name: 'Ada' });
-      await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
       const { album } = await ctx.newAlbum({ ownerId: owner.id }, [asset.id]);
       await ctx.newAlbumUser({ albumId: album.id, userId: viewer.id, role: AlbumUserRole.Viewer });
 
       // A viewer owns none of the album's assets and is in no shared space, so the
       // service calls the repository with the viewer's own id and no timelineSpaceIds.
-      const result = await sut.getFilterSuggestions([viewer.id], { albumId: album.id });
+      const result = await suggestions.getFilterSuggestions([viewer.id], { albumId: album.id });
 
       expect(result.countries).toContain('Germany');
       expect(result.cameraMakes).toContain('Sony');
@@ -671,7 +865,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('follows the not-locked default: includes archived values, excludes locked-only values (LOW #7)', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: timelineAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -683,7 +877,7 @@ describe(SearchRepository.name, () => {
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       await ctx.newExif({ assetId: lockedAsset.id, country: 'Spain', make: 'LockedMake' });
 
-      const result = await sut.getFilterSuggestions([user.id], { visibility: 'not-locked' });
+      const result = await suggestions.getFilterSuggestions([user.id], { visibility: 'not-locked' });
 
       expect(result.countries).toEqual(['Germany', 'Norway']);
       expect(result.cameraMakes).toEqual(['ArchivedMake', 'Sony']);
@@ -692,23 +886,23 @@ describe(SearchRepository.name, () => {
     });
 
     it('lets an elevated caller (visibility undefined) see locked-only values too (LOW #7)', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       await ctx.newExif({ assetId: lockedAsset.id, country: 'Spain', make: 'LockedMake' });
 
-      const result = await sut.getFilterSuggestions([user.id], {});
+      const result = await suggestions.getFilterSuggestions([user.id], {});
 
       expect(result.countries).toContain('Spain');
       expect(result.cameraMakes).toContain('LockedMake');
     });
 
     it('returns empty suggestions with no error when there are no matching assets (LOW #7)', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
-      const result = await sut.getFilterSuggestions([user.id], { visibility: 'not-locked' });
+      const result = await suggestions.getFilterSuggestions([user.id], { visibility: 'not-locked' });
 
       expect(result).toEqual({
         countries: [],
@@ -719,13 +913,16 @@ describe(SearchRepository.name, () => {
         mediaTypes: [],
         hasUnnamedPeople: false,
         hasFavorites: false,
+        hasSharedFavorites: false,
         hasAssetsInAlbum: false,
         hasAssetsNotInAlbum: false,
+        aspectClasses: [],
+        hasUnidentifiedPeople: false,
       });
     });
 
     it('reports every #910 facet false under forceEmptyResult', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       // The favourite is filed (makes hasAssetsInAlbum load-bearing) and a separate plain asset
       // is left unfiled (makes hasAssetsNotInAlbum load-bearing too) — without forceEmptyResult
@@ -735,7 +932,7 @@ describe(SearchRepository.name, () => {
       await ctx.newAlbumAsset({ albumId: album.id, assetId: favourite.id });
       await ctx.newAsset({ ownerId: user.id });
 
-      const result = await sut.getFilterSuggestions([user.id], { forceEmptyResult: true });
+      const result = await suggestions.getFilterSuggestions([user.id], { forceEmptyResult: true });
 
       expect(result.hasFavorites).toBe(false);
       expect(result.hasAssetsInAlbum).toBe(false);
@@ -744,39 +941,39 @@ describe(SearchRepository.name, () => {
 
     describe('hasFavorites (#910)', () => {
       it('is false when the scope has no favourite', async () => {
-        const { ctx, sut } = setup();
+        const { ctx, suggestions } = setup();
         const { user } = await ctx.newUser();
         await ctx.newAsset({ ownerId: user.id });
 
-        const result = await sut.getFilterSuggestions([user.id], {});
+        const result = await suggestions.getFilterSuggestions([user.id], {});
 
         expect(result.hasFavorites).toBe(false);
       });
 
       it('is true when the scope has a favourite', async () => {
-        const { ctx, sut } = setup();
+        const { ctx, suggestions } = setup();
         const { user } = await ctx.newUser();
         await ctx.newAsset({ ownerId: user.id, isFavorite: true });
 
-        const result = await sut.getFilterSuggestions([user.id], {});
+        const result = await suggestions.getFilterSuggestions([user.id], {});
 
         expect(result.hasFavorites).toBe(true);
       });
 
       it('ignores its own isFavorite filter', async () => {
-        const { ctx, sut } = setup();
+        const { ctx, suggestions } = setup();
         const { user } = await ctx.newUser();
         await ctx.newAsset({ ownerId: user.id, isFavorite: true });
         await ctx.newAsset({ ownerId: user.id });
 
         // Filtering to non-favourites must not make the facet claim there are none.
-        const result = await sut.getFilterSuggestions([user.id], { isFavorite: false });
+        const result = await suggestions.getFilterSuggestions([user.id], { isFavorite: false });
 
         expect(result.hasFavorites).toBe(true);
       });
 
       it('honours the other active dimensions', async () => {
-        const { ctx, sut } = setup();
+        const { ctx, suggestions } = setup();
         const { user } = await ctx.newUser();
         const { asset: favourite } = await ctx.newAsset({ ownerId: user.id, isFavorite: true });
         await ctx.newExif({ assetId: favourite.id, make: 'Canon' });
@@ -784,13 +981,13 @@ describe(SearchRepository.name, () => {
         await ctx.newExif({ assetId: plain.id, make: 'Nikon' });
 
         // The only favourite is a Canon, so a Nikon filter must report no favourites.
-        const result = await sut.getFilterSuggestions([user.id], { make: 'Nikon' });
+        const result = await suggestions.getFilterSuggestions([user.id], { make: 'Nikon' });
 
         expect(result.hasFavorites).toBe(false);
       });
 
       it('honours the other active dimensions (tag)', async () => {
-        const { ctx, sut } = setup();
+        const { ctx, suggestions } = setup();
         const { user } = await ctx.newUser();
         const { asset: favourite } = await ctx.newAsset({ ownerId: user.id, isFavorite: true });
         const { asset: plain } = await ctx.newAsset({ ownerId: user.id });
@@ -801,16 +998,45 @@ describe(SearchRepository.name, () => {
         // The only favourite carries tag A, so filtering to tag B must report no favourites. Tags go
         // through a `tag_asset` EXISTS subquery rather than the `asset_exif` join the make case above
         // exercises, so this covers a different code path.
-        const result = await sut.getFilterSuggestions([user.id], { tagIds: [tagB.id] });
+        const result = await suggestions.getFilterSuggestions([user.id], { tagIds: [tagB.id] });
 
         expect(result.hasFavorites).toBe(false);
       });
 
-      it('sees a shared-space favourite only with timelineSpaceIds (#910)', async () => {
-        const { ctx, sut } = setup();
+      // #763: the probe accepts a SEPARATE, wider space scope so the Favourites section is still
+      // offered for a favourite whose space the caller hid from their timeline. `timelineSpaceIds`
+      // stays narrow here — that is the point: the two lists must be honoured independently, and a
+      // single-scope implementation cannot pass both this and the test below it.
+      it('reports hasFavorites from favoriteSpaceIds even when the space is outside timelineSpaceIds (#763)', async () => {
+        const { ctx, suggestions } = setup();
         const { user: owner } = await ctx.newUser();
         const { user: member } = await ctx.newUser();
-        const { asset } = await ctx.newAsset({ ownerId: owner.id, isFavorite: true });
+        const { asset } = await ctx.newAsset({ ownerId: owner.id });
+        await ctx.database.insertInto('asset_favorite').values({ userId: member.id, assetId: asset.id }).execute();
+
+        const { space } = await ctx.newSharedSpace({ createdById: owner.id });
+        await ctx.newSharedSpaceMember({ spaceId: space.id, userId: owner.id, role: 'owner' });
+        await ctx.newSharedSpaceMember({ spaceId: space.id, userId: member.id, role: 'viewer' });
+        await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
+
+        // The space is hidden from the member's timeline, so it is absent from timelineSpaceIds...
+        const hidden = await suggestions.getFilterSuggestions([member.id], {});
+        expect(hidden.hasFavorites).toBe(false);
+
+        // ...but the favourites probe runs over the memberships instead, and still finds it.
+        const widened = await suggestions.getFilterSuggestions([member.id], { favoriteSpaceIds: [space.id] });
+        expect(widened.hasFavorites).toBe(true);
+      });
+
+      it('sees a shared-space favourite only with timelineSpaceIds (#910)', async () => {
+        const { ctx, suggestions } = setup();
+        const { user: owner } = await ctx.newUser();
+        const { user: member } = await ctx.newUser();
+        const { asset } = await ctx.newAsset({ ownerId: owner.id });
+        // #763: favourites are per (user, asset), so the MEMBER — the caller in both assertions
+        // below — has to be the one who favourited it. Keying this to the owner instead would make
+        // the test assert that one member's favourite shows up in another's facets.
+        await ctx.database.insertInto('asset_favorite').values({ userId: member.id, assetId: asset.id }).execute();
         // A distinctive make so the second assertion can identify THIS asset specifically —
         // a `toBe(true)` non-emptiness check alone would also pass for an over-broad scope
         // that leaked in unrelated assets.
@@ -822,13 +1048,13 @@ describe(SearchRepository.name, () => {
         await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
 
         // The member owns nothing. Without the space in scope the favourite is invisible to them...
-        const ownScope = await sut.getFilterSuggestions([member.id], {});
+        const ownScope = await suggestions.getFilterSuggestions([member.id], {});
         expect(ownScope.hasFavorites).toBe(false);
 
         // ...and with it, it is. The two scopes disagree, which is exactly what §4.6 documents:
         // the photos page drops withSharedSpaces when isFavorite is set, so `current` is narrower
         // than `baseline`. Subset, so it can only grey — never wrongly hide.
-        const spaceScope = await sut.getFilterSuggestions([member.id], { timelineSpaceIds: [space.id] });
+        const spaceScope = await suggestions.getFilterSuggestions([member.id], { timelineSpaceIds: [space.id] });
         expect(spaceScope.hasFavorites).toBe(true);
         // Pins the space asset specifically, not merely "scope became non-empty": an over-broad
         // scope (e.g. the timelineSpaceIds arm silently falling through to unfiltered) would leak
@@ -839,45 +1065,45 @@ describe(SearchRepository.name, () => {
 
     describe('album membership (#910)', () => {
       it('reports not-in-album only when the scope has no albums', async () => {
-        const { ctx, sut } = setup();
+        const { ctx, suggestions } = setup();
         const { user } = await ctx.newUser();
         await ctx.newAsset({ ownerId: user.id });
 
-        const result = await sut.getFilterSuggestions([user.id], {});
+        const result = await suggestions.getFilterSuggestions([user.id], {});
 
         expect(result.hasAssetsInAlbum).toBe(false);
         expect(result.hasAssetsNotInAlbum).toBe(true);
       });
 
       it('reports in-album only when every asset is filed', async () => {
-        const { ctx, sut } = setup();
+        const { ctx, suggestions } = setup();
         const { user } = await ctx.newUser();
         const { asset } = await ctx.newAsset({ ownerId: user.id });
         const { album } = await ctx.newAlbum({ ownerId: user.id });
         await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
 
-        const result = await sut.getFilterSuggestions([user.id], {});
+        const result = await suggestions.getFilterSuggestions([user.id], {});
 
         expect(result.hasAssetsInAlbum).toBe(true);
         expect(result.hasAssetsNotInAlbum).toBe(false);
       });
 
       it('reports both when the scope is mixed', async () => {
-        const { ctx, sut } = setup();
+        const { ctx, suggestions } = setup();
         const { user } = await ctx.newUser();
         const { asset: filed } = await ctx.newAsset({ ownerId: user.id });
         await ctx.newAsset({ ownerId: user.id });
         const { album } = await ctx.newAlbum({ ownerId: user.id });
         await ctx.newAlbumAsset({ albumId: album.id, assetId: filed.id });
 
-        const result = await sut.getFilterSuggestions([user.id], {});
+        const result = await suggestions.getFilterSuggestions([user.id], {});
 
         expect(result.hasAssetsInAlbum).toBe(true);
         expect(result.hasAssetsNotInAlbum).toBe(true);
       });
 
       it('ignores its own isNotInAlbum filter', async () => {
-        const { ctx, sut } = setup();
+        const { ctx, suggestions } = setup();
         const { user } = await ctx.newUser();
         const { asset: filed } = await ctx.newAsset({ ownerId: user.id });
         await ctx.newAsset({ ownerId: user.id });
@@ -885,28 +1111,28 @@ describe(SearchRepository.name, () => {
         await ctx.newAlbumAsset({ albumId: album.id, assetId: filed.id });
 
         // Filtering to un-filed assets must not erase the evidence that filed ones exist.
-        const result = await sut.getFilterSuggestions([user.id], { isNotInAlbum: true });
+        const result = await suggestions.getFilterSuggestions([user.id], { isNotInAlbum: true });
 
         expect(result.hasAssetsInAlbum).toBe(true);
         expect(result.hasAssetsNotInAlbum).toBe(true);
       });
 
       it('reports every asset filed when scoped to one album', async () => {
-        const { ctx, sut } = setup();
+        const { ctx, suggestions } = setup();
         const { user } = await ctx.newUser();
         const { asset } = await ctx.newAsset({ ownerId: user.id });
         await ctx.newAsset({ ownerId: user.id });
         const { album } = await ctx.newAlbum({ ownerId: user.id });
         await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
 
-        const result = await sut.getFilterSuggestions([user.id], { albumId: album.id });
+        const result = await suggestions.getFilterSuggestions([user.id], { albumId: album.id });
 
         expect(result.hasAssetsInAlbum).toBe(true);
         expect(result.hasAssetsNotInAlbum).toBe(false);
       });
 
       it('honours the other active dimensions', async () => {
-        const { ctx, sut } = setup();
+        const { ctx, suggestions } = setup();
         const { user } = await ctx.newUser();
         const { asset: filed } = await ctx.newAsset({ ownerId: user.id });
         await ctx.newExif({ assetId: filed.id, make: 'Canon' });
@@ -915,7 +1141,7 @@ describe(SearchRepository.name, () => {
         const { album } = await ctx.newAlbum({ ownerId: user.id });
         await ctx.newAlbumAsset({ albumId: album.id, assetId: filed.id });
 
-        const result = await sut.getFilterSuggestions([user.id], { make: 'Nikon' });
+        const result = await suggestions.getFilterSuggestions([user.id], { make: 'Nikon' });
 
         expect(result.hasAssetsInAlbum).toBe(false);
         expect(result.hasAssetsNotInAlbum).toBe(true);
@@ -925,7 +1151,7 @@ describe(SearchRepository.name, () => {
 
   describe('getCameraMakes (LOW #7)', () => {
     it('includes archived-only values under not-locked, excludes locked-only values', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: timelineAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -937,7 +1163,7 @@ describe(SearchRepository.name, () => {
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       await ctx.newExif({ assetId: lockedAsset.id, make: 'LockedMake' });
 
-      const makes = await sut.getCameraMakes([user.id], { visibility: 'not-locked' });
+      const makes = await suggestions.getCameraMakes([user.id], { visibility: 'not-locked' });
 
       expect(makes).toEqual(['ArchivedMake', 'Sony']);
     });
@@ -945,43 +1171,43 @@ describe(SearchRepository.name, () => {
 
   describe('getCameraModels (#858)', () => {
     it('narrows models by an active tag filter', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       const { r5 } = await newCanonPair(ctx, user.id);
       const [nature] = await upsertTags(ctx.get(TagRepository), { userId: user.id, tags: ['nature'] });
       await ctx.newTagAsset({ tagIds: [nature.id], assetIds: [r5.id] });
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon', tagIds: [nature.id] });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon', tagIds: [nature.id] });
 
       expect(models).toEqual(['Canon EOS R5']);
     });
 
     it('narrows models by an active person filter', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       const { r5 } = await newCanonPair(ctx, user.id);
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Ada' });
-      await ctx.newAssetFace({ assetId: r5.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: r5.id, personGroupId: person.personGroupId });
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon', personIds: [person.id] });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon', personIds: [person.personGroupId] });
 
       expect(models).toEqual(['Canon EOS R5']);
     });
 
     it('narrows models by rating, treating rating as a minimum', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       const { r5, sevenD } = await newCanonPair(ctx, user.id);
       await ctx.newExif({ assetId: r5.id, rating: 5 });
       await ctx.newExif({ assetId: sevenD.id, rating: 3 });
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon', rating: 4 });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon', rating: 4 });
 
       expect(models).toEqual(['Canon EOS R5']);
     });
 
     it('narrows models by media type', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: r5 } = await ctx.newAsset({ ownerId: user.id });
@@ -990,40 +1216,43 @@ describe(SearchRepository.name, () => {
       const { asset: sevenD } = await ctx.newAsset({ ownerId: user.id, type: AssetType.Video });
       await ctx.newExif({ assetId: sevenD.id, make: 'Canon', model: 'Canon EOS 7D' });
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon', mediaType: AssetType.Image });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon', mediaType: AssetType.Image });
 
       expect(models).toEqual(['Canon EOS R5']);
     });
 
     it('narrows models by the favourite filter', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
-      const { asset: r5 } = await ctx.newAsset({ ownerId: user.id, isFavorite: true });
+      const { asset: r5 } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: r5.id, make: 'Canon', model: 'Canon EOS R5' });
 
       const { asset: sevenD } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: sevenD.id, make: 'Canon', model: 'Canon EOS 7D' });
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon', isFavorite: true });
+      // #763: the narrowing predicate resolves the per-user overlay for userIds[0], so favorite it as `user`.
+      await ctx.database.insertInto('asset_favorite').values({ userId: user.id, assetId: r5.id }).execute();
+
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon', isFavorite: true });
 
       expect(models).toEqual(['Canon EOS R5']);
     });
 
     it('narrows models by an active location filter', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       const { r5, sevenD } = await newCanonPair(ctx, user.id);
       await ctx.newExif({ assetId: r5.id, country: 'Germany' });
       await ctx.newExif({ assetId: sevenD.id, country: 'France' });
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon', country: 'Germany' });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon', country: 'Germany' });
 
       expect(models).toEqual(['Canon EOS R5']);
     });
 
     it('narrows models by the active date range', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: r5 } = await ctx.newAsset({
@@ -1040,7 +1269,7 @@ describe(SearchRepository.name, () => {
       });
       await ctx.newExif({ assetId: sevenD.id, make: 'Canon', model: 'Canon EOS 7D' });
 
-      const models = await sut.getCameraModels([user.id], {
+      const models = await suggestions.getCameraModels([user.id], {
         make: 'Canon',
         takenAfter: new Date('2024-01-01T00:00:00.000Z'),
       });
@@ -1049,68 +1278,68 @@ describe(SearchRepository.name, () => {
     });
 
     it('narrows models by the not-in-album filter', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       const { sevenD } = await newCanonPair(ctx, user.id);
       await ctx.newAlbum({ ownerId: user.id }, [sevenD.id]);
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon', isNotInAlbum: true });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon', isNotInAlbum: true });
 
       expect(models).toEqual(['Canon EOS R5']);
     });
 
     it('still narrows by the parent make', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       await newCanonPair(ctx, user.id);
 
       const { asset: nikon } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: nikon.id, make: 'Nikon', model: 'Nikon Z8' });
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon' });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon' });
 
       expect(models).toEqual(['Canon EOS 7D', 'Canon EOS R5']);
     });
 
     it('still narrows by lens model', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       const { r5, sevenD } = await newCanonPair(ctx, user.id);
       await ctx.newExif({ assetId: r5.id, lensModel: 'RF 24-70' });
       await ctx.newExif({ assetId: sevenD.id, lensModel: 'EF 50' });
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon', lensModel: 'RF 24-70' });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon', lensModel: 'RF 24-70' });
 
       expect(models).toEqual(['Canon EOS R5']);
     });
 
     it('does not self-narrow when a model is already selected', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       await newCanonPair(ctx, user.id);
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon', model: 'Canon EOS R5' });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon', model: 'Canon EOS R5' });
 
       expect(models).toEqual(['Canon EOS 7D', 'Canon EOS R5']);
     });
 
     it('returns nothing when forceEmptyResult is set', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       await newCanonPair(ctx, user.id);
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon', forceEmptyResult: true });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon', forceEmptyResult: true });
 
       expect(models).toEqual([]);
     });
 
     it('narrows models by an active face-identity filter', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       const { r5 } = await newCanonPair(ctx, user.id);
 
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Ada' });
-      const { assetFace } = await ctx.newAssetFace({ assetId: r5.id, personId: person.id });
+      const { assetFace } = await ctx.newAssetFace({ assetId: r5.id, personGroupId: person.personGroupId });
       const identity = await ctx.database
         .insertInto('face_identity')
         .values({ type: 'person' })
@@ -1121,13 +1350,13 @@ describe(SearchRepository.name, () => {
         .values({ identityId: identity.id, assetFaceId: assetFace.id, source: 'backfill' })
         .execute();
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon', identityIds: [identity.id] });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon', identityIds: [identity.id] });
 
       expect(models).toEqual(['Canon EOS R5']);
     });
 
     it('includes archived-only models under not-locked and excludes locked-only models', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: r5 } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Archive });
@@ -1139,26 +1368,26 @@ describe(SearchRepository.name, () => {
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       await ctx.newExif({ assetId: lockedAsset.id, make: 'Canon', model: 'Canon EOS 90D' });
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon', visibility: 'not-locked' });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon', visibility: 'not-locked' });
 
       expect(models).toEqual(['Canon EOS 7D', 'Canon EOS R5']);
       expect(models).not.toContain('Canon EOS 90D');
     });
 
     it('lets an elevated caller (visibility undefined) see locked-only models', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       await ctx.newExif({ assetId: lockedAsset.id, make: 'Canon', model: 'Canon EOS 90D' });
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon' });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon' });
 
       expect(models).toContain('Canon EOS 90D');
     });
 
     it("never returns another user's models", async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       const { user: otherUser } = await ctx.newUser();
       await newCanonPair(ctx, user.id);
@@ -1166,42 +1395,42 @@ describe(SearchRepository.name, () => {
       const { asset: otherAsset } = await ctx.newAsset({ ownerId: otherUser.id });
       await ctx.newExif({ assetId: otherAsset.id, make: 'Canon', model: 'Canon EOS 90D' });
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon' });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon' });
 
       expect(models).not.toContain('Canon EOS 90D');
     });
 
     it('excludes trashed assets', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       const { sevenD } = await newCanonPair(ctx, user.id);
       await ctx.softDeleteAsset(sevenD.id);
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon' });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon' });
 
       expect(models).toEqual(['Canon EOS R5']);
     });
 
     it('returns distinct values sorted ascending', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       await newCanonPair(ctx, user.id);
 
       const { asset: r5b } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: r5b.id, make: 'Canon', model: 'Canon EOS R5' });
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon' });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon' });
 
       expect(models).toEqual(['Canon EOS 7D', 'Canon EOS R5']);
     });
 
     it('returns an empty list when the filter set matches nothing, without throwing', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
       await newCanonPair(ctx, user.id);
       const [unused] = await upsertTags(ctx.get(TagRepository), { userId: user.id, tags: ['unused'] });
 
-      const models = await sut.getCameraModels([user.id], { make: 'Canon', tagIds: [unused.id] });
+      const models = await suggestions.getCameraModels([user.id], { make: 'Canon', tagIds: [unused.id] });
 
       expect(models).toEqual([]);
     });
@@ -1209,7 +1438,7 @@ describe(SearchRepository.name, () => {
 
   describe('getCameraMakes (#858)', () => {
     it('narrows makes by an active tag filter', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: canonAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1221,28 +1450,31 @@ describe(SearchRepository.name, () => {
       const [nature] = await upsertTags(ctx.get(TagRepository), { userId: user.id, tags: ['nature'] });
       await ctx.newTagAsset({ tagIds: [nature.id], assetIds: [canonAsset.id] });
 
-      const makes = await sut.getCameraMakes([user.id], { tagIds: [nature.id] });
+      const makes = await suggestions.getCameraMakes([user.id], { tagIds: [nature.id] });
 
       expect(makes).toEqual(['Canon']);
     });
 
     it('narrows makes by rating and the favourite filter', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
-      const { asset: canonAsset } = await ctx.newAsset({ ownerId: user.id, isFavorite: true });
+      const { asset: canonAsset } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: canonAsset.id, make: 'Canon', rating: 5 });
 
       const { asset: nikonAsset } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: nikonAsset.id, make: 'Nikon', rating: 2 });
 
-      const makes = await sut.getCameraMakes([user.id], { rating: 4, isFavorite: true });
+      // #763: the narrowing predicate resolves the per-user overlay for userIds[0], so favorite it as `user`.
+      await ctx.database.insertInto('asset_favorite').values({ userId: user.id, assetId: canonAsset.id }).execute();
+
+      const makes = await suggestions.getCameraMakes([user.id], { rating: 4, isFavorite: true });
 
       expect(makes).toEqual(['Canon']);
     });
 
     it('does not self-narrow when a make is already selected', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: canonAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1251,13 +1483,13 @@ describe(SearchRepository.name, () => {
       const { asset: nikonAsset } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: nikonAsset.id, make: 'Nikon' });
 
-      const makes = await sut.getCameraMakes([user.id], { make: 'Canon' });
+      const makes = await suggestions.getCameraMakes([user.id], { make: 'Canon' });
 
       expect(makes).toEqual(['Canon', 'Nikon']);
     });
 
     it('still narrows by the sibling model', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: canonAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1266,25 +1498,25 @@ describe(SearchRepository.name, () => {
       const { asset: nikonAsset } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: nikonAsset.id, make: 'Nikon', model: 'Nikon Z8' });
 
-      const makes = await sut.getCameraMakes([user.id], { model: 'Nikon Z8' });
+      const makes = await suggestions.getCameraMakes([user.id], { model: 'Nikon Z8' });
 
       expect(makes).toEqual(['Nikon']);
     });
 
     it('returns nothing when forceEmptyResult is set', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: canonAsset } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: canonAsset.id, make: 'Canon' });
 
-      const makes = await sut.getCameraMakes([user.id], { forceEmptyResult: true });
+      const makes = await suggestions.getCameraMakes([user.id], { forceEmptyResult: true });
 
       expect(makes).toEqual([]);
     });
 
     it('keeps the not-locked visibility semantics', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: timelineAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1296,14 +1528,14 @@ describe(SearchRepository.name, () => {
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       await ctx.newExif({ assetId: lockedAsset.id, make: 'LockedMake' });
 
-      const makes = await sut.getCameraMakes([user.id], { visibility: 'not-locked' });
+      const makes = await suggestions.getCameraMakes([user.id], { visibility: 'not-locked' });
 
       expect(makes).toEqual(['ArchivedMake', 'Sony']);
       expect(makes).not.toContain('LockedMake');
     });
 
     it('returns distinct makes when several assets share a make', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: asset1 } = await ctx.newAsset({ ownerId: user.id });
@@ -1315,7 +1547,7 @@ describe(SearchRepository.name, () => {
       const { asset: asset3 } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: asset3.id, make: 'Canon' });
 
-      const makes = await sut.getCameraMakes([user.id], {});
+      const makes = await suggestions.getCameraMakes([user.id], {});
 
       expect(makes).toEqual(['Canon']);
     });
@@ -1323,7 +1555,7 @@ describe(SearchRepository.name, () => {
 
   describe('getCountries (#858)', () => {
     it('narrows countries by an active tag filter', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: germanyAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1335,13 +1567,13 @@ describe(SearchRepository.name, () => {
       const [nature] = await upsertTags(ctx.get(TagRepository), { userId: user.id, tags: ['nature'] });
       await ctx.newTagAsset({ tagIds: [nature.id], assetIds: [germanyAsset.id] });
 
-      const countries = await sut.getCountries([user.id], { tagIds: [nature.id] });
+      const countries = await suggestions.getCountries([user.id], { tagIds: [nature.id] });
 
       expect(countries).toEqual(['Germany']);
     });
 
     it('does not self-narrow when a country is already selected', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: germanyAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1350,13 +1582,13 @@ describe(SearchRepository.name, () => {
       const { asset: franceAsset } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: franceAsset.id, country: 'France' });
 
-      const countries = await sut.getCountries([user.id], { country: 'Germany' });
+      const countries = await suggestions.getCountries([user.id], { country: 'Germany' });
 
       expect(countries).toEqual(['France', 'Germany']);
     });
 
     it('does not self-narrow when a city is already selected', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: berlinAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1365,13 +1597,13 @@ describe(SearchRepository.name, () => {
       const { asset: parisAsset } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: parisAsset.id, country: 'France', city: 'Paris' });
 
-      const countries = await sut.getCountries([user.id], { city: 'Berlin' });
+      const countries = await suggestions.getCountries([user.id], { city: 'Berlin' });
 
       expect(countries).toEqual(['France', 'Germany']);
     });
 
     it('keeps the not-locked visibility semantics', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: timelineAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1383,7 +1615,7 @@ describe(SearchRepository.name, () => {
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       await ctx.newExif({ assetId: lockedAsset.id, country: 'Spain' });
 
-      const countries = await sut.getCountries([user.id], { visibility: 'not-locked' });
+      const countries = await suggestions.getCountries([user.id], { visibility: 'not-locked' });
 
       expect(countries).toEqual(['Austria', 'Germany']);
       expect(countries).not.toContain('Spain');
@@ -1392,7 +1624,7 @@ describe(SearchRepository.name, () => {
 
   describe('getStates (#858)', () => {
     it('narrows states by an active tag filter', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: berlinAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1404,13 +1636,13 @@ describe(SearchRepository.name, () => {
       const [nature] = await upsertTags(ctx.get(TagRepository), { userId: user.id, tags: ['nature'] });
       await ctx.newTagAsset({ tagIds: [nature.id], assetIds: [berlinAsset.id] });
 
-      const states = await sut.getStates([user.id], { tagIds: [nature.id] });
+      const states = await suggestions.getStates([user.id], { tagIds: [nature.id] });
 
       expect(states).toEqual(['Berlin']);
     });
 
     it('still narrows by the parent country', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: berlinAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1419,13 +1651,13 @@ describe(SearchRepository.name, () => {
       const { asset: idfAsset } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: idfAsset.id, country: 'France', state: 'Ile-de-France' });
 
-      const states = await sut.getStates([user.id], { country: 'Germany' });
+      const states = await suggestions.getStates([user.id], { country: 'Germany' });
 
       expect(states).toEqual(['Berlin']);
     });
 
     it('does not self-narrow when a city is already selected', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: berlinAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1434,13 +1666,13 @@ describe(SearchRepository.name, () => {
       const { asset: munichAsset } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: munichAsset.id, country: 'Germany', state: 'Bavaria', city: 'Munich' });
 
-      const states = await sut.getStates([user.id], { country: 'Germany', city: 'Berlin' });
+      const states = await suggestions.getStates([user.id], { country: 'Germany', city: 'Berlin' });
 
       expect(states).toEqual(['Bavaria', 'Berlin']);
     });
 
     it('keeps the not-locked visibility semantics', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: timelineAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1452,7 +1684,7 @@ describe(SearchRepository.name, () => {
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       await ctx.newExif({ assetId: lockedAsset.id, state: 'LockedState' });
 
-      const states = await sut.getStates([user.id], { visibility: 'not-locked' });
+      const states = await suggestions.getStates([user.id], { visibility: 'not-locked' });
 
       expect(states).toEqual(['ArchivedState', 'Bavaria']);
       expect(states).not.toContain('LockedState');
@@ -1461,7 +1693,7 @@ describe(SearchRepository.name, () => {
 
   describe('getCameraLensModels (#858)', () => {
     it('narrows lens models by an active tag filter', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: rfAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1473,13 +1705,13 @@ describe(SearchRepository.name, () => {
       const [nature] = await upsertTags(ctx.get(TagRepository), { userId: user.id, tags: ['nature'] });
       await ctx.newTagAsset({ tagIds: [nature.id], assetIds: [rfAsset.id] });
 
-      const lensModels = await sut.getCameraLensModels([user.id], { tagIds: [nature.id] });
+      const lensModels = await suggestions.getCameraLensModels([user.id], { tagIds: [nature.id] });
 
       expect(lensModels).toEqual(['RF 24-70']);
     });
 
     it('still narrows by make and model', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: r5Asset } = await ctx.newAsset({ ownerId: user.id });
@@ -1488,13 +1720,13 @@ describe(SearchRepository.name, () => {
       const { asset: sevenDAsset } = await ctx.newAsset({ ownerId: user.id });
       await ctx.newExif({ assetId: sevenDAsset.id, make: 'Canon', model: 'Canon EOS 7D', lensModel: 'EF 50' });
 
-      const lensModels = await sut.getCameraLensModels([user.id], { make: 'Canon', model: 'Canon EOS 7D' });
+      const lensModels = await suggestions.getCameraLensModels([user.id], { make: 'Canon', model: 'Canon EOS 7D' });
 
       expect(lensModels).toEqual(['EF 50']);
     });
 
     it('keeps the not-locked visibility semantics', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: timelineAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1506,7 +1738,7 @@ describe(SearchRepository.name, () => {
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       await ctx.newExif({ assetId: lockedAsset.id, lensModel: 'Locked 50mm' });
 
-      const lensModels = await sut.getCameraLensModels([user.id], { visibility: 'not-locked' });
+      const lensModels = await suggestions.getCameraLensModels([user.id], { visibility: 'not-locked' });
 
       expect(lensModels).toEqual(['Archived 24mm', 'RF 24-70mm']);
       expect(lensModels).not.toContain('Locked 50mm');
@@ -1515,7 +1747,7 @@ describe(SearchRepository.name, () => {
 
   describe('getAccessibleTags (LOW #7)', () => {
     it('includes tags from archived assets under not-locked, excludes locked-only tags', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, suggestions } = setup();
       const { user } = await ctx.newUser();
 
       const { asset: timelineAsset } = await ctx.newAsset({ ownerId: user.id });
@@ -1530,7 +1762,7 @@ describe(SearchRepository.name, () => {
       await ctx.newTagAsset({ tagIds: [archivedTag.id], assetIds: [archivedAsset.id] });
       await ctx.newTagAsset({ tagIds: [lockedTag.id], assetIds: [lockedAsset.id] });
 
-      const tags = await sut.getAccessibleTags([user.id], { visibility: 'not-locked' });
+      const tags = await suggestions.getAccessibleTags([user.id], { visibility: 'not-locked' });
 
       expect(tags.map((tag) => tag.value)).toEqual(expect.arrayContaining(['TimelineTag', 'ArchivedTag']));
       expect(tags.map((tag) => tag.value)).not.toContain('LockedTag');
@@ -1614,8 +1846,11 @@ describe(SearchRepository.name, () => {
       const { asset } = await ctx.newAsset({ ownerId: user.id });
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Ada' });
 
-      const { assetFace: assignedFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
-      const { assetFace: unassignedFace } = await ctx.newAssetFace({ assetId: asset.id, personId: null });
+      const { assetFace: assignedFace } = await ctx.newAssetFace({
+        assetId: asset.id,
+        personGroupId: person.personGroupId,
+      });
+      const { assetFace: unassignedFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: null });
 
       assignedFaceId = assignedFace.id;
       unassignedFaceId = unassignedFace.id;
@@ -1632,8 +1867,8 @@ describe(SearchRepository.name, () => {
     });
 
     it('hasPerson:false returns only unassigned faces', async () => {
-      const { sut } = setup();
-      const result = await sut.searchFaces({
+      const { faceSearch } = setup();
+      const result = await faceSearch.searchFaces({
         userIds: [ownerId],
         embedding: faceEmbedding,
         numResults: 10,
@@ -1643,12 +1878,12 @@ describe(SearchRepository.name, () => {
       const ids = result.map((r) => r.id);
       expect(ids).toContain(unassignedFaceId);
       expect(ids).not.toContain(assignedFaceId);
-      expect(result.every((r) => r.personId === null)).toBe(true);
+      expect(result.every((r) => r.personGroupId === null)).toBe(true);
     });
 
     it('hasPerson:true returns only assigned faces (regression)', async () => {
-      const { sut } = setup();
-      const result = await sut.searchFaces({
+      const { faceSearch } = setup();
+      const result = await faceSearch.searchFaces({
         userIds: [ownerId],
         embedding: faceEmbedding,
         numResults: 10,
@@ -1658,12 +1893,12 @@ describe(SearchRepository.name, () => {
       const ids = result.map((r) => r.id);
       expect(ids).toContain(assignedFaceId);
       expect(ids).not.toContain(unassignedFaceId);
-      expect(result.every((r) => r.personId !== null)).toBe(true);
+      expect(result.every((r) => r.personGroupId !== null)).toBe(true);
     });
 
     it('hasPerson omitted returns both assigned and unassigned', async () => {
-      const { sut } = setup();
-      const result = await sut.searchFaces({
+      const { faceSearch } = setup();
+      const result = await faceSearch.searchFaces({
         userIds: [ownerId],
         embedding: faceEmbedding,
         numResults: 10,
@@ -1675,7 +1910,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('spaceId returns unassigned faces from direct shared assets and linked libraries without owner filtering', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, faceSearch } = setup();
       const { user: spaceOwner } = await ctx.newUser();
       const { user: directOwner } = await ctx.newUser();
       const { user: libraryOwner } = await ctx.newUser();
@@ -1690,9 +1925,9 @@ describe(SearchRepository.name, () => {
       await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: directAsset.id });
       await ctx.newSharedSpaceLibrary({ spaceId: space.id, libraryId: library.id });
 
-      const { assetFace: directFace } = await ctx.newAssetFace({ assetId: directAsset.id, personId: null });
-      const { assetFace: libraryFace } = await ctx.newAssetFace({ assetId: libraryAsset.id, personId: null });
-      const { assetFace: outsideFace } = await ctx.newAssetFace({ assetId: outsideAsset.id, personId: null });
+      const { assetFace: directFace } = await ctx.newAssetFace({ assetId: directAsset.id, personGroupId: null });
+      const { assetFace: libraryFace } = await ctx.newAssetFace({ assetId: libraryAsset.id, personGroupId: null });
+      const { assetFace: outsideFace } = await ctx.newAssetFace({ assetId: outsideAsset.id, personGroupId: null });
 
       const embedding = newEmbedding();
       await ctx.database
@@ -1704,7 +1939,7 @@ describe(SearchRepository.name, () => {
         ])
         .execute();
 
-      const result = await sut.searchFaces({
+      const result = await faceSearch.searchFaces({
         spaceId: space.id,
         embedding,
         numResults: 10,
@@ -1718,15 +1953,18 @@ describe(SearchRepository.name, () => {
     });
 
     it('spaceId still respects hasPerson:false by excluding assigned faces', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, faceSearch } = setup();
       const { user } = await ctx.newUser();
       const { space } = await ctx.newSharedSpace({ createdById: user.id });
       const { asset } = await ctx.newAsset({ ownerId: user.id });
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Grace' });
       await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id });
 
-      const { assetFace: assignedFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
-      const { assetFace: unassignedFace } = await ctx.newAssetFace({ assetId: asset.id, personId: null });
+      const { assetFace: assignedFace } = await ctx.newAssetFace({
+        assetId: asset.id,
+        personGroupId: person.personGroupId,
+      });
+      const { assetFace: unassignedFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: null });
 
       const embedding = newEmbedding();
       await ctx.database
@@ -1737,7 +1975,7 @@ describe(SearchRepository.name, () => {
         ])
         .execute();
 
-      const result = await sut.searchFaces({
+      const result = await faceSearch.searchFaces({
         spaceId: space.id,
         embedding,
         numResults: 10,
@@ -1748,14 +1986,14 @@ describe(SearchRepository.name, () => {
       const ids = result.map((face) => face.id);
       expect(ids).toContain(unassignedFace.id);
       expect(ids).not.toContain(assignedFace.id);
-      expect(result.every((face) => face.personId === null)).toBe(true);
+      expect(result.every((face) => face.personGroupId === null)).toBe(true);
     });
 
     it('rejects mixed spaceId and userIds scopes', async () => {
-      const { sut } = setup();
+      const { faceSearch } = setup();
 
       await expect(
-        sut.searchFaces({
+        faceSearch.searchFaces({
           spaceId: ownerId,
           userIds: [ownerId],
           embedding: faceEmbedding,
@@ -1764,6 +2002,20 @@ describe(SearchRepository.name, () => {
         }),
       ).rejects.toThrow('Cannot mix spaceId and userIds');
     });
+
+    it('rejects spaceAssetOwnerId without spaceId', async () => {
+      const { faceSearch } = setup();
+
+      await expect(
+        faceSearch.searchFaces({
+          userIds: [ownerId],
+          spaceAssetOwnerId: ownerId,
+          embedding: faceEmbedding,
+          numResults: 10,
+          maxDistance: 2,
+        }),
+      ).rejects.toThrow('spaceAssetOwnerId requires spaceId');
+    });
   });
 
   // Slice 1 (F2): the owner-scoped branch of searchFaces has no visibility gate by default — a Locked or
@@ -1771,14 +2023,14 @@ describe(SearchRepository.name, () => {
   // option; passing it excludes non-reviewable assets. S1.1-S1.3.
   describe('searchFaces visibility option (Slice 1)', () => {
     it('S1.1: with visibility: [archive, timeline], omits a face on a locked asset and returns a control face on a timeline asset', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, faceSearch } = setup();
       const { user } = await ctx.newUser();
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       const { asset: timelineAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
 
       const embedding = newEmbedding();
-      const { assetFace: lockedFace } = await ctx.newAssetFace({ assetId: lockedAsset.id, personId: null });
-      const { assetFace: timelineFace } = await ctx.newAssetFace({ assetId: timelineAsset.id, personId: null });
+      const { assetFace: lockedFace } = await ctx.newAssetFace({ assetId: lockedAsset.id, personGroupId: null });
+      const { assetFace: timelineFace } = await ctx.newAssetFace({ assetId: timelineAsset.id, personGroupId: null });
       await ctx.database
         .insertInto('face_search')
         .values([
@@ -1787,7 +2039,7 @@ describe(SearchRepository.name, () => {
         ])
         .execute();
 
-      const result = await sut.searchFaces({
+      const result = await faceSearch.searchFaces({
         userIds: [user.id],
         embedding,
         numResults: 10,
@@ -1801,14 +2053,14 @@ describe(SearchRepository.name, () => {
     });
 
     it('S1.2 (pin): without the visibility option, the locked asset face is still returned (recognition unchanged)', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, faceSearch } = setup();
       const { user } = await ctx.newUser();
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       const { asset: timelineAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
 
       const embedding = newEmbedding();
-      const { assetFace: lockedFace } = await ctx.newAssetFace({ assetId: lockedAsset.id, personId: null });
-      const { assetFace: timelineFace } = await ctx.newAssetFace({ assetId: timelineAsset.id, personId: null });
+      const { assetFace: lockedFace } = await ctx.newAssetFace({ assetId: lockedAsset.id, personGroupId: null });
+      const { assetFace: timelineFace } = await ctx.newAssetFace({ assetId: timelineAsset.id, personGroupId: null });
       await ctx.database
         .insertInto('face_search')
         .values([
@@ -1817,7 +2069,7 @@ describe(SearchRepository.name, () => {
         ])
         .execute();
 
-      const result = await sut.searchFaces({
+      const result = await faceSearch.searchFaces({
         userIds: [user.id],
         embedding,
         numResults: 10,
@@ -1830,7 +2082,7 @@ describe(SearchRepository.name, () => {
     });
 
     it('S1.3 (pin): the space branch already gates locked assets out, with a timeline control returned', async () => {
-      const { ctx, sut } = setup();
+      const { ctx, faceSearch } = setup();
       const { user } = await ctx.newUser();
       const { space } = await ctx.newSharedSpace({ createdById: user.id });
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
@@ -1839,8 +2091,8 @@ describe(SearchRepository.name, () => {
       await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: timelineAsset.id, addedById: user.id });
 
       const embedding = newEmbedding();
-      const { assetFace: lockedFace } = await ctx.newAssetFace({ assetId: lockedAsset.id, personId: null });
-      const { assetFace: timelineFace } = await ctx.newAssetFace({ assetId: timelineAsset.id, personId: null });
+      const { assetFace: lockedFace } = await ctx.newAssetFace({ assetId: lockedAsset.id, personGroupId: null });
+      const { assetFace: timelineFace } = await ctx.newAssetFace({ assetId: timelineAsset.id, personGroupId: null });
       await ctx.database
         .insertInto('face_search')
         .values([
@@ -1852,7 +2104,7 @@ describe(SearchRepository.name, () => {
       // Deliberately WITHOUT the new `visibility` option — this isolates the PRE-EXISTING space-branch
       // gate (spaceVisibilityGate, applied unconditionally whenever spaceId is set) from the new opt-in
       // option under test elsewhere in this describe block (S1.1/S1.2).
-      const result = await sut.searchFaces({
+      const result = await faceSearch.searchFaces({
         spaceId: space.id,
         embedding,
         numResults: 10,

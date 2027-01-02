@@ -3,6 +3,7 @@ import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/config/app_config.dart';
 import 'package:immich_mobile/domain/models/config/timeline_config.dart';
@@ -13,20 +14,20 @@ import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/domain/services/timeline.service.dart';
 import 'package:immich_mobile/domain/services/user.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
-import 'package:immich_mobile/presentation/pages/drift_asset_selection_timeline.page.dart';
+import 'package:immich_mobile/models/cast/cast_manager_state.dart';
+import 'package:immich_mobile/presentation/pages/asset_selection_timeline.page.dart';
 import 'package:immich_mobile/presentation/widgets/timeline/timeline.widget.dart';
 import 'package:immich_mobile/providers/cast.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/readonly_mode.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/timeline.provider.dart';
 import 'package:immich_mobile/providers/user.provider.dart';
-import 'package:immich_mobile/models/cast/cast_manager_state.dart';
 import 'package:immich_mobile/services/server_info.service.dart';
 import 'package:mocktail/mocktail.dart';
 
 import '../../test_utils.dart';
+import '../../widget_tester_extensions.dart';
 
 class _MockTimelineFactory extends Mock implements TimelineFactory {}
 
@@ -97,7 +98,7 @@ void main() {
     TestWidgetsFlutterBinding.ensureInitialized();
     TestUtils.init();
     db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
-    await StoreService.init(storeRepository: DriftStoreRepository(db), listenUpdates: false);
+    await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
   });
 
   setUp(() async {
@@ -127,21 +128,23 @@ void main() {
     addTearDown(timelineService.dispose);
 
     await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          currentUserProvider.overrideWith((ref) => _StubCurrentUserNotifier(userService, user)),
-          readonlyModeProvider.overrideWith(() => _StubReadOnlyModeNotifier()),
-          appConfigProvider.overrideWithValue(const AppConfig(timeline: TimelineConfig(tilesPerRow: 3))),
-          timelineFactoryProvider.overrideWithValue(factory),
-          castProvider.overrideWith((ref) => _StubCastNotifier()),
-          serverInfoServiceProvider.overrideWithValue(serverInfoService),
-        ],
-        child: const MaterialApp(home: DriftAssetSelectionTimelinePage()),
+      localizedForTest(
+        ProviderScope(
+          overrides: [
+            currentUserProvider.overrideWith((ref) => _StubCurrentUserNotifier(userService, user)),
+            readonlyModeProvider.overrideWith(() => _StubReadOnlyModeNotifier()),
+            appConfigProvider.overrideWithValue(const AppConfig(timeline: TimelineConfig(tilesPerRow: 3))),
+            timelineFactoryProvider.overrideWithValue(factory),
+            castProvider.overrideWith((ref) => _StubCastNotifier()),
+            serverInfoServiceProvider.overrideWithValue(serverInfoService),
+          ],
+          child: MaterialApp(home: withStubRouter(const AssetSelectionTimelinePage())),
+        ),
       ),
     );
 
     verify(() => factory.main([], user.id, groupBy: GroupAssetsBy.day)).called(1);
-    expect(DriftAssetSelectionTimelinePage.forcedGroupBy, GroupAssetsBy.day);
+    expect(AssetSelectionTimelinePage.forcedGroupBy, GroupAssetsBy.day);
     expect(tester.widget<Timeline>(find.byType(Timeline)).groupBy, GroupAssetsBy.day);
   });
 }

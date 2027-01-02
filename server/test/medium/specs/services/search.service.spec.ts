@@ -1,27 +1,41 @@
 import { Kysely } from 'kysely';
-import { AuthDto } from 'src/dtos/auth.dto';
-import { FilterSuggestionsResponseDto, SearchSuggestionType } from 'src/dtos/search.dto';
-import { AlbumUserRole, AssetVisibility, SharedSpaceRole } from 'src/enum';
-import { AccessRepository } from 'src/repositories/access.repository';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { DatabaseRepository } from 'src/repositories/database.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { PartnerRepository } from 'src/repositories/partner.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { SearchRepository } from 'src/repositories/search.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { TagRepository } from 'src/repositories/tag.repository';
-import { DB } from 'src/schema';
-import { SearchService } from 'src/services/search.service';
-import { upsertTags } from 'src/utils/tag';
-import { newMediumService } from 'test/medium.factory';
-import { createTwoOwnerSpace } from 'test/medium/fixtures/two-owner-space';
-import { factory } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
+import type { AuthDto } from 'src/dtos/auth.dto.js';
+import { SearchSuggestionType } from 'src/dtos/search.dto.js';
+import { AlbumUserRole, AssetOrder, AssetVisibility, SearchOrderField, SharedSpaceRole } from 'src/enum.js';
+import { FilterSuggestionsResponseDto } from 'src/gallery/dtos/search.dto.js';
+import { FaceSearchRepository } from 'src/gallery/repositories/face-search.repository.js';
+import { FilterSuggestionRepository } from 'src/gallery/repositories/filter-suggestion.repository.js';
+import { SmartFacetRepository } from 'src/gallery/repositories/smart-facet.repository.js';
+import { AccessRepository } from 'src/repositories/access.repository.js';
+import { AssetRepository } from 'src/repositories/asset.repository.js';
+import { DatabaseRepository } from 'src/repositories/database.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { PartnerRepository } from 'src/repositories/partner.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { SearchRepository } from 'src/repositories/search.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { TagRepository } from 'src/repositories/tag.repository.js';
+import { DB } from 'src/schema/index.js';
+import { SearchService } from 'src/services/search.service.js';
+import { SmartCursor } from 'src/utils/search-cursor.js';
+import { upsertTags } from 'src/utils/tag.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { createTwoOwnerSpace } from 'test/medium/fixtures/two-owner-space.js';
+import { factory } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
+const unitVector = (index: number) => JSON.stringify(Array.from({ length: 512 }, (_, i) => (i === index ? 1 : 0)));
+
+// unit vectors at increasing angles from unitVector(0), so every asset has a distinct distance to it
+const angledVector = (step: number) =>
+  JSON.stringify(
+    Array.from({ length: 512 }, (_, i) => (i === 0 ? Math.cos(step * 0.3) : i === 1 ? Math.sin(step * 0.3) : 0)),
+  );
+
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const setup = (db?: Kysely<DB>) => {
   return newMediumService(SearchService, {
     database: db || defaultDatabase,
@@ -33,7 +47,10 @@ const setup = (db?: Kysely<DB>) => {
       // faceIdentityRepository.resolveScopedPersonTokens — wire it real so the resolver runs (returns no
       // scoped tokens for a plain personId) instead of throwing on an undefined repo.
       FaceIdentityRepository,
+      FilterSuggestionRepository,
       SearchRepository,
+      FaceSearchRepository,
+      SmartFacetRepository,
       SharedSpaceRepository,
       PartnerRepository,
       PersonRepository,
@@ -41,6 +58,48 @@ const setup = (db?: Kysely<DB>) => {
     ],
     mock: [LoggingRepository],
   });
+};
+
+const collectIds = async <C>(page: (cursor?: C) => Promise<{ ids: string[]; next?: C }>) => {
+  const ids: string[] = [];
+  let cursor: C | undefined;
+  do {
+    const { ids: pageIds, next } = await page(cursor);
+    ids.push(...pageIds);
+    cursor = next;
+  } while (cursor);
+  return ids;
+};
+
+const collectPages = (
+  search: (cursor?: string) => Promise<{ assets: { items: { id: string }[]; nextCursor: string | null } }>,
+) =>
+  collectIds(async (cursor?: string) => {
+    const { assets } = await search(cursor);
+    return { ids: assets.items.map(({ id }) => id), next: assets.nextCursor ?? undefined };
+  });
+
+const collectSmartPages = (
+  search: (cursor?: SmartCursor) => Promise<{ items: (SmartCursor & { id: string })[]; hasNextPage: boolean }>,
+) =>
+  collectIds(async (cursor?: SmartCursor) => {
+    const { items, hasNextPage } = await search(cursor);
+    return { ids: items.map(({ id }) => id), next: hasNextPage ? items.at(-1) : undefined };
+  });
+
+const seedSmartSearch = async ({ ctx }: ReturnType<typeof setup>, steps: number[]) => {
+  const { user } = await ctx.newUser();
+  const searchRepository = ctx.get(SearchRepository);
+  const assetIds: string[] = [];
+  for (const step of steps) {
+    const { asset } = await ctx.newAsset({ ownerId: user.id });
+    await searchRepository.upsert(asset.id, angledVector(step));
+    assetIds.push(asset.id);
+  }
+
+  const options = { filter: {}, embedding: unitVector(0) };
+  const scope = { userIds: [user.id], lockedOwnerId: user.id };
+  return { searchRepository, assetIds, options, scope };
 };
 
 type SearchCtx = ReturnType<typeof setup>['ctx'];
@@ -60,7 +119,7 @@ const seedFacetAsset = async (ctx: SearchCtx, ownerId: string, marker: string) =
   const [tag] = await upsertTags(ctx.get(TagRepository), { userId: ownerId, tags: [`${marker}-Tag`] });
   await ctx.newTagAsset({ tagIds: [tag.id], assetIds: [asset.id] });
   const { person } = await ctx.newPerson({ ownerId, name: `${marker}-Person` });
-  await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+  await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
   return asset;
 };
 
@@ -129,7 +188,7 @@ const seedPersonWithFaceOn = async (
   const { person } = await ctx.newPerson({ ownerId, name });
   for (const visibility of visibilities) {
     const { asset } = await ctx.newAsset({ ownerId, visibility });
-    await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+    await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
   }
   return person;
 };
@@ -155,7 +214,7 @@ const seedSpaceAssetWithFacets = async (
   const [tag] = await upsertTags(ctx.get(TagRepository), { userId: ownerId, tags: [`${marker}-Tag`] });
   await ctx.newTagAsset({ tagIds: [tag.id], assetIds: [asset.id] });
   const { person } = await ctx.newPerson({ ownerId, name: `${marker}-Person` });
-  await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+  await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
   return asset;
 };
 
@@ -163,9 +222,11 @@ const seedSpaceAssetWithFacets = async (
 const searchIds = async (
   sut: ReturnType<typeof setup>['sut'],
   auth: AuthDto,
-  dto: Parameters<SearchService['searchMetadata']>[1],
+  // immich-30179 gave `size` a zod .default, which surfaces as REQUIRED on the DTO's output type.
+  // Default it here so these cases stay about the filter under test rather than pagination.
+  dto: Omit<Parameters<SearchService['searchMetadata']>[1], 'size'> & { size?: number },
 ) => {
-  const response = await sut.searchMetadata(auth, dto);
+  const response = await sut.searchMetadata(auth, { size: 250, ...dto });
   return response.assets.items.map((asset) => asset.id);
 };
 
@@ -242,10 +303,37 @@ describe(SearchService.name, () => {
 
     const auth = factory.auth({ user: { id: user.id } });
 
-    await expect(sut.searchLargeAssets(auth, {})).resolves.toEqual([
+    await expect(sut.searchLargeAssets(auth, { size: 250 })).resolves.toEqual([
       expect.objectContaining({ id: assets[2].id }),
       expect.objectContaining({ id: assets[0].id }),
       expect.objectContaining({ id: assets[1].id }),
+    ]);
+  });
+
+  it('should match a path in another script regardless of case', async () => {
+    const { sut, ctx } = setup();
+    const { user } = await ctx.newUser();
+    const { asset } = await ctx.newAsset({ ownerId: user.id, originalPath: '/photos/Москва/IMG.jpg' });
+    const auth = factory.auth({ user: { id: user.id } });
+
+    const response = await sut.searchMetadata(auth, { size: 250, originalPath: 'москва' });
+
+    expect(response.assets.items).toEqual([expect.objectContaining({ id: asset.id })]);
+  });
+
+  it('should not return hidden assets', async () => {
+    const { sut, ctx } = setup();
+    const { user } = await ctx.newUser();
+
+    const { asset: visibleAsset } = await ctx.newAsset({ ownerId: user.id });
+    await ctx.newExif({ assetId: visibleAsset.id, fileSizeInByte: 1000 });
+    const { asset: hiddenAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Hidden });
+    await ctx.newExif({ assetId: hiddenAsset.id, fileSizeInByte: 2000 });
+
+    const auth = factory.auth({ user: { id: user.id } });
+
+    await expect(sut.searchLargeAssets(auth, { size: 250 })).resolves.toEqual([
+      expect.objectContaining({ id: visibleAsset.id }),
     ]);
   });
 
@@ -255,11 +343,11 @@ describe(SearchService.name, () => {
       const { user } = await ctx.newUser();
       const { asset } = await ctx.newAsset({ ownerId: user.id });
       const { person } = await ctx.newPerson({ ownerId: user.id });
-      await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
       const auth = factory.auth({ user: { id: user.id } });
 
-      const result = await sut.searchStatistics(auth, { personIds: [person.id] });
+      const result = await sut.searchStatistics(auth, { personIds: [person.personGroupId] });
 
       expect(result).toEqual({ total: 1 });
     });
@@ -271,7 +359,7 @@ describe(SearchService.name, () => {
 
       const auth = factory.auth({ user: { id: user.id } });
 
-      const result = await sut.searchStatistics(auth, { personIds: [person.id] });
+      const result = await sut.searchStatistics(auth, { personIds: [person.personGroupId] });
 
       expect(result).toEqual({ total: 0 });
     });
@@ -290,6 +378,31 @@ describe(SearchService.name, () => {
       const result = await sut.searchStatistics(auth, { visibility: AssetVisibility.Locked });
 
       expect(result).toEqual({ total: 0 });
+    });
+
+    it('should not return locked assets of partner in elevated session without a visibility filter', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      const { user: partner } = await ctx.newUser();
+
+      await ctx.newPartner({ sharedById: partner.id, sharedWithId: user.id });
+
+      await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
+      await ctx.newAsset({ ownerId: partner.id, visibility: AssetVisibility.Locked });
+      await ctx.newAsset({ ownerId: partner.id });
+
+      const auth = factory.auth({ user: { id: user.id }, session: { hasElevatedPermission: true } });
+
+      await expect(sut.searchStatistics(auth, {})).resolves.toEqual({ total: 2 });
+
+      const response = await sut.searchMetadata(auth, { size: 250, withStacked: false });
+      expect(response.assets.items.map(({ ownerId, visibility }) => ({ ownerId, visibility }))).toEqual(
+        expect.arrayContaining([
+          { ownerId: user.id, visibility: AssetVisibility.Locked },
+          { ownerId: partner.id, visibility: AssetVisibility.Timeline },
+        ]),
+      );
+      expect(response.assets.items).toHaveLength(2);
     });
   });
 
@@ -356,8 +469,8 @@ describe(SearchService.name, () => {
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Deleted Dana' });
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       const { asset: timelineAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
-      await ctx.newAssetFace({ assetId: lockedAsset.id, personId: person.id });
-      await ctx.newAssetFace({ assetId: timelineAsset.id, personId: person.id, deletedAt: new Date() });
+      await ctx.newAssetFace({ assetId: lockedAsset.id, personGroupId: person.personGroupId });
+      await ctx.newAssetFace({ assetId: timelineAsset.id, personGroupId: person.personGroupId, deletedAt: new Date() });
 
       const result = await sut.searchPerson(factory.auth({ user: { id: user.id } }), { name: 'Dana' });
 
@@ -370,8 +483,8 @@ describe(SearchService.name, () => {
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Invisible Iris' });
       const { asset: lockedAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
       const { asset: timelineAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
-      await ctx.newAssetFace({ assetId: lockedAsset.id, personId: person.id });
-      await ctx.newAssetFace({ assetId: timelineAsset.id, personId: person.id, isVisible: false });
+      await ctx.newAssetFace({ assetId: lockedAsset.id, personGroupId: person.personGroupId });
+      await ctx.newAssetFace({ assetId: timelineAsset.id, personGroupId: person.personGroupId, isVisible: false });
 
       const result = await sut.searchPerson(factory.auth({ user: { id: user.id } }), { name: 'Iris' });
 
@@ -385,7 +498,7 @@ describe(SearchService.name, () => {
       const { user } = await ctx.newUser();
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Hidden Hana', isHidden: true });
       const { asset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
-      await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
       const result = await sut.searchPerson(factory.auth({ user: { id: user.id } }), {
         name: 'Hana',
@@ -393,6 +506,31 @@ describe(SearchService.name, () => {
       });
 
       expect(result.map((person) => person.name)).toEqual([]);
+    });
+  });
+
+  // #763 slice 1b Task 2 — mapAsset now reads `isFavoriteForUser` exclusively; searchMetadata must
+  // project the per-user overlay for the CALLER, not the asset owner.
+  describe('isFavoriteForUser projection (#763)', () => {
+    it('E1 — a space member sees their own favorite in searchMetadata, independent of the owner', async () => {
+      const { sut, ctx } = setup();
+      const { user: owner } = await ctx.newUser();
+      const { user: member } = await ctx.newUser();
+      const { space } = await ctx.newSharedSpace({ createdById: owner.id });
+      const { asset } = await ctx.newAsset({ ownerId: owner.id });
+      await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
+      await ctx.newSharedSpaceMember({ spaceId: space.id, userId: owner.id, role: 'owner' });
+      await ctx.newSharedSpaceMember({ spaceId: space.id, userId: member.id, role: 'viewer' });
+
+      await ctx.database.insertInto('asset_favorite').values({ userId: member.id, assetId: asset.id }).execute();
+
+      const memberAuth = factory.auth({ user: { id: member.id } });
+      const memberResult = await sut.searchMetadata(memberAuth, { size: 250, spaceId: space.id });
+      expect(memberResult.assets.items).toEqual([expect.objectContaining({ id: asset.id, isFavorite: true })]);
+
+      const ownerAuth = factory.auth({ user: { id: owner.id } });
+      const ownerResult = await sut.searchMetadata(ownerAuth, { size: 250, spaceId: space.id });
+      expect(ownerResult.assets.items).toEqual([expect.objectContaining({ id: asset.id, isFavorite: false })]);
     });
   });
 
@@ -414,7 +552,7 @@ describe(SearchService.name, () => {
 
       const auth = factory.auth({ user: { id: member.id } });
 
-      const result = await sut.searchMetadata(auth, { spaceId: space.id });
+      const result = await sut.searchMetadata(auth, { size: 250, spaceId: space.id });
 
       expect(result.assets.items).toEqual([expect.objectContaining({ id: libraryAsset.id })]);
     });
@@ -435,7 +573,7 @@ describe(SearchService.name, () => {
 
       const auth = factory.auth({ user: { id: member.id } });
 
-      const result = await sut.searchLargeAssets(auth, { spaceId: space.id });
+      const result = await sut.searchLargeAssets(auth, { size: 250, spaceId: space.id });
 
       expect(result).toEqual([expect.objectContaining({ id: libraryAsset.id })]);
     });
@@ -611,7 +749,7 @@ describe(SearchService.name, () => {
 
       const auth = factory.auth({ user: { id: user.id } });
 
-      const response = await sut.searchMetadata(auth, { withStacked: false });
+      const response = await sut.searchMetadata(auth, { size: 250, withStacked: false });
 
       expect(response.assets.items.length).toBe(1);
       expect(response.assets.items[0].id).toBe(unstackedAsset.id);
@@ -626,7 +764,7 @@ describe(SearchService.name, () => {
 
         const auth = factory.auth({ user: { id: user.id } });
 
-        const response = await sut.searchMetadata(auth, { withStacked: false });
+        const response = await sut.searchMetadata(auth, { size: 250, withStacked: false });
 
         expect(response.assets.items.length).toBe(0);
       });
@@ -639,7 +777,7 @@ describe(SearchService.name, () => {
 
         const auth = factory.auth({ user: { id: user.id }, session: { hasElevatedPermission: true } });
 
-        const response = await sut.searchMetadata(auth, { withStacked: false });
+        const response = await sut.searchMetadata(auth, { size: 250, withStacked: false });
 
         expect(response.assets.items.length).toBe(1);
       });
@@ -659,7 +797,7 @@ describe(SearchService.name, () => {
 
       const auth = factory.auth({ user: { id: user.id } });
 
-      const response = await sut.searchMetadata(auth, { albumIds: [album.id] });
+      const response = await sut.searchMetadata(auth, { size: 250, albumIds: [album.id] });
 
       expect(response.assets.items.length).toBe(1);
     });
@@ -677,7 +815,7 @@ describe(SearchService.name, () => {
 
       const auth = factory.auth({ user: { id: user.id } });
 
-      await expect(sut.searchMetadata(auth, { albumIds: [album.id] })).rejects.toThrow(
+      await expect(sut.searchMetadata(auth, { size: 250, albumIds: [album.id] })).rejects.toThrow(
         'Not found or no album.read access',
       );
     });
@@ -689,7 +827,7 @@ describe(SearchService.name, () => {
       const s = await seedAlbumWithVisibilities(ctx);
       const auth = factory.auth({ user: { id: s.member.id } });
 
-      const response = await sut.searchMetadata(auth, { albumIds: [s.album.id] });
+      const response = await sut.searchMetadata(auth, { size: 250, albumIds: [s.album.id] });
       const ids = itemIds(response);
 
       expect(ids).toContain(s.timelineAsset.id);
@@ -703,7 +841,11 @@ describe(SearchService.name, () => {
       const s = await seedAlbumWithVisibilities(ctx);
       const auth = factory.auth({ user: { id: s.member.id } });
 
-      const response = await sut.searchMetadata(auth, { albumIds: [s.album.id], visibility: AssetVisibility.Hidden });
+      const response = await sut.searchMetadata(auth, {
+        size: 250,
+        albumIds: [s.album.id],
+        visibility: AssetVisibility.Hidden,
+      });
 
       expect(itemIds(response)).not.toContain(s.hiddenAsset.id);
     });
@@ -714,6 +856,7 @@ describe(SearchService.name, () => {
       const ownerAuth = factory.auth({ user: { id: s.owner.id } });
 
       const response = await sut.searchMetadata(ownerAuth, {
+        size: 250,
         albumIds: [s.album.id],
         visibility: AssetVisibility.Hidden,
       });
@@ -728,7 +871,7 @@ describe(SearchService.name, () => {
 
       // No albumIds -> userIds = [owner], scoped to ownerId + explicit Hidden. This path keeps its
       // own `own OR gate` and is untouched by the fix.
-      const response = await sut.searchMetadata(ownerAuth, { visibility: AssetVisibility.Hidden });
+      const response = await sut.searchMetadata(ownerAuth, { size: 250, visibility: AssetVisibility.Hidden });
 
       expect(itemIds(response)).toContain(s.hiddenAsset.id);
     });
@@ -754,7 +897,7 @@ describe(SearchService.name, () => {
       await ctx.newSharedSpaceAlbum({ spaceId: spaceB.id, albumId: album.id });
 
       const auth = factory.auth({ user: { id: member.id } });
-      const response = await sut.searchMetadata(auth, { albumIds: [album.id] });
+      const response = await sut.searchMetadata(auth, { size: 250, albumIds: [album.id] });
       const ids = itemIds(response);
 
       expect(ids).toContain(timelineAsset.id);
@@ -775,7 +918,7 @@ describe(SearchService.name, () => {
 
       const strangerAuth = factory.auth({ user: { id: stranger.id } });
 
-      await expect(sut.searchMetadata(strangerAuth, { albumIds: [album.id] })).rejects.toThrow(
+      await expect(sut.searchMetadata(strangerAuth, { size: 250, albumIds: [album.id] })).rejects.toThrow(
         'Not found or no album.read access',
       );
     });
@@ -789,11 +932,15 @@ describe(SearchService.name, () => {
       // scope with the person scope must not open a bypass: the flat album gate still hides the Hidden
       // asset from the owner too (matches the album grid), while the Timeline asset comes through.
       const { person } = await ctx.newPerson({ ownerId: s.owner.id, name: 'ComboPerson' });
-      await ctx.newAssetFace({ assetId: s.timelineAsset.id, personId: person.id });
-      await ctx.newAssetFace({ assetId: s.hiddenAsset.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: s.timelineAsset.id, personGroupId: person.personGroupId });
+      await ctx.newAssetFace({ assetId: s.hiddenAsset.id, personGroupId: person.personGroupId });
 
       const auth = factory.auth({ user: { id: s.owner.id } });
-      const response = await sut.searchMetadata(auth, { albumIds: [s.album.id], personIds: [person.id] });
+      const response = await sut.searchMetadata(auth, {
+        size: 250,
+        albumIds: [s.album.id],
+        personIds: [person.personGroupId],
+      });
       const ids = itemIds(response);
 
       expect(ids).toContain(s.timelineAsset.id);
@@ -807,7 +954,7 @@ describe(SearchService.name, () => {
       const s = await seedAlbumWithTrashedAsset(ctx);
       const auth = factory.auth({ user: { id: s.member.id } });
 
-      const response = await sut.searchMetadata(auth, { albumIds: [s.album.id], withDeleted: true });
+      const response = await sut.searchMetadata(auth, { size: 250, albumIds: [s.album.id], withDeleted: true });
       const ids = itemIds(response);
 
       expect(ids).toContain(s.liveAsset.id);
@@ -819,7 +966,7 @@ describe(SearchService.name, () => {
       const s = await seedAlbumWithTrashedAsset(ctx);
       const auth = factory.auth({ user: { id: s.member.id } });
 
-      const response = await sut.searchMetadata(auth, { albumIds: [s.album.id] });
+      const response = await sut.searchMetadata(auth, { size: 250, albumIds: [s.album.id] });
       const ids = itemIds(response);
 
       expect(ids).toContain(s.liveAsset.id);
@@ -832,6 +979,7 @@ describe(SearchService.name, () => {
       const auth = factory.auth({ user: { id: s.member.id } });
 
       const response = await sut.searchMetadata(auth, {
+        size: 250,
         albumIds: [s.album.id],
         trashedAfter: new Date('2000-01-01T00:00:00.000Z'),
         trashedBefore: new Date('2999-01-01T00:00:00.000Z'),
@@ -850,7 +998,7 @@ describe(SearchService.name, () => {
       const s = await seedAlbumWithTrashedAsset(ctx);
       const ownerAuth = factory.auth({ user: { id: s.owner.id } });
 
-      const response = await sut.searchMetadata(ownerAuth, { albumIds: [s.album.id], withDeleted: true });
+      const response = await sut.searchMetadata(ownerAuth, { size: 250, albumIds: [s.album.id], withDeleted: true });
 
       expect(itemIds(response)).not.toContain(s.trashedAsset.id);
     });
@@ -862,7 +1010,7 @@ describe(SearchService.name, () => {
 
       // No albumIds -> userIds = [owner]; this path keeps its own withDeleted handling and is
       // untouched by the fix.
-      const response = await sut.searchMetadata(ownerAuth, { withDeleted: true });
+      const response = await sut.searchMetadata(ownerAuth, { size: 250, withDeleted: true });
 
       expect(itemIds(response)).toContain(s.trashedAsset.id);
     });
@@ -889,7 +1037,7 @@ describe(SearchService.name, () => {
       await ctx.newSharedSpaceAlbum({ spaceId: spaceB.id, albumId: album.id });
 
       const auth = factory.auth({ user: { id: member.id } });
-      const response = await sut.searchMetadata(auth, { albumIds: [album.id], withDeleted: true });
+      const response = await sut.searchMetadata(auth, { size: 250, albumIds: [album.id], withDeleted: true });
       const ids = itemIds(response);
 
       expect(ids).toContain(liveAsset.id);
@@ -904,13 +1052,14 @@ describe(SearchService.name, () => {
       // album scope with the person scope must not open a bypass: the trash gate still hides
       // the trashed asset even for the owner, while the live asset comes through.
       const { person } = await ctx.newPerson({ ownerId: s.owner.id, name: 'TrashComboPerson' });
-      await ctx.newAssetFace({ assetId: s.liveAsset.id, personId: person.id });
-      await ctx.newAssetFace({ assetId: s.trashedAsset.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: s.liveAsset.id, personGroupId: person.personGroupId });
+      await ctx.newAssetFace({ assetId: s.trashedAsset.id, personGroupId: person.personGroupId });
 
       const auth = factory.auth({ user: { id: s.owner.id } });
       const response = await sut.searchMetadata(auth, {
+        size: 250,
         albumIds: [s.album.id],
-        personIds: [person.id],
+        personIds: [person.personGroupId],
         withDeleted: true,
       });
       const ids = itemIds(response);
@@ -925,7 +1074,7 @@ describe(SearchService.name, () => {
       await ctx.softDeleteAsset(s.timelineAsset.id);
       const auth = factory.auth({ user: { id: s.member.id } });
 
-      const response = await sut.searchMetadata(auth, { albumIds: [s.album.id], withDeleted: true });
+      const response = await sut.searchMetadata(auth, { size: 250, albumIds: [s.album.id], withDeleted: true });
       const ids = itemIds(response);
 
       expect(ids).not.toContain(s.hiddenAsset.id); // visibility gate still holds
@@ -965,12 +1114,317 @@ describe(SearchService.name, () => {
 
       const auth = factory.auth({ user: { id: user.id } });
 
-      const response = await sut.searchRandom(auth, {});
+      const response = await sut.searchRandom(auth, { size: 250 });
 
       expect(response.length).toBe(0);
     });
   });
 
+  describe('new search shape', () => {
+    it('should filter by an exif field and return a cursor-less single page', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ ownerId: user.id });
+      await ctx.newExif({ assetId: asset.id, city: 'Oslo' });
+      const { asset: other } = await ctx.newAsset({ ownerId: user.id });
+      await ctx.newExif({ assetId: other.id, city: 'Bergen' });
+
+      const auth = factory.auth({ user: { id: user.id } });
+      const response = await sut.searchMetadata(auth, { size: 250, filter: { city: { eq: 'Oslo' } } });
+
+      expect(response.assets.items).toEqual([expect.objectContaining({ id: asset.id })]);
+      expect(response.assets.nextPage).toBeNull();
+      expect(response.assets.nextCursor).toBeNull();
+    });
+
+    it('should combine OR branches', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      const { asset: oslo } = await ctx.newAsset({ ownerId: user.id });
+      await ctx.newExif({ assetId: oslo.id, city: 'Oslo' });
+      const { asset: favorite } = await ctx.newAsset({ ownerId: user.id, isFavorite: true });
+      await ctx.newAsset({ ownerId: user.id });
+
+      const auth = factory.auth({ user: { id: user.id } });
+      const response = await sut.searchMetadata(auth, {
+        size: 250,
+        filter: { or: [{ city: { eq: 'Oslo' } }, { isFavorite: { eq: true } }] },
+      });
+
+      expect(response.assets.items.map(({ id }) => id).toSorted()).toEqual([oslo.id, favorite.id].toSorted());
+    });
+
+    it('should scope a top-level album constraint to the album', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      const { user: otherUser } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ ownerId: otherUser.id });
+      const { album } = await ctx.newAlbum({ ownerId: user.id });
+      await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
+
+      const auth = factory.auth({ user: { id: user.id } });
+      const response = await sut.searchMetadata(auth, { size: 250, filter: { albumIds: { any: [album.id] } } });
+
+      expect(response.assets.items).toEqual([expect.objectContaining({ id: asset.id })]);
+    });
+
+    it('should scope an album-constrained branch to the album', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      const { user: otherUser } = await ctx.newUser();
+      const { asset } = await ctx.newAsset({ ownerId: otherUser.id });
+      const { album } = await ctx.newAlbum({ ownerId: user.id });
+      await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
+
+      const auth = factory.auth({ user: { id: user.id } });
+      const response = await sut.searchMetadata(auth, {
+        size: 250,
+        filter: { or: [{ albumIds: { any: [album.id] } }] },
+      });
+
+      expect(response.assets.items).toEqual([expect.objectContaining({ id: asset.id })]);
+    });
+
+    it('should keep the ownership scope for branches without an album constraint', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      const { user: otherUser } = await ctx.newUser();
+      const { asset: ownOslo } = await ctx.newAsset({ ownerId: user.id });
+      await ctx.newExif({ assetId: ownOslo.id, city: 'Oslo' });
+      const { asset: foreignOslo } = await ctx.newAsset({ ownerId: otherUser.id });
+      await ctx.newExif({ assetId: foreignOslo.id, city: 'Oslo' });
+      const { asset: albumAsset } = await ctx.newAsset({ ownerId: otherUser.id });
+      const { album } = await ctx.newAlbum({ ownerId: user.id });
+      await ctx.newAlbumAsset({ albumId: album.id, assetId: albumAsset.id });
+
+      const auth = factory.auth({ user: { id: user.id } });
+      const response = await sut.searchMetadata(auth, {
+        size: 250,
+        filter: { or: [{ albumIds: { any: [album.id] } }, { city: { eq: 'Oslo' } }] },
+      });
+
+      // the album branch searches the album, the city branch stays confined to the caller's own assets
+      expect(response.assets.items.map(({ id }) => id).toSorted()).toEqual([ownOslo.id, albumAsset.id].toSorted());
+    });
+
+    it('should reject an inaccessible album anywhere in the filter', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      const { user: otherUser } = await ctx.newUser();
+      const { album } = await ctx.newAlbum({ ownerId: otherUser.id });
+
+      const auth = factory.auth({ user: { id: user.id } });
+
+      await expect(
+        sut.searchMetadata(auth, { size: 250, filter: { or: [{ albumIds: { none: [album.id] } }] } }),
+      ).rejects.toThrow('Not found or no album.read access');
+    });
+
+    it('should return locked assets only to an elevated session that asks for them', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      const { asset: timeline } = await ctx.newAsset({ ownerId: user.id });
+      const { asset: locked } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
+
+      const unelevated = await sut.searchMetadata(factory.auth({ user: { id: user.id } }), { size: 250, filter: {} });
+      expect(unelevated.assets.items).toEqual([expect.objectContaining({ id: timeline.id })]);
+
+      const elevatedAuth = factory.auth({ user: { id: user.id }, session: { hasElevatedPermission: true } });
+      const elevated = await sut.searchMetadata(elevatedAuth, {
+        size: 250,
+        filter: { visibility: { eq: AssetVisibility.Locked } },
+      });
+      expect(elevated.assets.items).toEqual([expect.objectContaining({ id: locked.id })]);
+    });
+
+    it('should exclude partner assets from a locked-only search', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      const { user: partner } = await ctx.newUser();
+      await ctx.newPartner({ sharedById: partner.id, sharedWithId: user.id });
+      const { asset: ownLocked } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
+      await ctx.newAsset({ ownerId: partner.id, visibility: AssetVisibility.Locked });
+
+      const auth = factory.auth({ user: { id: user.id }, session: { hasElevatedPermission: true } });
+      const response = await sut.searchMetadata(auth, {
+        size: 250,
+        filter: { visibility: { eq: AssetVisibility.Locked } },
+      });
+
+      expect(response.assets.items).toEqual([expect.objectContaining({ id: ownLocked.id })]);
+    });
+
+    it('should never return partner locked assets, even for locked-matching mixed filters', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      const { user: partner } = await ctx.newUser();
+      await ctx.newPartner({ sharedById: partner.id, sharedWithId: user.id });
+      const { asset: ownLocked } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Locked });
+      const { asset: partnerTimeline } = await ctx.newAsset({ ownerId: partner.id });
+      await ctx.newAsset({ ownerId: partner.id, visibility: AssetVisibility.Locked });
+
+      const auth = factory.auth({ user: { id: user.id }, session: { hasElevatedPermission: true } });
+      const response = await sut.searchMetadata(auth, {
+        size: 250,
+        filter: { visibility: { in: [AssetVisibility.Locked, AssetVisibility.Timeline] } },
+      });
+
+      const ids = response.assets.items.map(({ id }) => id);
+      expect(ids.toSorted()).toEqual([ownLocked.id, partnerTimeline.id].toSorted());
+    });
+
+    it('should paginate with an opaque cursor', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      for (let i = 0; i < 3; i++) {
+        await ctx.newAsset({ ownerId: user.id });
+      }
+
+      const auth = factory.auth({ user: { id: user.id } });
+
+      const firstPage = await sut.searchMetadata(auth, { filter: {}, size: 2 });
+      expect(firstPage.assets.items.length).toBe(2);
+      expect(firstPage.assets.nextPage).toBeNull();
+      expect(firstPage.assets.nextCursor).toEqual(expect.any(String));
+
+      const secondPage = await sut.searchMetadata(auth, { cursor: firstPage.assets.nextCursor!, size: 2 });
+      expect(secondPage.assets.items.length).toBe(1);
+      expect(secondPage.assets.nextCursor).toBeNull();
+
+      const ids = [...firstPage.assets.items, ...secondPage.assets.items].map(({ id }) => id);
+      expect(new Set(ids).size).toBe(3);
+    });
+
+    it('should not repeat rows when an asset is added between pages', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      const assetIds: string[] = [];
+      for (const day of ['01', '02', '03']) {
+        const { asset } = await ctx.newAsset({ ownerId: user.id, fileCreatedAt: new Date(`2024-05-${day}T10:00:00Z`) });
+        assetIds.push(asset.id);
+      }
+
+      const auth = factory.auth({ user: { id: user.id } });
+
+      const firstPage = await sut.searchMetadata(auth, { filter: {}, size: 2 });
+      expect(firstPage.assets.items.map(({ id }) => id)).toEqual([assetIds[2], assetIds[1]]);
+
+      await ctx.newAsset({ ownerId: user.id, fileCreatedAt: new Date('2024-05-04T10:00:00Z') });
+
+      const secondPage = await sut.searchMetadata(auth, { cursor: firstPage.assets.nextCursor!, size: 2 });
+      expect(secondPage.assets.items.map(({ id }) => id)).toEqual([assetIds[0]]);
+      expect(secondPage.assets.nextCursor).toBeNull();
+    });
+
+    it('should page into the null tail of a nullable order field', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      const assetIds: string[] = [];
+      for (const rating of [5, 3, null, null]) {
+        const { asset } = await ctx.newAsset({ ownerId: user.id });
+        await ctx.newExif({ assetId: asset.id, rating });
+        assetIds.push(asset.id);
+      }
+
+      const auth = factory.auth({ user: { id: user.id } });
+      const ids = await collectPages((cursor) =>
+        sut.searchMetadata(auth, {
+          filter: {},
+          size: 1,
+          cursor,
+          orderBy: { field: SearchOrderField.Rating, direction: AssetOrder.Desc },
+        }),
+      );
+
+      expect(ids.slice(0, 2)).toEqual([assetIds[0], assetIds[1]]);
+      expect(ids.slice(2).toSorted()).toEqual([assetIds[2], assetIds[3]].toSorted());
+    });
+
+    it('should order by fileSizeInBytes', async () => {
+      const { sut, ctx } = setup();
+      const { user } = await ctx.newUser();
+      const sizes = [12_334, 599, 123_456];
+      const assetIds: string[] = [];
+      for (const fileSizeInByte of sizes) {
+        const { asset } = await ctx.newAsset({ ownerId: user.id });
+        await ctx.newExif({ assetId: asset.id, fileSizeInByte });
+        assetIds.push(asset.id);
+      }
+
+      const auth = factory.auth({ user: { id: user.id } });
+      const response = await sut.searchMetadata(auth, {
+        size: 250,
+        orderBy: { field: SearchOrderField.FileSizeInBytes, direction: AssetOrder.Asc },
+      });
+
+      expect(response.assets.items.map(({ id }) => id)).toEqual([assetIds[1], assetIds[0], assetIds[2]]);
+    });
+
+    it('should page smart search results by embedding distance', async () => {
+      const { searchRepository, assetIds, options, scope } = await seedSmartSearch(setup(), [0, 1, 2, 3, 4]);
+      const ids = await collectSmartPages((cursor) =>
+        searchRepository.searchSmartV3({ take: 2, cursor }, options, scope),
+      );
+
+      expect(ids).toEqual(assetIds);
+    });
+
+    it('should keep paging smart search after the last asset is deleted', async () => {
+      const context = setup();
+      const { searchRepository, assetIds, options, scope } = await seedSmartSearch(context, [0, 1, 2, 3, 4]);
+      const { items } = await searchRepository.searchSmartV3({ take: 2 }, options, scope);
+      await context.ctx.database.deleteFrom('asset').where('id', '=', items[1].id).execute();
+
+      const next = await searchRepository.searchSmartV3({ take: 2, cursor: items[1] }, options, scope);
+      expect(next.items.map(({ id }) => id)).toEqual(assetIds.slice(2, 4));
+    });
+  });
+
+  // Gallery's hooks on the structured search: the same RBAC as the flat search (the viewer-scope oracle compares
+  // the two per actor); these pin the re-gates that oracle does not seed.
+  describe('new search shape: Gallery scope', () => {
+    it("should keep the owner's hidden and trashed album assets from an album viewer", async () => {
+      const { sut, ctx } = setup();
+      const { user: owner } = await ctx.newUser();
+      const { user: viewer } = await ctx.newUser();
+      const { asset: shown } = await ctx.newAsset({ ownerId: owner.id });
+      const { asset: hidden } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Hidden });
+      const { asset: trashed } = await ctx.newAsset({ ownerId: owner.id, deletedAt: new Date() });
+      const { album } = await ctx.newAlbum({ ownerId: owner.id }, [shown.id, hidden.id, trashed.id]);
+      await ctx.newAlbumUser({ albumId: album.id, userId: viewer.id, role: AlbumUserRole.Viewer });
+
+      const response = await sut.searchMetadata(factory.auth({ user: { id: viewer.id } }), {
+        size: 250,
+        filter: { albumIds: { any: [album.id] } },
+      });
+
+      expect(response.assets.items.map(({ id }) => id)).toEqual([shown.id]);
+    });
+
+    it("should widen to a member's spaces without their owner-private assets, and mark only the viewer's favourites", async () => {
+      const { sut, ctx } = setup();
+      const { user: owner } = await ctx.newUser();
+      const { user: member } = await ctx.newUser();
+      const { space } = await ctx.newSharedSpace({ createdById: owner.id });
+      await ctx.newSharedSpaceMember({ spaceId: space.id, userId: member.id, role: SharedSpaceRole.Viewer });
+      const { asset: shared } = await ctx.newAsset({ ownerId: owner.id, isFavorite: true });
+      const { asset: hidden } = await ctx.newAsset({ ownerId: owner.id, visibility: AssetVisibility.Hidden });
+      const { asset: trashed } = await ctx.newAsset({ ownerId: owner.id, deletedAt: new Date() });
+      for (const asset of [shared, hidden, trashed]) {
+        await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: owner.id });
+      }
+      const auth = factory.auth({ user: { id: member.id } });
+
+      await expect(sut.searchMetadata(auth, { size: 250, filter: {} })).resolves.toMatchObject({
+        assets: { items: [] },
+      });
+      const response = await sut.searchMetadata(auth, { size: 250, withSharedSpaces: true, filter: {} });
+      expect(response.assets.items).toEqual([expect.objectContaining({ id: shared.id, isFavorite: false })]);
+      await expect(
+        sut.searchMetadata(auth, { size: 250, withSharedSpaces: true, filter: { isFavorite: { eq: true } } }),
+      ).resolves.toMatchObject({ assets: { items: [] } });
+    });
+  });
   describe('getFilterSuggestions', () => {
     it('should return countries from the user assets', async () => {
       const { sut, ctx } = setup();
@@ -1004,7 +1458,7 @@ describe(SearchService.name, () => {
 
       const { asset } = await ctx.newAsset({ ownerId: user.id });
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Alice' });
-      await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
       const auth = factory.auth({ user: { id: user.id } });
       const result = await sut.getFilterSuggestions(auth, {});
@@ -1018,7 +1472,7 @@ describe(SearchService.name, () => {
 
       const { asset } = await ctx.newAsset({ ownerId: user.id });
       const { person } = await ctx.newPerson({ ownerId: user.id, name: 'Bob', thumbnailPath: '' });
-      await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
       const auth = factory.auth({ user: { id: user.id } });
       const result = await sut.getFilterSuggestions(auth, {});
@@ -1032,11 +1486,11 @@ describe(SearchService.name, () => {
 
       const { asset: favoriteAsset } = await ctx.newAsset({ ownerId: user.id });
       const { person: favoritePerson } = await ctx.newPerson({ ownerId: user.id, name: 'Zelda', isFavorite: true });
-      await ctx.newAssetFace({ assetId: favoriteAsset.id, personId: favoritePerson.id });
+      await ctx.newAssetFace({ assetId: favoriteAsset.id, personGroupId: favoritePerson.personGroupId });
 
       const { asset: nonFavoriteAsset } = await ctx.newAsset({ ownerId: user.id });
       const { person: nonFavoritePerson } = await ctx.newPerson({ ownerId: user.id, name: 'Alice', isFavorite: false });
-      await ctx.newAssetFace({ assetId: nonFavoriteAsset.id, personId: nonFavoritePerson.id });
+      await ctx.newAssetFace({ assetId: nonFavoriteAsset.id, personGroupId: nonFavoritePerson.personGroupId });
 
       const auth = factory.auth({ user: { id: user.id } });
       const result = await sut.getFilterSuggestions(auth, {});
@@ -1057,7 +1511,7 @@ describe(SearchService.name, () => {
       const { person: favoritePerson } = await ctx.newPerson({ ownerId: owner.id, name: 'Zelda', isFavorite: true });
       const { assetFace: favoriteFace } = await ctx.newAssetFace({
         assetId: favoriteAsset.id,
-        personId: favoritePerson.id,
+        personGroupId: favoritePerson.personGroupId,
       });
       const favoriteSpacePerson = await ctx.database
         .insertInto('shared_space_person')
@@ -1078,7 +1532,7 @@ describe(SearchService.name, () => {
       });
       const { assetFace: nonFavoriteFace } = await ctx.newAssetFace({
         assetId: nonFavoriteAsset.id,
-        personId: nonFavoritePerson.id,
+        personGroupId: nonFavoritePerson.personGroupId,
       });
       const nonFavoriteSpacePerson = await ctx.database
         .insertInto('shared_space_person')
@@ -1104,7 +1558,7 @@ describe(SearchService.name, () => {
       const { asset } = await ctx.newAsset({ ownerId: owner.id });
       await ctx.newExif({ assetId: asset.id, country: 'Germany', make: 'Sony' });
       const { person } = await ctx.newPerson({ ownerId: owner.id, name: 'Ada' });
-      await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+      await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
       const { album } = await ctx.newAlbum({ ownerId: owner.id }, [asset.id]);
       await ctx.newAlbumUser({ albumId: album.id, userId: viewer.id, role: AlbumUserRole.Viewer });
@@ -1292,7 +1746,7 @@ describe(SearchService.name, () => {
       const archived = await shareAsset(ctx, space.id, owner.id, AssetVisibility.Archive);
       const timeline = await shareAsset(ctx, space.id, owner.id, AssetVisibility.Timeline);
 
-      const result = await sut.searchMetadata(elevated(member.id), { spaceId: space.id });
+      const result = await sut.searchMetadata(elevated(member.id), { size: 250, spaceId: space.id });
       const ids = result.assets.items.map((a) => a.id);
 
       expect(ids).toContain(timeline.id);
@@ -1306,7 +1760,7 @@ describe(SearchService.name, () => {
       const locked = await shareAsset(ctx, space.id, owner.id, AssetVisibility.Locked);
       const timeline = await shareAsset(ctx, space.id, owner.id, AssetVisibility.Timeline);
 
-      const result = await sut.searchMetadata(elevated(member.id), { spaceId: space.id });
+      const result = await sut.searchMetadata(elevated(member.id), { size: 250, spaceId: space.id });
       const ids = result.assets.items.map((a) => a.id);
 
       expect(ids).toContain(timeline.id);
@@ -1319,7 +1773,7 @@ describe(SearchService.name, () => {
       const { member, space } = await setupSpace(ctx);
       const ownArchived = await shareAsset(ctx, space.id, member.id, AssetVisibility.Archive);
 
-      const result = await sut.searchMetadata(elevated(member.id), { spaceId: space.id });
+      const result = await sut.searchMetadata(elevated(member.id), { size: 250, spaceId: space.id });
       const ids = result.assets.items.map((a) => a.id);
 
       expect(ids).toContain(ownArchived.id);
@@ -1334,7 +1788,7 @@ describe(SearchService.name, () => {
       const timeline = await shareAsset(ctx, space.id, owner.id, AssetVisibility.Timeline);
 
       const auth = factory.auth({ user: { id: member.id } });
-      const result = await sut.searchMetadata(auth, { spaceId: space.id });
+      const result = await sut.searchMetadata(auth, { size: 250, spaceId: space.id });
       const ids = result.assets.items.map((a) => a.id);
 
       expect(ids).toContain(timeline.id);
@@ -1350,6 +1804,7 @@ describe(SearchService.name, () => {
       const ownArchived = await shareAsset(ctx, space.id, member.id, AssetVisibility.Archive);
 
       const result = await sut.searchMetadata(elevated(member.id), {
+        size: 250,
         spaceId: space.id,
         visibility: AssetVisibility.Archive,
       });
@@ -1365,7 +1820,7 @@ describe(SearchService.name, () => {
       const archived = await shareAsset(ctx, space.id, owner.id, AssetVisibility.Archive);
       const timeline = await shareAsset(ctx, space.id, owner.id, AssetVisibility.Timeline);
 
-      const result = await sut.searchMetadata(elevated(member.id), { withSharedSpaces: true });
+      const result = await sut.searchMetadata(elevated(member.id), { size: 250, withSharedSpaces: true });
       const ids = result.assets.items.map((a) => a.id);
 
       expect(ids).toContain(timeline.id);
@@ -1394,7 +1849,7 @@ describe(SearchService.name, () => {
       const archivedC = await shareAsset(ctx, space.id, secondOwner.id, AssetVisibility.Archive);
       const timelineA = await shareAsset(ctx, space.id, owner.id, AssetVisibility.Timeline);
 
-      const result = await sut.searchMetadata(elevated(member.id), { spaceId: space.id });
+      const result = await sut.searchMetadata(elevated(member.id), { size: 250, spaceId: space.id });
       const ids = result.assets.items.map((a) => a.id);
 
       expect(ids).toContain(timelineA.id);
@@ -1410,7 +1865,7 @@ describe(SearchService.name, () => {
       await ctx.newExif({ assetId: archived.id, fileSizeInByte: 999_999 });
 
       const auth = factory.auth({ user: { id: member.id } });
-      const result = await sut.searchLargeAssets(auth, { spaceId: space.id });
+      const result = await sut.searchLargeAssets(auth, { size: 250, spaceId: space.id });
 
       expect(result.map((a) => a.id)).toContain(archived.id);
     });
@@ -1422,7 +1877,7 @@ describe(SearchService.name, () => {
       await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: archived.id, addedById: owner.id });
       await ctx.newExif({ assetId: archived.id, fileSizeInByte: 999_999 });
 
-      const result = await sut.searchLargeAssets(elevated(member.id), { withSharedSpaces: true });
+      const result = await sut.searchLargeAssets(elevated(member.id), { size: 250, withSharedSpaces: true });
 
       expect(result.map((a) => a.id)).toContain(archived.id);
     });
@@ -1437,7 +1892,7 @@ describe(SearchService.name, () => {
       await ctx.newExif({ assetId: hidden.id, fileSizeInByte: 999_999 });
       await ctx.newExif({ assetId: locked.id, fileSizeInByte: 999_999 });
 
-      const result = await sut.searchLargeAssets(elevated(member.id), { spaceId: space.id });
+      const result = await sut.searchLargeAssets(elevated(member.id), { size: 250, spaceId: space.id });
       const ids = result.map((a) => a.id);
 
       expect(ids).not.toContain(hidden.id);
@@ -1587,7 +2042,7 @@ describe(SearchService.name, () => {
 
       const auth = factory.auth({ user: { id: member.id } });
 
-      const result = await sut.searchMetadata(auth, { spaceId: space.id });
+      const result = await sut.searchMetadata(auth, { size: 250, spaceId: space.id });
 
       expect(result.assets.items).toEqual([expect.objectContaining({ id: albumAsset.id })]);
     });
@@ -1608,33 +2063,33 @@ describe(SearchService.name, () => {
 
       const auth = factory.auth({ user: { id: member.id } });
 
-      const result = await sut.searchMetadata(auth, { spaceId: space.id });
+      const result = await sut.searchMetadata(auth, { size: 250, spaceId: space.id });
 
       expect(result.assets.items.find((a) => a.id === albumAsset.id)).toBeUndefined();
     });
   });
 
   /**
-   * The `ownerId` (contributor) filter on the SEARCH/MAP query builder.
-   *
-   * `ownerId` lives on BaseSearchSchema (search.dto.ts), so metadata/random/smart/statistics all
-   * inherit it, and `GET /gallery/map/markers` forwards it too — five endpoints whose ONLY
-   * implementation of the filter is a single clause in searchAssetBuilder (database.ts):
-   *
-   *     .$if(options.ownerId !== undefined, (qb) => qb.where('asset.ownerId', '=', asUuid(options.ownerId!)))
-   *
-   * That is a DIFFERENT builder from the timeline's withTimeBucketAssetFilters (asset.repository.ts),
-   * whose equivalent contract is pinned by E20/E21/E21b/E21c in timeline.service.spec.ts. Until these
-   * tests existed, the whole 4,799-test unit suite stayed green with the clause above mutated to
-   * `.$if(false, …)`, and the only guards against merging ownerId into the `userIds` SCOPING
-   * predicate — a cross-owner widening leak — were service-level MOCK assertions, which a
-   * repository-level change bypasses entirely.
-   *
-   * Two mutations must break something here:
-   *   1. drop the AND  → a stranger's ownerId returns the caller's whole visible scope, not [].
-   *   2. anyUuid([...userIds, ownerId]) → the stranger's OWN assets come back. A real leak.
-   * Every assertion below is paired with a NON-EMPTY BASELINE, or "returns []" would prove nothing.
-   */
+  The `ownerId` (contributor) filter on the SEARCH/MAP query builder.
+  
+  `ownerId` lives on BaseSearchSchema (search.dto.ts), so metadata/random/smart/statistics all
+  inherit it, and `GET /gallery/map/markers` forwards it too — five endpoints whose ONLY
+  implementation of the filter is a single clause in searchAssetBuilder (database.ts):
+  
+      .$if(options.ownerId !== undefined, (qb) => qb.where('asset.ownerId', '=', asUuid(options.ownerId!)))
+  
+  That is a DIFFERENT builder from the timeline's withTimeBucketAssetFilters (asset.repository.ts),
+  whose equivalent contract is pinned by E20/E21/E21b/E21c in timeline.service.spec.ts. Until these
+  tests existed, the whole 4,799-test unit suite stayed green with the clause above mutated to
+  `.$if(false, …)`, and the only guards against merging ownerId into the `userIds` SCOPING
+  predicate — a cross-owner widening leak — were service-level MOCK assertions, which a
+  repository-level change bypasses entirely.
+  
+  Two mutations must break something here:
+    1. drop the AND  → a stranger's ownerId returns the caller's whole visible scope, not [].
+    2. anyUuid([...userIds, ownerId]) → the stranger's OWN assets come back. A real leak.
+  Every assertion below is paired with a NON-EMPTY BASELINE, or "returns []" would prove nothing.
+  */
   describe('contextual filters — ownerId (searchAssetBuilder)', () => {
     it('narrows a Space search to one contributor', async () => {
       const { sut, ctx } = setup();
@@ -1710,12 +2165,12 @@ describe(SearchService.name, () => {
     });
 
     /**
-     * THE OTHER WIDENING VECTOR. The userIds clause that ANDs on the personal path
-     * (`!!options.userIds && !options.spaceId && !options.timelineSpaceIds`) is switched OFF once
-     * `withSharedSpaces` populates timelineSpaceIds — a different OR-group takes over. An
-     * implementer who merged ownerId into userIds inside THAT group would still pass every test
-     * above. These two are the E21b/E21c twins for the search path. Do not delete them.
-     */
+    THE OTHER WIDENING VECTOR. The userIds clause that ANDs on the personal path
+    (`!!options.userIds && !options.spaceId && !options.timelineSpaceIds`) is switched OFF once
+    `withSharedSpaces` populates timelineSpaceIds — a different OR-group takes over. An
+    implementer who merged ownerId into userIds inside THAT group would still pass every test
+    above. These two are the E21b/E21c twins for the search path. Do not delete them.
+    */
     it('E21b twin: ownerId of a stranger under withSharedSpaces returns EMPTY (the real leak vector)', async () => {
       const { sut, ctx } = setup();
       const { viewer, annaAsset, benAsset } = await createTwoOwnerSpace(ctx);

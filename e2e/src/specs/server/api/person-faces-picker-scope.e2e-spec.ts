@@ -1,21 +1,21 @@
 /**
- * Slice 2 — M1: `GET /people/:id/faces` (the representative-face picker) must scope a non-owner
- * (space-granted) caller to faces on assets that are space-reachable-by-them AND pass the shareable
- * visibility gate. The owner keeps the full, unscoped list.
- *
- * Before this fix, `getRepresentativeFaces` had no visibility/space predicate at all, so ANY caller
- * who could read the person (granted via `checkSharedSpaceAccess` — which only requires ONE
- * space-reachable, shareable-visibility face) would see EVERY face of that person, including the
- * owner's Hidden/never-shared faces.
- *
- * `person.id` here (owned by `spaceOwner`) grants the viewer PersonRead only because it has one
- * space-reachable Timeline face (`spaceFaceId`) — see `PersonAccess.checkSharedSpaceAccess` — so that
- * face is both the access-grant anchor and the sole face the viewer's scoped picker call must return.
- */
+Slice 2 — M1: `GET /people/:id/faces` (the representative-face picker) must scope a non-owner
+(space-granted) caller to faces on assets that are space-reachable-by-them AND pass the shareable
+visibility gate. The owner keeps the full, unscoped list.
+
+Before this fix, `getRepresentativeFaces` had no visibility/space predicate at all, so ANY caller
+who could read the person (granted via `checkSharedSpaceAccess` — which only requires ONE
+space-reachable, shareable-visibility face) would see EVERY face of that person, including the
+owner's Hidden/never-shared faces.
+
+`person.id` here (owned by `spaceOwner`) grants the viewer PersonRead only because it has one
+space-reachable Timeline face (`spaceFaceId`) — see `GalleryPersonAccess.checkSharedSpaceAccess` — so that
+face is both the access-grant anchor and the sole face the viewer's scoped picker call must return.
+*/
 
 import { AssetVisibility } from '@immich/sdk';
-import { type SpaceContext, buildSpaceContext } from 'src/actors';
-import { app, asBearerAuth, utils } from 'src/utils';
+import { type SpaceContext, buildSpaceContext } from 'src/actors.js';
+import { app, asBearerAuth, utils } from 'src/utils.js';
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 
@@ -35,16 +35,18 @@ describe('GET /people/:id/faces — space-scope (Slice 2 / M1)', () => {
 
     // A1: Timeline, added to the space the viewer belongs to -> space-reachable + shareable.
     // This is the ONLY face that grants the viewer PersonRead at all (checkSharedSpaceAccess).
-    spaceFaceId = await utils.createFace({ assetId: ctx.spaceAssetId, personId });
+    spaceFaceId = await utils.createFace({ assetId: ctx.spaceAssetId, personGroupId: personId });
+    // Other members read the person only while the space shows it (#1317).
+    await utils.showFacesInSpace(ctx.spaceId, [spaceFaceId], 'M1 Scoped Person');
 
     // A2: also added to the space (space-reachable) but Hidden -> fails spaceVisibilityGate.
     const hiddenAsset = await utils.createAsset(ctx.spaceOwner.token!, { visibility: AssetVisibility.Hidden });
     await utils.addSpaceAssets(ctx.spaceOwner.token!, ctx.spaceId, [hiddenAsset.id]);
-    hiddenFaceId = await utils.createFace({ assetId: hiddenAsset.id, personId });
+    hiddenFaceId = await utils.createFace({ assetId: hiddenAsset.id, personGroupId: personId });
 
     // A3: owned by spaceOwner, Timeline (shareable visibility), but NEVER added to any space
     // (ctx.ownerAssetId) -> not space-reachable.
-    neverSharedFaceId = await utils.createFace({ assetId: ctx.ownerAssetId, personId });
+    neverSharedFaceId = await utils.createFace({ assetId: ctx.ownerAssetId, personGroupId: personId });
   });
 
   it('owner sees the full, unscoped list, including the hidden- and never-shared-asset faces (positive control)', async () => {

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/user.model.dart';
 import 'package:immich_mobile/models/server_info/server_config.model.dart';
@@ -35,6 +37,7 @@ class ServerInfoNotifier extends StateNotifier<ServerInfo> {
     await getServerVersion();
     await getServerFeatures();
     await getServerConfig();
+    await _serverInfoService.refreshSupportedFileExtensions();
     return state;
   }
 
@@ -56,11 +59,11 @@ class ServerInfoNotifier extends StateNotifier<ServerInfo> {
     }
   }
 
-  _checkServerVersionMismatch(ServerVersion serverVersion, {ServerVersion? latestVersion}) async {
-    state = state.copyWith(serverVersion: serverVersion, latestVersion: latestVersion);
+  Future<void> _checkServerVersionMismatch(ServerVersion serverVersion, {ServerVersion? latestVersion}) async {
+    state = state.copyWith(serverVersion: serverVersion, latestVersion: latestVersion ?? state.latestVersion);
 
-    var packageInfo = await PackageInfo.fromPlatform();
-    SemVer clientVersion = SemVer.fromString(packageInfo.version);
+    final packageInfo = await PackageInfo.fromPlatform();
+    final SemVer clientVersion = SemVer.fromString(packageInfo.version);
 
     if (serverVersion < clientVersion || (latestVersion != null && serverVersion < latestVersion)) {
       state = state.copyWith(versionStatus: VersionStatus.serverOutOfDate);
@@ -75,12 +78,12 @@ class ServerInfoNotifier extends StateNotifier<ServerInfo> {
     state = state.copyWith(versionStatus: VersionStatus.upToDate);
   }
 
-  handleReleaseInfo(ServerVersion serverVersion, ServerVersion? latestVersion) {
+  void handleReleaseInfo(ServerVersion serverVersion, ServerVersion? latestVersion) {
     // Update local server version
-    _checkServerVersionMismatch(serverVersion, latestVersion: latestVersion);
+    unawaited(_checkServerVersionMismatch(serverVersion, latestVersion: latestVersion));
   }
 
-  getServerFeatures() async {
+  Future<void> getServerFeatures() async {
     final serverFeatures = await _serverInfoService.getServerFeatures();
     if (serverFeatures == null) {
       return;
@@ -88,7 +91,7 @@ class ServerInfoNotifier extends StateNotifier<ServerInfo> {
     state = state.copyWith(serverFeatures: serverFeatures);
   }
 
-  getServerConfig() async {
+  Future<void> getServerConfig() async {
     final serverConfig = await _serverInfoService.getServerConfig();
     if (serverConfig == null) {
       return;
@@ -100,6 +103,12 @@ class ServerInfoNotifier extends StateNotifier<ServerInfo> {
 final serverInfoProvider = StateNotifierProvider<ServerInfoNotifier, ServerInfo>((ref) {
   return ServerInfoNotifier(ref.read(serverInfoServiceProvider));
 });
+
+/// Whether the server reads takenAfter/takenBefore as a wall-clock range (`GET /server/features` →
+/// `localTakenRange`). False until the features load and on servers that predate it.
+final serverLocalTakenRangeProvider = Provider<bool>(
+  (ref) => ref.watch(serverInfoProvider.select((info) => info.serverFeatures.localTakenRange)),
+);
 
 final versionWarningPresentProvider = Provider.family<bool, UserDto?>((ref, user) {
   final serverInfo = ref.watch(serverInfoProvider);

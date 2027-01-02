@@ -1,7 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import type { LoginResponseDto } from '@immich/sdk';
 import { expect, test } from '@playwright/test';
-import { utils } from 'src/utils';
+import { utils } from 'src/utils.js';
 
 // Hardening net for the tonal re-skin, running in CI (which checks out
 // test-assets and uses a deterministic renderer):
@@ -26,6 +26,11 @@ const gotoThemed = async (
   await page.goto(path);
   await page.waitForLoadState('networkidle');
   await page.evaluate((t) => document.documentElement.classList.toggle('dark', t === 'dark'), theme);
+  // Colours ease over 200 ms (the sidebar items' transition-all), so a scan right after the toggle
+  // can read light-theme text on a dark background. Wait for those transitions to finish.
+  await page.waitForFunction(() =>
+    document.getAnimations().every((animation) => !(animation instanceof CSSTransition)),
+  );
 };
 
 test.describe('re-skin hardening', () => {

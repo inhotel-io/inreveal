@@ -1,31 +1,36 @@
 import { Kysely } from 'kysely';
-import { AssetVisibility, JobName, JobStatus, QueueName, SharedSpaceRole, SourceType } from 'src/enum';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { ConfigRepository } from 'src/repositories/config.repository';
-import { DatabaseRepository } from 'src/repositories/database.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { SearchRepository } from 'src/repositories/search.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { StackRepository } from 'src/repositories/stack.repository';
-import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
-import { DB } from 'src/schema';
-import { SharedSpaceService } from 'src/services/shared-space.service';
-import { newMediumService } from 'test/medium.factory';
-import { factory, newEmbedding } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
 import { Mocked } from 'vitest';
+import { AssetVisibility, JobName, JobStatus, QueueName, SharedSpaceRole, SourceType } from 'src/enum.js';
+import { FaceSearchRepository } from 'src/gallery/repositories/face-search.repository.js';
+import { GalleryAssetRepository } from 'src/gallery/repositories/gallery-asset.repository.js';
+import { QueueMaintenanceRepository } from 'src/gallery/repositories/queue-maintenance.repository.js';
+import { AssetRepository } from 'src/repositories/asset.repository.js';
+import { ConfigRepository } from 'src/repositories/config.repository.js';
+import { DatabaseRepository } from 'src/repositories/database.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { SearchRepository } from 'src/repositories/search.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { StackRepository } from 'src/repositories/stack.repository.js';
+import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+import { DB } from 'src/schema/index.js';
+import { SharedSpaceService } from 'src/services/shared-space.service.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { factory, newEmbedding } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const setup = (db?: Kysely<DB>) => {
   const { ctx, sut } = newMediumService(SharedSpaceService, {
     database: db || defaultDatabase,
     real: [
       AssetRepository,
+      GalleryAssetRepository,
       SharedSpaceRepository,
       FaceIdentityRepository,
       PersonRepository,
@@ -33,21 +38,24 @@ const setup = (db?: Kysely<DB>) => {
       DatabaseRepository,
       SystemMetadataRepository,
       SearchRepository,
+      FaceSearchRepository,
       FacePersonVerdictRepository,
       StackRepository,
     ],
-    mock: [LoggingRepository, JobRepository],
+    mock: [LoggingRepository, JobRepository, QueueMaintenanceRepository],
   });
-  const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobs = ctx.getMock(JobRepository);
   jobs.queue.mockResolvedValue();
   jobs.queueAll.mockResolvedValue();
-  jobs.hasInFlightDedupChain.mockResolvedValue(false);
+  const queueMaintenance = ctx.getMock(QueueMaintenanceRepository);
+  queueMaintenance.hasInFlightDedupChain.mockResolvedValue(false);
   return {
     ctx,
     sut,
     faceIdentityRepository: ctx.get(FaceIdentityRepository),
     sharedSpaceRepository: ctx.get(SharedSpaceRepository),
     jobs,
+    queueMaintenance,
   };
 };
 
@@ -108,20 +116,20 @@ const createIdentityFace = async (
         result: await ctx.database
           .selectFrom('person')
           .selectAll()
-          .where('id', '=', input.personId)
+          .where('personGroupId', '=', input.personId)
           .executeTakeFirstOrThrow(),
       }
     : await ctx.newPerson({ ownerId: input.ownerId, name: input.name ?? 'Alice' });
   const identity =
     input.identityId === undefined
-      ? await faceIdentityRepository.ensurePersonIdentity(person.id)
+      ? await faceIdentityRepository.ensurePersonIdentity(person.personGroupId)
       : { id: input.identityId, type: 'person' };
   const { asset } = await ctx.newAsset({
     ownerId: input.ownerId,
     libraryId: input.libraryId,
     visibility: AssetVisibility.Timeline,
   });
-  const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+  const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
   await ctx.database.insertInto('face_search').values({ faceId: assetFace.id, embedding: newEmbedding() }).execute();
   await faceIdentityRepository.linkFace({ assetFaceId: assetFace.id, identityId: identity.id, source: 'owner-person' });
 
@@ -144,13 +152,13 @@ const createExifIdentityFace = async (
         result: await ctx.database
           .selectFrom('person')
           .selectAll()
-          .where('id', '=', input.personId)
+          .where('personGroupId', '=', input.personId)
           .executeTakeFirstOrThrow(),
       }
     : await ctx.newPerson({ ownerId: input.ownerId, name: input.name ?? 'Alice EXIF' });
   const identity =
     input.identityId === undefined
-      ? await faceIdentityRepository.ensurePersonIdentity(person.id)
+      ? await faceIdentityRepository.ensurePersonIdentity(person.personGroupId)
       : { id: input.identityId, type: 'person' };
   const { asset } = await ctx.newAsset({
     ownerId: input.ownerId,
@@ -159,7 +167,7 @@ const createExifIdentityFace = async (
   });
   const { assetFace } = await ctx.newAssetFace({
     assetId: asset.id,
-    personId: person.id,
+    personGroupId: person.personGroupId,
     sourceType: SourceType.Exif,
   });
   await faceIdentityRepository.linkFace({ assetFaceId: assetFace.id, identityId: identity.id, source: 'import' });
@@ -185,7 +193,7 @@ const createLegacyPetFace = async (
     libraryId: input.libraryId,
     visibility: AssetVisibility.Timeline,
   });
-  const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+  const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
 
   return { person, asset, assetFace };
 };
@@ -199,8 +207,8 @@ describe('SharedSpaceService linked-library face identity repair', () => {
     await ctx.newSharedSpaceMember({ spaceId: space.id, userId: user.id, role: SharedSpaceRole.Owner });
     const { asset } = await ctx.newAsset({ ownerId: user.id });
     await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: asset.id, addedById: user.id });
-    const { assetFace: targetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: null });
-    const { assetFace: sourceFace } = await ctx.newAssetFace({ assetId: asset.id, personId: null });
+    const { assetFace: targetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: null });
+    const { assetFace: sourceFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: null });
     const target = await ctx.database
       .insertInto('shared_space_person')
       .values({ spaceId: space.id, name: 'Target', representativeFaceId: targetFace.id })
@@ -252,7 +260,7 @@ describe('SharedSpaceService linked-library face identity repair', () => {
     const second = await createExifIdentityFace(ctx, faceIdentityRepository, {
       ownerId: user.id,
       libraryId: library.id,
-      personId: first.person.id,
+      personId: first.person.personGroupId,
       identityId: first.identity.id,
     });
 
@@ -302,7 +310,7 @@ describe('SharedSpaceService linked-library face identity repair', () => {
     const second = await createIdentityFace(ctx, faceIdentityRepository, {
       ownerId: user.id,
       libraryId: library2.id,
-      personId: first.person.id,
+      personId: first.person.personGroupId,
       identityId: first.identity.id,
     });
 
@@ -356,19 +364,19 @@ describe('SharedSpaceService linked-library face identity repair', () => {
     const missing = await createIdentityFace(ctx, faceIdentityRepository, {
       ownerId: user.id,
       libraryId: library.id,
-      personId: target.person.id,
+      personId: target.person.personGroupId,
       identityId: target.identity.id,
     });
     const wrong = await createIdentityFace(ctx, faceIdentityRepository, {
       ownerId: user.id,
       libraryId: library.id,
-      personId: target.person.id,
+      personId: target.person.personGroupId,
       identityId: target.identity.id,
     });
     const stale = await createIdentityFace(ctx, faceIdentityRepository, {
       ownerId: user.id,
       libraryId: library.id,
-      personId: target.person.id,
+      personId: target.person.personGroupId,
       identityId: target.identity.id,
     });
 
@@ -384,7 +392,7 @@ describe('SharedSpaceService linked-library face identity repair', () => {
     });
 
     const { result: wrongOwnerPerson } = await ctx.newPerson({ ownerId: user.id, name: 'Wrong Alice' });
-    const wrongIdentity = await faceIdentityRepository.ensurePersonIdentity(wrongOwnerPerson.id);
+    const wrongIdentity = await faceIdentityRepository.ensurePersonIdentity(wrongOwnerPerson.personGroupId);
     const wrongSpacePerson = await sharedSpaceRepository.createPerson({
       spaceId: space.id,
       identityId: wrongIdentity.id,
@@ -824,7 +832,7 @@ describe('SharedSpaceService linked-library face identity repair', () => {
         createIdentityFace(ctx, faceIdentityRepository, {
           ownerId: user.id,
           libraryId: library.id,
-          personId: first.person.id,
+          personId: first.person.personGroupId,
           identityId: first.identity.id,
         }),
       ),
@@ -887,26 +895,26 @@ describe('SharedSpaceService linked-library face identity repair', () => {
   // restart) must not sweep or kick identity maintenance again, even if new jobs failed since.
   it('sweeps blocked failed face jobs on the first bootstrap only', async () => {
     const firstBoot = setup();
-    firstBoot.jobs.removeFailedJobsByJobIdPrefix.mockResolvedValue(3);
+    firstBoot.queueMaintenance.removeFailedJobsByJobIdPrefix.mockResolvedValue(3);
 
     await firstBoot.sut.onBootstrap();
 
     // Three sweeps on a first boot: the shared-space cleanup covers PeopleBackfill and FacialRecognition
     // (2), and H8 added an independent person-suggestion-scan cleanup on PeopleBackfill (1). The latter
     // needs its own state key precisely because this one is already marked done on every booted instance.
-    expect(firstBoot.jobs.removeFailedJobsByJobIdPrefix).toHaveBeenCalledTimes(3);
-    expect(firstBoot.jobs.removeFailedJobsByJobIdPrefix).toHaveBeenCalledWith(QueueName.PeopleBackfill, [
+    expect(firstBoot.queueMaintenance.removeFailedJobsByJobIdPrefix).toHaveBeenCalledTimes(3);
+    expect(firstBoot.queueMaintenance.removeFailedJobsByJobIdPrefix).toHaveBeenCalledWith(QueueName.PeopleBackfill, [
       'person-suggestion-scan/',
       'space-person-suggestion-scan/',
     ]);
     expect(firstBoot.jobs.queue).toHaveBeenCalledWith({ name: JobName.FaceIdentityBackfill, data: {} });
 
     const secondBoot = setup();
-    secondBoot.jobs.removeFailedJobsByJobIdPrefix.mockResolvedValue(3);
+    secondBoot.queueMaintenance.removeFailedJobsByJobIdPrefix.mockResolvedValue(3);
 
     await secondBoot.sut.onBootstrap();
 
-    expect(secondBoot.jobs.removeFailedJobsByJobIdPrefix).not.toHaveBeenCalled();
+    expect(secondBoot.queueMaintenance.removeFailedJobsByJobIdPrefix).not.toHaveBeenCalled();
     expect(secondBoot.jobs.queue).not.toHaveBeenCalled();
   });
 });

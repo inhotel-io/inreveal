@@ -14,7 +14,7 @@ After creating an album, you can access the sharing options by clicking on the s
 
 Album detail pages include the same filter panel used on the main Photos timeline. You can narrow an album by people, location, camera, tags, rating, media type, favorites, and date range. Filter suggestions are scoped to the current album, so visible options only reflect assets that are actually in that album.
 
-The **Add photos** picker also supports filters. This makes it easier to add a focused set of assets to a large album without leaving the album workflow.
+The **Add photos** picker has the same filters, so you can pick out a narrow set of assets for a large album without leaving the album.
 
 #### Web
 
@@ -22,9 +22,10 @@ The **Add photos** picker also supports filters. This makes it easier to add a f
 
 <img src={require('./img/shared-album-user-selection.webp').default} width='30%' height='100%' title='Shared album user selection' />
 
-#### Mobile App
+#### Mobile app
 
-<img src={require('./img/shared-album-mobile.webp').default} width='33%' title='Shared album option' />
+Open the album in the app and share it from there, inviting people as editors or viewers. See
+[Albums in the native apps](/features/native-apps/using-the-apps#albums).
 
 ### Partners
 
@@ -36,10 +37,10 @@ You can read this guide to learn more about [partner sharing](/features/partner-
 
 You can create a public link to share a group of photos or videos, or an album, with anyone. The public link can be shared via email, social media, or any other method. There are a variety of options to customize the public link, such as setting an expiration date, password protection, and more. Public shared link is handy when you want to share a group of photos or videos with someone who doesn't have a Gallery account and allow the shared user to upload their photos or videos to your account.
 
-The public shared link is generated with a random URL, which acts as as a secret to avoid the link being guessed by unwanted parties, for instance.
+The public shared link is generated with a random URL, which acts as a secret to avoid the link being guessed by unwanted parties, for instance.
 
 ```
-https://my.immich.app/share/JUckRMxlgpo7F9BpyqGk_cZEwDzaU_U5LU5_oNZp1ETIBa9dpQ0b5ghNm_22QVJfn3k
+https://photos.example.com/share/JUckRMxlgpo7F9BpyqGk_cZEwDzaU_U5LU5_oNZp1ETIBa9dpQ0b5ghNm_22QVJfn3k
 ```
 
 ### Creating a public share link
@@ -52,9 +53,9 @@ You can create a public share link by selecting the photos or videos, or from th
 
 ### Sharing from a Shared Space
 
-A link created from inside a [Shared Space](shared-spaces.md) covers what the space shows, not just
-the photos you own. Contributions from other members are included, so the link matches what members
-see in the space.
+A link created from inside a [Shared Space](shared-spaces.md) covers everything the space shows.
+Photos other members contributed are part of it, so the link matches what members see in the
+space.
 
 Because publishing someone else's photo is a decision you make on their behalf, this is restricted
 and announced:
@@ -72,8 +73,8 @@ another member's photo only while:
 - you are still a member of the space.
 
 So a contributor who removes their photo from the space revokes it from the link at the same moment,
-without needing to know the link exists. Photos you own yourself are unaffected by any of this — they
-stay in the link either way. Deleting the space leaves the link working, reduced to your own photos.
+without needing to know the link exists. None of this touches photos you own yourself. They stay
+in the link either way. Deleting the space leaves the link working, reduced to your own photos.
 
 ### Customizing the public share link
 

@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:immich_mobile/constants/errors.dart';
+import 'package:immich_mobile/data/server/errors.dart';
 import 'package:immich_mobile/domain/models/memory.model.dart';
 import 'package:immich_mobile/extensions/asset_extensions.dart';
 import 'package:immich_mobile/providers/api.provider.dart';
@@ -24,7 +24,7 @@ class MemoryApiRepository extends ApiRepository {
   /// owner-scoped, so the local sync DB can never hold another user's memory. This endpoint
   /// widens the set to anything the viewer can see, then filters each memory's assets down to
   /// the ones the viewer may view and drops the memories left empty. See issue #997.
-  Future<List<DriftMemory>> getMemoryLane() async {
+  Future<List<Memory>> getMemoryLane() async {
     final dtos = await _searchMemoriesFor(DateTime.now());
 
     return dtos
@@ -75,6 +75,93 @@ class MemoryApiRepository extends ApiRepository {
     return (decoded as List).cast<MemoryResponseDto>();
   }
 
+  /// Every memory the viewer can see, including memories built from photos shared with them
+  /// through a Space, via the paginated `GET /memories` that immich-28675 added.
+  ///
+  /// Deliberately does NOT reuse [getMemoryLane]: that call is scoped to a single day
+  /// (`for=<today>`), which is what the lane wants and the list does not.
+  ///
+  /// It also does not send `for` at all. The server only applies `hideAt` when `for` is
+  /// present, so an unscoped call is the only way to get the full list -- at the cost of
+  /// `showAt` still being applied against now, which omits not-yet-shown memories. The
+  /// mobile list has no upcoming section, so that is the right trade here.
+  ///
+  /// `isUpcoming: false` is sent explicitly and unconditionally: `searchAccessible()` (which
+  /// serves this endpoint) passes `hideUnshownByDefault: false`, so omitting `isUpcoming`
+  /// entirely would let not-yet-shown memories back in -- unlike [getMemoryLane], which keeps
+  /// the hide-unshown default via `for`.
+  Future<List<Memory>> getAllMemories({bool onlyFavorites = false}) async {
+    const pageSize = 100;
+    // Backstop, not a product limit: a server that ignored `page` would otherwise loop here
+    // forever. 50 pages is 5000 memories, far past any real library's retention window.
+    const maxPages = 50;
+    final dtos = <MemoryResponseDto>[];
+
+    // How many rows the server's paged query MATCHES, before it filters the page it just read.
+    //
+    // `GET /memories` applies LIMIT/OFFSET in SQL and only afterwards drops memories whose type
+    // the viewer disabled in settings, and memories left with no viewable assets (server
+    // `memory.service.ts` `search`). A page can therefore come back short -- or even entirely
+    // empty -- with more rows still behind it, so the post-filter `batch.length` says nothing
+    // about whether the server is exhausted. Keying the stop on it silently truncated the list
+    // for any user who turned a single memory type off.
+    //
+    // `GET /memories/statistics` counts through the same predicates without the LIMIT, so it is
+    // the one end-of-results signal that keys on what the server actually paged over. Web's
+    // `memory-manager.svelte.ts` stops the same way.
+    final total = await _searchMemoriesTotal(onlyFavorites: onlyFavorites);
+
+    for (var page = 1; page <= maxPages; page++) {
+      final batch = await _searchMemoriesPage(page: page, size: pageSize, onlyFavorites: onlyFavorites);
+      dtos.addAll(batch);
+
+      if (total == null) {
+        // Statistics unavailable (older server, transient failure). Fall back to the weakest
+        // still-safe signal -- an empty page -- rather than to `batch.length < pageSize`, which
+        // is the post-filter length this whole fix exists to stop trusting.
+        if (batch.isEmpty) {
+          break;
+        }
+      } else if (page * pageSize >= total) {
+        break;
+      }
+    }
+
+    return dtos.map(_toDriftMemory).where((memory) => memory.assets.isNotEmpty).toList(growable: false);
+  }
+
+  /// Total rows `GET /memories` matches under the same filters, before its post-LIMIT filtering.
+  ///
+  /// Returns `null` rather than throwing when the endpoint is unavailable: a missing count only
+  /// degrades [getAllMemories]'s stop condition, and failing the whole call would drop the list
+  /// to the offline local-Drift fallback over a count the list can do without.
+  Future<int?> _searchMemoriesTotal({required bool onlyFavorites}) async {
+    try {
+      final statistics = await _apiService.memoriesApi.memoriesStatistics(
+        isUpcoming: false,
+        isSaved: onlyFavorites ? true : null,
+      );
+      return statistics?.total;
+    } catch (error) {
+      debugPrint('Failed to read memories statistics, falling back to empty-page pagination: $error');
+      return null;
+    }
+  }
+
+  /// One page of `GET /memories?page=&size=`.
+  Future<List<MemoryResponseDto>> _searchMemoriesPage({
+    required int page,
+    required int size,
+    required bool onlyFavorites,
+  }) => checkNull(
+    _apiService.memoriesApi.searchMemories(
+      page: page,
+      size: size,
+      isUpcoming: false,
+      isSaved: onlyFavorites ? true : null,
+    ),
+  );
+
   /// The local calendar day as `YYYY-MM-DD` — the same value web sends
   /// (`DateTime.now().toFormat('yyyy-MM-dd')`), so both clients ask for the same window.
   ///
@@ -85,7 +172,7 @@ class MemoryApiRepository extends ApiRepository {
   static String formatDay(DateTime day) =>
       '${day.year.toString().padLeft(4, '0')}-${day.month.toString().padLeft(2, '0')}-${day.day.toString().padLeft(2, '0')}';
 
-  static DriftMemory _toDriftMemory(MemoryResponseDto dto) => DriftMemory(
+  static Memory _toDriftMemory(MemoryResponseDto dto) => Memory(
     id: dto.id,
     createdAt: dto.createdAt,
     updatedAt: dto.updatedAt,
@@ -106,5 +193,6 @@ class MemoryApiRepository extends ApiRepository {
   static MemoryTypeEnum _toMemoryType(MemoryType type) => switch (type) {
     MemoryType.onThisDay => MemoryTypeEnum.onThisDay,
     MemoryType.rule => MemoryTypeEnum.rule,
+    MemoryType.birthday => MemoryTypeEnum.birthday,
   };
 }

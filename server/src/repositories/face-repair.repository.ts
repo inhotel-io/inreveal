@@ -1,12 +1,15 @@
-import { Kysely, sql, Transaction } from 'kysely';
+import { Kysely, Transaction, sql } from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
-import { SourceType } from 'src/enum';
-import { DB } from 'src/schema';
-import { reviewableAssetVisibility } from 'src/utils/face-review';
+import { AssetVisibility, SourceType } from 'src/enum.js';
+import { personDisplayName, trimmedPersonDisplayName } from 'src/gallery/utils/person-display-name.js';
+import { personType } from 'src/gallery/utils/person-sidecar.js';
+import { DB } from 'src/schema/index.js';
+import { FaceWithPhotoContext, reviewableAssetVisibility } from 'src/utils/face-review.js';
+import { accessibleTimelineAssetPredicate } from 'src/utils/shared-space-album-scope.js';
 
 export interface EligibleFaceRow {
   assetFaceId: string;
-  personId: string;
+  personGroupId: string;
   ownerId: string;
   embedding: string;
 }
@@ -37,6 +40,7 @@ export class FaceRepairRepository {
   async searchOwnerPeople(
     ownerId: string,
     options: { query?: string; page: number; size: number },
+    viewerId: string,
   ): Promise<{ people: OwnerPersonRow[]; total: number; hasMore: boolean }> {
     const trimmed = options.query?.trim();
     const escaped = trimmed
@@ -45,30 +49,137 @@ export class FaceRepairRepository {
       .replaceAll('_', String.raw`\_`);
     const namePattern = escaped ? `%${escaped}%` : undefined;
 
-    const base = this.db
-      .selectFrom('person')
-      .where('person.ownerId', '=', ownerId)
-      .$if(!!namePattern, (qb) => qb.where(() => sql`"person"."name" ILIKE ${namePattern} ESCAPE '\\'`));
+    // Start from the visibly named shared-space profiles and join them to the owner's people, once,
+    // instead of running a correlated name subquery for every owner person. The picker is often the
+    // owner's 20k+ unnamed clusters with only a handful of shared names; those sparse shared names
+    // drive the CTE. The owner rows still have to be read for the list and face counts, but the
+    // resolved-name expression is no longer evaluated per person by both the count and page queries.
+    const resolvedBase = () =>
+      this.db
+        .with('timeline_spaces', (qb) =>
+          qb
+            .selectFrom('shared_space_member')
+            .select('spaceId')
+            .where('userId', '=', viewerId)
+            .where('showInTimeline', '=', true),
+        )
+        .with(
+          (cte) => cte('named_shared_people').materialized(),
+          (qb) =>
+            qb
+              .selectFrom('shared_space_person as display_space_person')
+              .innerJoin(
+                'person_identity as display_person_identity',
+                'display_person_identity.identityId',
+                'display_space_person.identityId',
+              )
+              .innerJoin(
+                'person as owned_person',
+                'owned_person.personGroupId',
+                'display_person_identity.personGroupId',
+              )
+              .innerJoin('shared_space_member as display_space_member', (join) =>
+                join
+                  .onRef('display_space_member.spaceId', '=', 'display_space_person.spaceId')
+                  .on('display_space_member.userId', '=', viewerId)
+                  .on('display_space_member.showInTimeline', '=', true),
+              )
+              .distinctOn('owned_person.personGroupId')
+              .select([
+                'owned_person.personGroupId as personGroupId',
+                sql<string>`${trimmedPersonDisplayName('display_space_person.name')}`.as('sharedName'),
+              ])
+              .where('owned_person.ownerId', '=', ownerId)
+              .where(sql<boolean>`NULLIF(${trimmedPersonDisplayName('owned_person.name')}, '') IS NULL`)
+              .where('display_space_person.isHidden', '=', false)
+              .where(sql<boolean>`"display_space_person"."type" = ${personType('owned_person')}`)
+              .where(sql<boolean>`NULLIF(${trimmedPersonDisplayName('display_space_person.name')}, '') IS NOT NULL`)
+              .where((eb) =>
+                eb.exists(
+                  eb
+                    .selectFrom('shared_space_person_face as display_space_person_face')
+                    .innerJoin(
+                      'asset_face as display_profile_face',
+                      'display_profile_face.id',
+                      'display_space_person_face.assetFaceId',
+                    )
+                    .innerJoin('asset', 'asset.id', 'display_profile_face.assetId')
+                    .select(sql`1`.as('one'))
+                    .whereRef('display_space_person_face.personId', '=', 'display_space_person.id')
+                    .where('display_profile_face.deletedAt', 'is', null)
+                    .where('display_profile_face.isVisible', '=', true)
+                    .where('asset.deletedAt', 'is', null)
+                    .where('asset.isOffline', '=', false)
+                    .where('asset.visibility', '=', AssetVisibility.Timeline)
+                    .where(
+                      sql<boolean>`(${accessibleTimelineAssetPredicate({ userId: viewerId, hasTimelineSpaces: true })})`,
+                    ),
+                ),
+              )
+              .orderBy('owned_person.personGroupId')
+              .orderBy(sql`lower(${trimmedPersonDisplayName('display_space_person.name')})`)
+              .orderBy('display_space_person.updatedAt', 'desc')
+              .orderBy('display_space_person.id', 'asc'),
+        )
+        .with(
+          (cte) => cte('resolved_people').materialized(),
+          (qb) =>
+            qb
+              .selectFrom('person')
+              .leftJoin('named_shared_people', 'named_shared_people.personGroupId', 'person.personGroupId')
+              .select([
+                'person.ownerId',
+                'person.personGroupId',
+                'person.faceAssetId',
+                sql<string | null>`COALESCE(
+                  NULLIF(${trimmedPersonDisplayName('person.name')}, ''),
+                  NULLIF(${trimmedPersonDisplayName('named_shared_people.sharedName')}, '')
+                )`.as('resolvedName'),
+              ])
+              .where('person.ownerId', '=', ownerId),
+        )
+        .selectFrom('resolved_people')
+        .$if(!!namePattern, (qb) =>
+          qb.where(
+            () =>
+              sql`f_unaccent(${sql.ref('resolved_people.resolvedName')}) ILIKE f_unaccent(${namePattern}) ESCAPE '\\'`,
+          ),
+        );
 
-    const { count } = await base.select((eb) => eb.fn.countAll().as('count')).executeTakeFirstOrThrow();
-    const total = Number(count);
-
-    const rows = await base
-      .leftJoin('asset_face', (join) =>
-        join
-          .onRef('asset_face.personId', '=', 'person.id')
-          .on('asset_face.deletedAt', 'is', null)
-          .on('asset_face.isVisible', '=', true),
-      )
-      .select(['person.id as id', 'person.name as name', 'person.faceAssetId as thumbnailFaceId'])
-      .select((eb) => eb.fn.count('asset_face.id').as('faceCount'))
-      .groupBy(['person.id'])
-      .orderBy(sql`NULLIF(BTRIM(person.name), '') is null`, 'asc')
-      .orderBy('person.name', 'asc')
-      .orderBy('person.id', 'asc')
+    const page = resolvedBase()
+      .select(['resolved_people.personGroupId as id', 'resolved_people.faceAssetId as thumbnailFaceId'])
+      .select(sql<string>`COALESCE(${sql.ref('resolved_people.resolvedName')}, '')`.as('name'))
+      .select(sql<string>`count(*) over ()`.as('total'))
+      .orderBy(sql`${sql.ref('resolved_people.resolvedName')} IS NULL`, 'asc')
+      .orderBy(sql`${sql.ref('resolved_people.resolvedName')}`, 'asc')
+      .orderBy('resolved_people.personGroupId', 'asc')
       .limit(options.size + 1)
-      .offset(options.page * options.size)
+      .offset(options.page * options.size);
+    // Faces are counted for the people of the page only.
+    const rows = await this.db
+      .selectFrom(page.as('page'))
+      .selectAll('page')
+      .select((eb) =>
+        eb
+          .selectFrom('asset_face')
+          .whereRef('asset_face.personGroupId', '=', 'page.id')
+          .where('asset_face.deletedAt', 'is', null)
+          .where('asset_face.isVisible', '=', true)
+          .select((eb) => eb.fn.countAll().as('count'))
+          .as('faceCount'),
+      )
+      .orderBy(sql`page.name = ''`, 'asc')
+      .orderBy('page.name', 'asc')
+      .orderBy('page.id', 'asc')
       .execute();
+
+    let total = rows.length > 0 ? Number(rows[0].total) : 0;
+    if (rows.length === 0 && options.page > 0) {
+      const totalRow = await resolvedBase()
+        .select((eb) => eb.fn.countAll<string>().as('count'))
+        .executeTakeFirstOrThrow();
+      total = Number(totalRow.count);
+    }
 
     const hasMore = rows.length > options.size;
     const people = rows.slice(0, options.size).map((row) => ({
@@ -86,24 +197,25 @@ export class FaceRepairRepository {
   // searchOwnerPeople's exact join conditions (deletedAt is null, isVisible = true) so faceCount agrees between
   // the browser grid and this review-page header — a mismatch there would read as a bug. No `@GenerateSql`:
   // this repository has none.
-  async getPersonMetadata(personId: string): Promise<PersonMetadataRow | undefined> {
+  async getPersonMetadata(personGroupId: string, viewerId: string): Promise<PersonMetadataRow | undefined> {
     const row = await this.db
       .selectFrom('person')
       .leftJoin('asset_face', (join) =>
         join
-          .onRef('asset_face.personId', '=', 'person.id')
+          .onRef('asset_face.personGroupId', '=', 'person.personGroupId')
           .on('asset_face.deletedAt', 'is', null)
           .on('asset_face.isVisible', '=', true),
       )
       .select([
-        'person.id as id',
-        'person.name as name',
+        'person.personGroupId as id',
+        sql<string>`COALESCE(${personDisplayName('person', viewerId)}, '')`.as('name'),
         'person.ownerId as ownerId',
         'person.faceAssetId as thumbnailFaceId',
       ])
       .select((eb) => eb.fn.count('asset_face.id').as('faceCount'))
-      .where('person.id', '=', personId)
-      .groupBy(['person.id'])
+      .where('person.personGroupId', '=', personGroupId)
+      // grouped by the composite PRIMARY KEY — see face-repair-scan.repository.ts
+      .groupBy(['person.ownerId', 'person.personGroupId'])
       .executeTakeFirst();
 
     return row && { ...row, faceCount: Number(row.faceCount) };
@@ -111,29 +223,29 @@ export class FaceRepairRepository {
 
   // Non-Timeline faces (e.g. Archive) are intentionally eligible: they may be left unassigned
   // after repair if recognition cannot re-home them, which is the accepted outcome (blank > wrong).
-  streamEligibleFaces(options: { ownerId?: string; personId?: string; personIds?: string[] }) {
+  streamEligibleFaces(options: { ownerId?: string; personGroupId?: string; personGroupIds?: string[] }) {
     return this.db
       .selectFrom('asset_face')
       .innerJoin('asset', 'asset.id', 'asset_face.assetId')
       .innerJoin('face_search', 'face_search.faceId', 'asset_face.id')
       .select([
         'asset_face.id as assetFaceId',
-        'asset_face.personId as personId',
+        'asset_face.personGroupId as personGroupId',
         'asset.ownerId as ownerId',
         sql<string>`face_search.embedding`.as('embedding'),
       ])
-      .where('asset_face.personId', 'is not', null)
+      .where('asset_face.personGroupId', 'is not', null)
       .where('asset_face.sourceType', '=', sql.lit(SourceType.MachineLearning))
       .where('asset_face.deletedAt', 'is', null)
       .where('asset_face.isVisible', '=', true)
       .where('asset.deletedAt', 'is', null)
       .where((eb) => reviewableAssetVisibility(eb))
       .$if(!!options.ownerId, (qb) => qb.where('asset.ownerId', '=', options.ownerId!))
-      .$if(!!options.personId, (qb) => qb.where('asset_face.personId', '=', options.personId!))
-      .$if(!!options.personIds && options.personIds.length > 0, (qb) =>
-        qb.where('asset_face.personId', 'in', options.personIds!),
+      .$if(!!options.personGroupId, (qb) => qb.where('asset_face.personGroupId', '=', options.personGroupId!))
+      .$if(!!options.personGroupIds && options.personGroupIds.length > 0, (qb) =>
+        qb.where('asset_face.personGroupId', 'in', options.personGroupIds!),
       )
-      .$narrowType<{ personId: string }>()
+      .$narrowType<{ personGroupId: string }>()
       .stream();
   }
 
@@ -144,8 +256,8 @@ export class FaceRepairRepository {
   // hottest tables). Mirrors streamEligibleFaces' eligibility filter exactly.
   getEligibleFacePage(options: {
     ownerId?: string;
-    personId?: string;
-    personIds?: string[];
+    personGroupId?: string;
+    personGroupIds?: string[];
     afterId?: string;
     limit: number;
   }): Promise<EligibleFaceRow[]> {
@@ -155,42 +267,42 @@ export class FaceRepairRepository {
       .innerJoin('face_search', 'face_search.faceId', 'asset_face.id')
       .select([
         'asset_face.id as assetFaceId',
-        'asset_face.personId as personId',
+        'asset_face.personGroupId as personGroupId',
         'asset.ownerId as ownerId',
         sql<string>`face_search.embedding`.as('embedding'),
       ])
-      .where('asset_face.personId', 'is not', null)
+      .where('asset_face.personGroupId', 'is not', null)
       .where('asset_face.sourceType', '=', sql.lit(SourceType.MachineLearning))
       .where('asset_face.deletedAt', 'is', null)
       .where('asset_face.isVisible', '=', true)
       .where('asset.deletedAt', 'is', null)
       .where((eb) => reviewableAssetVisibility(eb))
       .$if(!!options.ownerId, (qb) => qb.where('asset.ownerId', '=', options.ownerId!))
-      .$if(!!options.personId, (qb) => qb.where('asset_face.personId', '=', options.personId!))
-      .$if(!!options.personIds && options.personIds.length > 0, (qb) =>
-        qb.where('asset_face.personId', 'in', options.personIds!),
+      .$if(!!options.personGroupId, (qb) => qb.where('asset_face.personGroupId', '=', options.personGroupId!))
+      .$if(!!options.personGroupIds && options.personGroupIds.length > 0, (qb) =>
+        qb.where('asset_face.personGroupId', 'in', options.personGroupIds!),
       )
       .$if(!!options.afterId, (qb) => qb.where('asset_face.id', '>', options.afterId!))
       .orderBy('asset_face.id')
       .limit(options.limit)
-      .$narrowType<{ personId: string }>()
+      .$narrowType<{ personGroupId: string }>()
       .execute();
   }
 
-  async countEligibleFaces(options: { ownerId?: string; personId?: string }): Promise<number> {
+  async countEligibleFaces(options: { ownerId?: string; personGroupId?: string }): Promise<number> {
     const { count } = await this.db
       .selectFrom('asset_face')
       .innerJoin('asset', 'asset.id', 'asset_face.assetId')
       .innerJoin('face_search', 'face_search.faceId', 'asset_face.id')
       .select((eb) => eb.fn.countAll().as('count'))
-      .where('asset_face.personId', 'is not', null)
+      .where('asset_face.personGroupId', 'is not', null)
       .where('asset_face.sourceType', '=', sql.lit(SourceType.MachineLearning))
       .where('asset_face.deletedAt', 'is', null)
       .where('asset_face.isVisible', '=', true)
       .where('asset.deletedAt', 'is', null)
       .where((eb) => reviewableAssetVisibility(eb))
       .$if(!!options.ownerId, (qb) => qb.where('asset.ownerId', '=', options.ownerId!))
-      .$if(!!options.personId, (qb) => qb.where('asset_face.personId', '=', options.personId!))
+      .$if(!!options.personGroupId, (qb) => qb.where('asset_face.personGroupId', '=', options.personGroupId!))
       .executeTakeFirstOrThrow();
     return Number(count);
   }
@@ -198,13 +310,13 @@ export class FaceRepairRepository {
   // Count ALL of a person's still-present faces — any source type, visible or hidden — not just the
   // ML+visible "eligible" set. Used as the delete gate for an emptied manual-move source (A2): countEligibleFaces
   // can read 0 while the person still holds hidden or Manual-sourced faces, and deleting it then orphans those
-  // survivors (the FK's onDelete: SET NULL nulls their personId). Only a person with zero remaining faces is safe
+  // survivors (the FK's onDelete: SET NULL nulls their personGroupId). Only a person with zero remaining faces is safe
   // to delete.
-  async countAllFaces(personId: string): Promise<number> {
+  async countAllFaces(personGroupId: string): Promise<number> {
     const { count } = await this.db
       .selectFrom('asset_face')
       .select((eb) => eb.fn.countAll().as('count'))
-      .where('personId', '=', personId)
+      .where('personGroupId', '=', personGroupId)
       .where('deletedAt', 'is', null)
       .executeTakeFirstOrThrow();
     return Number(count);
@@ -215,14 +327,14 @@ export class FaceRepairRepository {
   // and the returned page are precisely the set an entire-cluster move enumerates and moves. Ordered by
   // asset_face.id for a stable offset cursor.
   async getClusterFacePage(
-    personId: string,
+    personGroupId: string,
     options: { excludeFaceIds: string[]; limit: number; offset: number },
-  ): Promise<{ faces: { assetFaceId: string }[]; total: number; hasMore: boolean }> {
+  ): Promise<{ faces: FaceWithPhotoContext[]; total: number; hasMore: boolean }> {
     const base = this.db
       .selectFrom('asset_face')
       .innerJoin('asset', 'asset.id', 'asset_face.assetId')
       .innerJoin('face_search', 'face_search.faceId', 'asset_face.id')
-      .where('asset_face.personId', '=', personId)
+      .where('asset_face.personGroupId', '=', personGroupId)
       .where('asset_face.sourceType', '=', sql.lit(SourceType.MachineLearning))
       .where('asset_face.deletedAt', 'is', null)
       .where('asset_face.isVisible', '=', true)
@@ -234,25 +346,36 @@ export class FaceRepairRepository {
     const total = Number(count);
 
     const rows = await base
-      .select(['asset_face.id as assetFaceId'])
+      .select([
+        'asset_face.id as assetFaceId',
+        // #1061: the console needs the capture date and the box to render a source-photo preview. `asset` is
+        // already joined above, so these are free columns rather than a second query.
+        'asset.localDateTime',
+        'asset_face.boundingBoxX1',
+        'asset_face.boundingBoxY1',
+        'asset_face.boundingBoxX2',
+        'asset_face.boundingBoxY2',
+        'asset_face.imageWidth',
+        'asset_face.imageHeight',
+      ])
       .orderBy('asset_face.id')
       .limit(options.limit)
       .offset(options.offset)
       .execute();
 
     return {
-      faces: rows.map((row) => ({ assetFaceId: row.assetFaceId })),
+      faces: rows,
       total,
       hasMore: options.offset + rows.length < total,
     };
   }
 
-  // Which of `faceIds` are currently eligible ON `personId`. Mirrors getClusterFacePage's predicate so
+  // Which of `faceIds` are currently eligible ON `personGroupId`. Mirrors getClusterFacePage's predicate so
   // "lockable" is exactly "listed on the manual review page" — a third, subtly different eligibility
   // predicate would be a bug farm. Advisory only: the write-time guards in reattributeFaces/detachFaces
   // remain authoritative; this exists so a manual lock that cannot apply is an explicit 400 rather than
   // a silent no-op.
-  async getEligibleFaceIdsForPerson(personId: string, faceIds: string[]): Promise<Set<string>> {
+  async getEligibleFaceIdsForPerson(personGroupId: string, faceIds: string[]): Promise<Set<string>> {
     if (faceIds.length === 0) {
       return new Set();
     }
@@ -262,7 +385,7 @@ export class FaceRepairRepository {
       .innerJoin('face_search', 'face_search.faceId', 'asset_face.id')
       .select(['asset_face.id as assetFaceId'])
       .where('asset_face.id', 'in', faceIds)
-      .where('asset_face.personId', '=', personId)
+      .where('asset_face.personGroupId', '=', personGroupId)
       .where('asset_face.sourceType', '=', sql.lit(SourceType.MachineLearning))
       .where('asset_face.deletedAt', 'is', null)
       .where('asset_face.isVisible', '=', true)
@@ -293,9 +416,9 @@ export class FaceRepairRepository {
       const chunk = assetFaceIds.slice(index, index + 1000);
       const rows = await db
         .updateTable('asset_face')
-        .set({ personId: toPersonId })
+        .set({ personGroupId: toPersonId })
         .where('id', 'in', chunk)
-        .where('personId', '=', fromPersonId)
+        .where('personGroupId', '=', fromPersonId)
         .where('sourceType', '=', sql.lit(SourceType.MachineLearning))
         .where('deletedAt', 'is', null)
         .where('isVisible', '=', true)
@@ -308,25 +431,25 @@ export class FaceRepairRepository {
     return movedIds;
   }
 
-  // Detach ("Not a face", Slice 5): retire the given faces from `personId` (same ML/visible/not-deleted
+  // Detach ("Not a face", Slice 5): retire the given faces from `personGroupId` (same ML/visible/not-deleted
   // eligibility re-check as reattributeFaces, and the same still-on-source guard) AND strip their identity
   // link in the SAME chunk/transaction — never via FaceIdentityRepository.unlinkFaces, whose own `this.db`
   // would run outside a caller-supplied `trx` and break the pair's atomicity (a crash between the two writes
-  // would leave a face still carrying `personId`'s identity, which a later FaceIdentityBackfill pass could
+  // would leave a face still carrying `personGroupId`'s identity, which a later FaceIdentityBackfill pass could
   // resolve right back onto it — the exact regression this pairing (E4) guards against). Returns the ids
   // actually detached, so the caller can regenerate the person's representative thumbnail for exactly those
   // (E19/M21).
   //
-  // The write is `personId = NULL` AND `deletedAt = now()` — soft-delete, the same primitive the face editor's
+  // The write is `personGroupId = NULL` AND `deletedAt = now()` — soft-delete, the same primitive the face editor's
   // own "delete face" uses (PersonRepository.softDeleteAssetFaces). Unassigning ALONE is not durable and was the
-  // bug: PersonService.queueRecognizeFaces streams every `personId IS NULL` visible ML face back into the
+  // bug: PersonService.queueRecognizeFaces streams every `personGroupId IS NULL` visible ML face back into the
   // FacialRecognition queue, which re-matches it by embedding and re-assigns it to whichever neighbour has a
   // person — for a crop that was mis-clustered INTO this person, that neighbour is very often this person again.
   // So a merely-unassigned "not a face" would silently boomerang back onto the cluster and re-flag on the next
   // scan, contradicting the console's own promise that a detached crop "stops being proposed for anyone".
   // `deletedAt` is what makes that promise true: every recognition-candidate query filters `deletedAt IS NULL`.
   async detachFaces(
-    personId: string,
+    personGroupId: string,
     assetFaceIds: string[],
     db: Kysely<DB> | Transaction<DB> = this.db,
   ): Promise<string[]> {
@@ -340,9 +463,9 @@ export class FaceRepairRepository {
       const chunk = assetFaceIds.slice(index, index + 1000);
       const rows = await db
         .updateTable('asset_face')
-        .set({ personId: null, deletedAt: new Date() })
+        .set({ personGroupId: null, deletedAt: new Date() })
         .where('id', 'in', chunk)
-        .where('personId', '=', personId)
+        .where('personGroupId', '=', personGroupId)
         .where('sourceType', '=', sql.lit(SourceType.MachineLearning))
         .where('deletedAt', 'is', null)
         .where('isVisible', '=', true)
@@ -362,8 +485,10 @@ export class FaceRepairRepository {
   // persons whose representative face actually changed so callers can regenerate their thumbnails — a fully
   // drained person whose faceAssetId was already NULL is excluded (the SET yields NULL again: a no-op that would
   // otherwise queue a wasted thumbnail regen for a faceless person — A3).
-  async reconcileRepresentativeFaces(personIds: string[]): Promise<string[]> {
-    if (personIds.length === 0) {
+  async reconcileRepresentativeFaces(
+    personGroupIds: string[],
+  ): Promise<Array<{ personGroupId: string; ownerId: string }>> {
+    if (personGroupIds.length === 0) {
       return [];
     }
     const updated = await this.db
@@ -373,13 +498,13 @@ export class FaceRepairRepository {
           .selectFrom('asset_face as remaining')
           .innerJoin('asset', 'asset.id', 'remaining.assetId')
           .select('remaining.id')
-          .whereRef('remaining.personId', '=', 'person.id')
+          .whereRef('remaining.personGroupId', '=', 'person.personGroupId')
           .where('remaining.deletedAt', 'is', null)
           .where('remaining.isVisible', '=', true)
           .where('asset.deletedAt', 'is', null)
           .limit(1),
       }))
-      .where('person.id', 'in', personIds)
+      .where('person.personGroupId', 'in', personGroupIds)
       .where((eb) =>
         eb.or([
           eb('person.faceAssetId', 'is', null),
@@ -389,7 +514,7 @@ export class FaceRepairRepository {
                 .selectFrom('asset_face as current')
                 .select(sql`1`.as('one'))
                 .whereRef('current.id', '=', 'person.faceAssetId')
-                .whereRef('current.personId', '=', 'person.id'),
+                .whereRef('current.personGroupId', '=', 'person.personGroupId'),
             ),
           ),
         ]),
@@ -405,15 +530,15 @@ export class FaceRepairRepository {
               .selectFrom('asset_face as candidate')
               .innerJoin('asset', 'asset.id', 'candidate.assetId')
               .select(sql`1`.as('one'))
-              .whereRef('candidate.personId', '=', 'person.id')
+              .whereRef('candidate.personGroupId', '=', 'person.personGroupId')
               .where('candidate.deletedAt', 'is', null)
               .where('candidate.isVisible', '=', true)
               .where('asset.deletedAt', 'is', null),
           ),
         ]),
       )
-      .returning('person.id')
+      .returning(['person.personGroupId as id', 'person.ownerId as ownerId'])
       .execute();
-    return updated.map((row) => row.id);
+    return updated.map((row) => ({ personGroupId: row.id, ownerId: row.ownerId }));
   }
 }

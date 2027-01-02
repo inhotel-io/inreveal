@@ -1,14 +1,14 @@
 <script lang="ts">
-  import { longPress } from '$lib/actions/long-press';
-  import { SCROLL_PROPERTIES } from '$lib/components/shared-components/album-selection/album-selection-utils';
-  import SpaceCollage from '$lib/components/spaces/space-collage.svelte';
-  import { mediaQueryManager } from '$lib/stores/media-query-manager.svelte';
-  import { normalizeSearchString } from '$lib/utils/string-utils';
+  import { longPress } from '#lib/actions/long-press.ts';
+  import { SCROLL_PROPERTIES } from '#lib/components/shared-components/album-selection/album-selection-utils.ts';
+  import SpaceCollage from '#lib/components/spaces/space-collage.svelte';
+  import { mediaQueryManager } from '#lib/stores/media-query-manager.svelte.ts';
+  import { normalizeSearchString } from '#lib/utils/string-utils.ts';
   import type { SharedSpaceResponseDto } from '@immich/sdk';
   import { Icon } from '@immich/ui';
   import { mdiAccountMultipleOutline, mdiCheckCircle, mdiChevronDown, mdiChevronUp } from '@mdi/js';
-  import type { Action } from 'svelte/action';
   import { t } from 'svelte-i18n';
+  import type { Action } from 'svelte/action';
 
   interface Props {
     space: SharedSpaceResponseDto;
@@ -105,13 +105,13 @@
     <span class="flex h-full flex-col items-start justify-center overflow-hidden">
       <span class="w-full shrink truncate">{nameParts[0]}<b>{nameParts[1]}</b>{nameParts[2]}</span>
       <span class="flex gap-2 text-sm" data-testid="space-row-details">
-        {#if space.assetCount != null}
+        {#if space.assetCount !== undefined}
           <span>{$t('items_count', { values: { count: space.assetCount } })}</span>
         {/if}
-        {#if space.assetCount != null && space.memberCount != null}
+        {#if space.assetCount !== undefined && space.memberCount !== undefined}
           <span>&middot;</span>
         {/if}
-        {#if space.memberCount != null}
+        {#if space.memberCount !== undefined}
           <span>{space.memberCount} {$t('members')}</span>
         {/if}
       </span>

@@ -45,6 +45,14 @@ enum ScrollDrainAction {
 /// target date. Until then it keeps retrying — this is what makes the scroll
 /// survive the timeline being reloaded fresh by the navigation, where the scroll
 /// view is not laid out for several frames after the segments arrive.
+///
+/// [pendingSpaceId] is the space the request names (null for the personal timeline)
+/// and [timelineSpaceId] the space this timeline shows. They must match: a Space
+/// timeline is pushed OVER the main one, which stays mounted and listening on the same
+/// latch, so an unscoped drain lets whichever is laid out first consume the request —
+/// and for a Space photo that is the main timeline, which scrolls to the right day and
+/// shows nothing (#1047). A request for another timeline reads as `idle` rather than
+/// `giveUp` so it survives for the timeline it was addressed to.
 ScrollDrainAction decideScrollDrain({
   required bool hasPending,
   required bool segmentsLoaded,
@@ -53,16 +61,26 @@ ScrollDrainAction decideScrollDrain({
   required bool isOverviewTimeline,
   required int attempts,
   required int maxAttempts,
+  String? pendingSpaceId,
+  String? timelineSpaceId,
 }) {
-  if (!hasPending) return ScrollDrainAction.idle;
+  if (!hasPending || pendingSpaceId != timelineSpaceId) {
+    return ScrollDrainAction.idle;
+  }
   // `scroll` stays ahead of the budget check so a request that becomes ready on the
   // very last frame still scrolls. `!isOverviewTimeline` gates it so an overview
   // timeline can never scroll to a year/month card — the #822 symptom.
-  if (segmentsLoaded && laidOut && segmentMatched && !isOverviewTimeline) return ScrollDrainAction.scroll;
+  if (segmentsLoaded && laidOut && segmentMatched && !isOverviewTimeline) {
+    return ScrollDrainAction.scroll;
+  }
   // The budget sits AHEAD of the switch so a grouping write that never lands
   // (pinned by timelineArgs, or a dateless bucket source) cannot spin forever.
-  if (attempts >= maxAttempts) return ScrollDrainAction.giveUp;
-  if (isOverviewTimeline) return ScrollDrainAction.switchToDayGrouping;
+  if (attempts >= maxAttempts) {
+    return ScrollDrainAction.giveUp;
+  }
+  if (isOverviewTimeline) {
+    return ScrollDrainAction.switchToDayGrouping;
+  }
   return ScrollDrainAction.retry;
 }
 
@@ -73,6 +91,7 @@ ScrollDrainAction decideScrollDrain({
 /// segment in the same month — timeline buckets are typically monthly (their
 /// date is the first of the month), so the month fallback is what usually
 /// matches an asset taken mid-month. Returns null when nothing matches.
+// ignore: unused-code
 int? findMatchingSegmentIndex(List<DateTime?> segmentDates, DateTime target) {
   for (var i = 0; i < segmentDates.length; i++) {
     final d = segmentDates[i];
@@ -125,7 +144,11 @@ ScrollResolveOutcome decideScrollResolve({
   required bool stillHasClients,
   required bool targetUnchanged,
 }) {
-  if (!stillMounted || !stillHasClients) return ScrollResolveOutcome.abandonUnmounted;
-  if (!targetUnchanged) return ScrollResolveOutcome.abandonStale;
+  if (!stillMounted || !stillHasClients) {
+    return ScrollResolveOutcome.abandonUnmounted;
+  }
+  if (!targetUnchanged) {
+    return ScrollResolveOutcome.abandonStale;
+  }
   return ScrollResolveOutcome.proceed;
 }

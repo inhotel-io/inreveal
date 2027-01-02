@@ -1,8 +1,13 @@
 ---
-sidebar_position: 1
+sidebar_position: 91
+sidebar_label: 'Previous app: backup'
 ---
 
-# Mobile Backup
+# Backup in the previous mobile app
+
+:::info Previous mobile app
+This page describes the previous mobile app, which the native iPhone, iPad and Android apps replaced in v6.0.0. The native apps back up differently: see [Backup in the native apps](/features/native-apps/backup).
+:::
 
 ## Overview
 
@@ -16,7 +21,7 @@ width="400px"
 title="Upload button"
 />
 
-## General Features
+## General features
 
 ### Backup albums selection
 
@@ -30,9 +35,9 @@ You can select which albums on your mobile device to back up to the server. You 
 
 ### Deduplication
 
-When you first select albums for backup, Gallery calculates a checksum for each file's content. This checksum identifies assets already on the server—whether uploaded via CLI, web interface, or another device. Files matching existing assets are skipped, preventing duplicate uploads and saving bandwidth.
+When you first select albums for backup, Gallery calculates a checksum for each file's content. The checksum identifies assets that are already on the server, whether they were uploaded via the CLI, the web interface, or another device. Files that match an existing asset are skipped, so nothing is uploaded twice.
 
-This also applies to assets that were resolved as visual duplicates via the [Duplicates Utility](/features/duplicates-utility#re-upload-prevention). When you keep one copy and trash the others, Gallery remembers the trashed files' checksums so the mobile app won't re-upload them.
+This also covers visual duplicates you resolved in the [Duplicates Utility](/features/duplicates-utility#re-upload-prevention). When you keep one copy and trash the rest, Gallery remembers the checksums of the trashed files, so the mobile app will not upload them again.
 
 ### Networking requirements
 
@@ -56,7 +61,7 @@ When enabled, Gallery automatically creates albums on the server that mirror the
 
 This is a one-way sync from your device to the server. You can enable this feature at any time and use the **Reorganize into album** button to backfill existing uploads into their corresponding albums.
 
-## Platform Specific Features
+## Platform specific features
 
 ### Android
 
@@ -80,8 +85,8 @@ title="Android backup options"
 
 - iOS automatically manages background tasks; the app cannot control when the background upload task will run. The more frequently you open the app, the more often background tasks will run.
 
-#### iCloud Backup
+#### iCloud backup
 
 Local albums containing assets from iCloud and marked for backup in Gallery will be pulled from iCloud and temporarily stored in the app's cache folder. Once the hashing and uploading process is completed, the temporary files will be emptied.
 
-This process may consume additional data and storage space on your device, especially if you have a large number of iCloud photos and videos. Please ensure you have sufficient storage space and monitor your data usage if you are not connected to Wi-Fi.
+This process may consume additional data and storage space on your device, especially if you have a large number of photos and videos in iCloud. Please ensure you have sufficient storage space and monitor your data usage if you are not connected to Wi-Fi.

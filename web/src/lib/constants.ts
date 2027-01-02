@@ -2,22 +2,6 @@ import { QueueName } from '@immich/sdk';
 
 export const UUID_REGEX = /^[\dA-Fa-f]{8}(?:\b-[\dA-Fa-f]{4}){3}\b-[\dA-Fa-f]{12}$/;
 
-export enum AssetAction {
-  ARCHIVE = 'archive',
-  UNARCHIVE = 'unarchive',
-  TRASH = 'trash',
-  DELETE = 'delete',
-  RESTORE = 'restore',
-  STACK = 'stack',
-  UNSTACK = 'unstack',
-  SET_STACK_PRIMARY_ASSET = 'set-stack-primary-asset',
-  REMOVE_ASSET_FROM_STACK = 'remove-asset-from-stack',
-  SET_VISIBILITY_LOCKED = 'set-visibility-locked',
-  SET_VISIBILITY_TIMELINE = 'set-visibility-timeline',
-  SET_PERSON_FEATURED_PHOTO = 'set-person-featured-photo',
-  RATING = 'rating',
-}
-
 export type SharedLinkTab = 'all' | 'album' | 'individual';
 
 export enum ProjectionType {
@@ -36,6 +20,12 @@ export const dateFormats = {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
+    timeZone: 'UTC',
+  } satisfies Intl.DateTimeFormatOptions,
+  albumShort: {
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
   } satisfies Intl.DateTimeFormatOptions,
   settings: {
     month: 'short',
@@ -46,13 +36,18 @@ export const dateFormats = {
 
 export enum QueryParameter {
   ACTION = 'action',
+  ASSET_ID = 'assetId',
   ID = 'id',
+  IS_FAVORITE = 'isFavorite',
+  IS_HIDDEN = 'isHidden',
   IS_OPEN = 'isOpen',
-  MEMORY_ID = 'memoryId',
+  IS_SAVED = 'isSaved',
   OPEN_SETTING = 'openSetting',
   PREVIOUS_ROUTE = 'previousRoute',
   QUERY = 'query',
   SEARCHED_PEOPLE = 'searchedPeople',
+  SHARED_BY_ID = 'sharedById',
+  SHARED_WITH_ID = 'sharedWithId',
   SMART_SEARCH = 'smartSearch',
   SPACE_ID = 'spaceId',
   PAGE = 'page',
@@ -71,6 +66,7 @@ export enum OpenQueryParam {
   STORAGE_TEMPLATE = 'storage-template',
   NOTIFICATIONS = 'notifications',
   PURCHASE_SETTINGS = 'user-purchase-settings',
+  SHARING = 'sharing',
 }
 
 export const maximumLengthSearchPeople = 100;
@@ -90,6 +86,10 @@ export const timeToLoadTheMap: number = 100;
 export const timeBeforeShowLoadingSpinner: number = 100;
 
 export const timeDebounceOnSearch: number = 300;
+export const resourceUpdateBatchDelay = 500;
+export const correlationIdHeader = 'X-Correlation-ID';
+export const workflowLogsPageSize = 50;
+export const tagChangeConfirmationThreshold = 40;
 
 export const fallbackLocale = {
   code: 'en-US',
@@ -256,7 +256,7 @@ export interface Lang {
   rtl?: boolean;
 }
 
-export const defaultLang: Lang = { name: 'English', code: 'en', loader: () => import('$i18n/en.json') };
+export const defaultLang: Lang = { name: 'English', code: 'en', loader: () => import('#i18n/en.json') };
 
 export enum ImmichProduct {
   Client = 'immich-client',
@@ -269,6 +269,7 @@ export enum SettingInputFieldType {
   NUMBER = 'number',
   PASSWORD = 'password',
   COLOR = 'color',
+  NAME = 'name',
 }
 
 export const AlbumPageViewMode = {
@@ -315,14 +316,23 @@ export enum BackupFileStatus {
 
 export const assetViewerFadeDuration: number = 150;
 
+export const libraryTableClasses = {
+  column1: 'w-4/12',
+  column2: 'w-4/12',
+  column3: 'w-1/12',
+  column4: 'w-1/12',
+  column5: 'w-1/12',
+  column6: 'w-1/12 flex justify-end',
+};
+
 export const IOS_APP_STORE_URL = 'https://apps.apple.com/app/id6761776289';
 export const ANDROID_INSTALL_URL = '/install';
 
 /**
- * Queues rendered by the admin Jobs page and driven from the command palette's
- * bulk verbs. Omits system queues (BackgroundTask, Search, Notifications,
- * BackupDatabase, Workflow, Editor, StorageBackendMigration).
- */
+Queues rendered by the admin Jobs page and driven from the command palette's
+bulk verbs. Omits system queues (BackgroundTask, Search, Notifications,
+BackupDatabase, Workflow, Editor, StorageBackendMigration).
+*/
 export const ADMIN_VISIBLE_QUEUES = [
   QueueName.ThumbnailGeneration,
   QueueName.MetadataExtraction,
@@ -333,9 +343,13 @@ export const ADMIN_VISIBLE_QUEUES = [
   QueueName.FaceDetection,
   QueueName.FacialRecognition,
   QueueName.PeopleBackfill,
+  QueueName.PersonCover,
   QueueName.Ocr,
   QueueName.PetDetection,
+  QueueName.PetRecognition,
   QueueName.Classification,
+  QueueName.QualityAnalysis,
+  QueueName.SpatialScene,
   QueueName.VideoConversion,
   QueueName.StorageTemplateMigration,
   QueueName.Migration,

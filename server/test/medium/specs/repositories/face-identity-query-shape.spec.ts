@@ -1,12 +1,12 @@
 import { Kysely } from 'kysely';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { DB } from 'src/schema';
-import { BaseService } from 'src/services/base.service';
-import { newMediumService } from 'test/medium.factory';
-import { getKyselyDB } from 'test/utils';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { DB } from 'src/schema/index.js';
+import { BaseService } from 'src/services/base.service.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
@@ -27,6 +27,7 @@ const collectIdentityQueryText = () => {
   const files = [
     join(process.cwd(), 'src/repositories/face-identity.repository.ts'),
     join(process.cwd(), 'src/repositories/search.repository.ts'),
+    join(process.cwd(), 'src/gallery/repositories/filter-suggestion.repository.ts'),
     join(process.cwd(), 'src/queries/face.identity.repository.sql'),
   ].filter((path) => existsSync(path));
 
@@ -57,14 +58,14 @@ describe('Face identity query shape', () => {
     for (const ownerId of [viewer.id, viewer.id, viewer.id, viewer.id, stranger.id, stranger.id]) {
       const { person } = await ctx.newPerson({ ownerId, name: `Person ${ownerId} ${accessiblePersonIds.length}` });
       const { asset } = await ctx.newAsset({ ownerId });
-      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
-      const identity = await sut.ensurePersonIdentity(person.id);
+      const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
+      const identity = await sut.ensurePersonIdentity(person.personGroupId);
       await sut.linkFace({ assetFaceId: assetFace.id, identityId: identity.id, source: 'owner-person' });
 
       if (ownerId === viewer.id) {
-        accessiblePersonIds.push(person.id);
+        accessiblePersonIds.push(person.personGroupId);
       } else {
-        inaccessiblePersonIds.push(person.id);
+        inaccessiblePersonIds.push(person.personGroupId);
       }
     }
 
@@ -107,7 +108,7 @@ describe('Face identity query shape', () => {
       slice(/async hydrateAccessiblePeople[\s\S]*?private mapAccessiblePerson/),
       slice(/async getAccessiblePersonFilterSuggestions[\s\S]*?async getAccessiblePeople/),
       slice(/async searchAccessiblePeople[\s\S]*?async getAccessiblePersonFilterSuggestions/),
-      slice(/private async getFilteredIdentityPeople[\s\S]*?private async getFilteredRatings/),
+      slice(/export async function getFilteredIdentityPeople[\s\S]*?@Injectable\(\)/),
       slice(/identity-filter-suggestions[\s\S]*?async getFilterSuggestions/),
     ].join('\n');
 
@@ -143,5 +144,26 @@ describe('Face identity query shape', () => {
     expect(identityPageQuery).toContain('timeline_spaces');
     expect(identityPageQuery).toContain('accessible_faces');
     expect(identityPageQuery).not.toContain('face_search');
+  });
+
+  // #1234: a search term filters names before any face is read, and counts only the page.
+  it('filters the people search by name before testing access and counts only the page', () => {
+    const sqlText = collectIdentityQueryText();
+    const nameQuery = /private async queryAccessiblePeopleByName[\s\S]*?async hydrateAccessiblePeople/.exec(
+      sqlText,
+    )?.[0];
+
+    expect(nameQuery).toBeDefined();
+    expect(nameQuery).toContain('candidate_profiles');
+    expect(nameQuery).toContain('LIMIT ${input.limit}');
+    expect(nameQuery).toContain('OFFSET ${input.offset}');
+    // No library-wide face set: access is an EXISTS per candidate identity, the count a subquery per page row.
+    expect(nameQuery).not.toContain('accessible_faces AS');
+    expect(nameQuery).not.toMatch(/GROUP BY accessible_faces/);
+    expect(nameQuery).toMatch(/WHERE EXISTS \(\s*SELECT 1 \$\{accessibleFacesOf/);
+    expect(nameQuery).toMatch(
+      /COUNT\(DISTINCT asset_face\."assetId"\) \$\{accessibleFacesOf\(sql\.ref\('page_rows\.identityId'\)\)\}/,
+    );
+    expect(nameQuery).not.toContain('<=>');
   });
 });

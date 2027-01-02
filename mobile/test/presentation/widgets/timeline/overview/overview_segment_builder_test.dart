@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/constants/constants.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/models/timeline.model.dart';
@@ -14,7 +15,6 @@ import 'package:immich_mobile/domain/models/timeline_grouping.model.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/domain/services/timeline.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
 import 'package:immich_mobile/presentation/widgets/images/thumbnail.widget.dart';
 import 'package:immich_mobile/presentation/widgets/timeline/overview/overview_card.dart';
@@ -41,7 +41,7 @@ void main() {
     await EasyLocalization.ensureInitialized();
     await initializeDateFormatting('en');
     db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
-    await StoreService.init(storeRepository: DriftStoreRepository(db), listenUpdates: false);
+    await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
   });
 
   setUp(() async {
@@ -134,7 +134,7 @@ void main() {
     await tester.pumpWidget(
       EasyLocalization(
         supportedLocales: const [Locale('en')],
-        path: '../i18n',
+        path: '../i18n/gallery/merged',
         fallbackLocale: const Locale('en'),
         child: ProviderScope(
           overrides: [timelineServiceProvider.overrideWithValue(timelineService)],
@@ -187,7 +187,7 @@ void main() {
     await tester.pumpWidget(
       EasyLocalization(
         supportedLocales: const [Locale('en')],
-        path: '../i18n',
+        path: '../i18n/gallery/merged',
         fallbackLocale: const Locale('en'),
         child: ProviderScope(
           overrides: [
@@ -233,7 +233,7 @@ void main() {
     await tester.pumpWidget(
       EasyLocalization(
         supportedLocales: const [Locale('en')],
-        path: '../i18n',
+        path: '../i18n/gallery/merged',
         fallbackLocale: const Locale('en'),
         child: ProviderScope(
           overrides: [timelineServiceProvider.overrideWithValue(timelineService)],
@@ -273,7 +273,7 @@ void main() {
     await tester.pumpWidget(
       EasyLocalization(
         supportedLocales: const [Locale('en')],
-        path: '../i18n',
+        path: '../i18n/gallery/merged',
         fallbackLocale: const Locale('en'),
         child: ProviderScope(
           overrides: [
@@ -307,7 +307,7 @@ void main() {
   Widget wrapWithScope(Widget child, {required TimelineService timelineService, List<Override> overrides = const []}) {
     return EasyLocalization(
       supportedLocales: const [Locale('en')],
-      path: '../i18n',
+      path: '../i18n/gallery/merged',
       fallbackLocale: const Locale('en'),
       child: ProviderScope(
         overrides: [
@@ -338,7 +338,9 @@ void main() {
     final timelineService = TimelineService((
       bucketSource: () => Stream.value([TimeBucket(date: DateTime(2025), assetCount: pool.length)]),
       assetSource: (offset, count) async {
-        if (useNeverCompleter) return neverCompleter.future;
+        if (useNeverCompleter) {
+          return neverCompleter.future;
+        }
         final end = (offset + count).clamp(0, pool.length);
         final start = offset.clamp(0, end);
         return pool.sublist(start, end);

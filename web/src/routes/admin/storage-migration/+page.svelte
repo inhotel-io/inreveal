@@ -1,12 +1,12 @@
 <script lang="ts">
-  import AdminPageLayout from '$lib/components/layouts/AdminPageLayout.svelte';
-  import { handleError } from '$lib/utils/handle-error';
+  import AdminPageLayout from '#lib/components/layouts/AdminPageLayout.svelte';
+  import { handleError } from '#lib/utils/handle-error.ts';
   import {
     StorageMigrationDirection,
     getEstimate as getEstimateRaw,
     getStatus as getStatusRaw,
-    start as startMigrationRaw,
     rollback as rollbackRaw,
+    start as startMigrationRaw,
     type StorageMigrationStartDto,
   } from '@immich/sdk';
   import { Button, Container } from '@immich/ui';
@@ -64,6 +64,7 @@
   // Options
   let deleteSource = $state(false);
   let concurrency = $state(5);
+  let includeExternalLibraries = $state(false);
 
   // Estimate & Status
   let estimate: EstimateResponse | undefined = $state(undefined);
@@ -100,7 +101,7 @@
   async function fetchEstimate() {
     loadingEstimate = true;
     try {
-      const text = await getEstimateRaw({ direction });
+      const text = await getEstimateRaw({ direction, includeExternalLibraries });
       estimate = JSON.parse(text) as EstimateResponse;
     } catch (error) {
       handleError(error, $t('admin.storage_migration_fetch_estimate_failed'));
@@ -128,6 +129,7 @@
         direction,
         deleteSource,
         concurrency,
+        includeExternalLibraries,
         fileTypes: {
           originals,
           thumbnails,
@@ -175,9 +177,11 @@
   });
 
   $effect(() => {
-    // Re-fetch estimate when direction changes
+    // Re-fetch estimate when the direction or the external library choice changes
     // eslint-disable-next-line @typescript-eslint/no-unused-expressions
     direction;
+    // eslint-disable-next-line @typescript-eslint/no-unused-expressions
+    includeExternalLibraries;
     if (mounted) {
       void fetchEstimate();
     }
@@ -256,9 +260,9 @@
             {#each Object.entries(fileTypeLabels) as [key, label] (key)}
               <div class="flex flex-col">
                 <span class="text-gray-500 dark:text-gray-400">{label}</span>
-                <span class="font-medium"
-                  >{(estimate.fileCounts as unknown as Record<string, number>)[key]?.toLocaleString() ?? 0}</span
-                >
+                <span class="font-medium">
+                  {(estimate.fileCounts as unknown as Record<string, number>)[key]?.toLocaleString() ?? 0}
+                </span>
               </div>
             {/each}
             <div class="flex flex-col">
@@ -284,10 +288,26 @@
             <span>{$t('admin.storage_migration_delete_source')}</span>
           </label>
 
+          {#if direction === StorageMigrationDirection.ToS3}
+            <div class="flex flex-col gap-1">
+              <label class="flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  bind:checked={includeExternalLibraries}
+                  aria-describedby="external-libraries-help"
+                />
+                <span>{$t('admin.storage_migration_external_libraries')}</span>
+              </label>
+              <span id="external-libraries-help" class="text-xs text-gray-500 dark:text-gray-400">
+                {$t('admin.storage_migration_external_libraries_help')}
+              </span>
+            </div>
+          {/if}
+
           <div class="flex flex-col gap-1">
-            <label for="concurrency-slider" class="text-sm font-medium"
-              >{$t('admin.storage_migration_concurrency', { values: { value: concurrency } })}</label
-            >
+            <label for="concurrency-slider" class="text-sm font-medium">
+              {$t('admin.storage_migration_concurrency', { values: { value: concurrency } })}
+            </label>
             <input
               id="concurrency-slider"
               type="range"
@@ -296,9 +316,9 @@
               bind:value={concurrency}
               class="w-full max-w-xs accent-primary"
             />
-            <span class="text-xs text-gray-500 dark:text-gray-400"
-              >{$t('admin.storage_migration_concurrency_help')}</span
-            >
+            <span class="text-xs text-gray-500 dark:text-gray-400">
+              {$t('admin.storage_migration_concurrency_help')}
+            </span>
           </div>
         </div>
       </section>
@@ -314,9 +334,9 @@
             {starting ? $t('admin.storage_migration_starting') : $t('admin.storage_migration_start_heading')}
           </Button>
           {#if status?.isActive}
-            <span class="text-sm font-medium text-yellow-600 dark:text-yellow-400"
-              >{$t('admin.storage_migration_active')}</span
-            >
+            <span class="text-sm font-medium text-yellow-600 dark:text-yellow-400">
+              {$t('admin.storage_migration_active')}
+            </span>
           {:else if (estimate?.fileCounts.total ?? 0) === 0}
             <span class="text-sm text-gray-500 dark:text-gray-400">{$t('admin.storage_migration_no_files')}</span>
           {/if}

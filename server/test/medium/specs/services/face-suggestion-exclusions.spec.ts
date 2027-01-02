@@ -1,26 +1,28 @@
 import { BadRequestException } from '@nestjs/common';
 import { Kysely } from 'kysely';
-import { AssetVisibility, JobStatus, SharedSpaceRole, SourceType, SystemMetadataKey } from 'src/enum';
-import { AccessRepository } from 'src/repositories/access.repository';
-import { ConfigRepository } from 'src/repositories/config.repository';
-import { DatabaseRepository } from 'src/repositories/database.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { SearchRepository } from 'src/repositories/search.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
-import { DB } from 'src/schema';
-import { FaceSuggestionService } from 'src/services/face-suggestion.service';
-import { PersonService } from 'src/services/person.service';
-import { SharedSpaceService } from 'src/services/shared-space.service';
-import { clearConfigCache } from 'src/utils/config';
-import { MediumTestContext, newMediumService } from 'test/medium.factory';
-import { factory } from 'test/small.factory';
-import { getKyselyDB } from 'test/utils';
-import { Mocked } from 'vitest';
+import { AssetVisibility, JobStatus, SharedSpaceRole, SourceType, SystemMetadataKey } from 'src/enum.js';
+import { FaceSearchRepository } from 'src/gallery/repositories/face-search.repository.js';
+import { GalleryPeopleService } from 'src/gallery/services/gallery-people.service.js';
+import { personIdentityId } from 'src/gallery/utils/person-sidecar.js';
+import { AccessRepository } from 'src/repositories/access.repository.js';
+import { ConfigRepository } from 'src/repositories/config.repository.js';
+import { DatabaseRepository } from 'src/repositories/database.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { SearchRepository } from 'src/repositories/search.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+import { DB } from 'src/schema/index.js';
+import { FaceSuggestionService } from 'src/services/face-suggestion.service.js';
+import { PersonService } from 'src/services/person.service.js';
+import { SharedSpaceService } from 'src/services/shared-space.service.js';
+import { clearConfigCache } from 'src/utils/config.js';
+import { MediumTestContext, newMediumService } from 'test/medium.factory.js';
+import { factory } from 'test/small.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 // D3 of the face-verdict remediation work: the suggestion engine must
 // consult the SAME shared verdict layer the Face Cleanup engine writes to. This suite drives the REAL
@@ -74,20 +76,19 @@ const setupPerson = () => {
       FacePersonVerdictRepository,
       PersonRepository,
       SearchRepository,
+      FaceSearchRepository,
       SharedSpaceRepository,
     ],
     mock: [JobRepository, LoggingRepository, SystemMetadataRepository],
   });
-  ctx
-    .getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository)
-    .get.mockResolvedValue(CONFIG as any);
-  const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  ctx.getMock(SystemMetadataRepository).get.mockResolvedValue(CONFIG as any);
+  const jobs = ctx.getMock(JobRepository);
   jobs.queue.mockResolvedValue();
   jobs.queueAll.mockResolvedValue();
   // Slice 13: the suggestion-scan handlers and the confirm/reject/ignore/dismiss endpoints moved to
   // FaceSuggestionService. Shares `ctx`'s exact dependency instances (same mocked JobRepository/
   // SystemMetadataRepository config, same real repos over the same DB) as `sut` (PersonService), which
-  // this file still needs for mergeScopedPeople (S4.4).
+  // this file still needs for its PersonService calls; mergeScopedPeople goes through GalleryPeopleService (S4.4).
   const faceSuggestion = ctx.getService(FaceSuggestionService);
   return { sut, ctx, faceSuggestion };
 };
@@ -102,9 +103,13 @@ const setupSpace = () =>
       ConfigRepository,
       SystemMetadataRepository,
       // Slice 5 (F10): confirmSpacePersonFaceSuggestion wraps its writes in
-      // this.databaseRepository.transaction(...) — without this, databaseRepository is undefined on the sut
+      // this.databaseRepository.runInTransaction(...) — without this, databaseRepository is undefined on the sut
       // and every confirm call throws.
       DatabaseRepository,
+      // Spec §6.3.1 (REVISED 2026-08-25): attach/detach now propagate into the OWNER's layer via
+      // personRepository.getOrCreateOwnerPersonForIdentity / setFaceOwnerPerson — without this the
+      // repository is undefined on the sut and every attach throws.
+      PersonRepository,
     ],
     mock: [LoggingRepository, JobRepository],
   });
@@ -126,7 +131,7 @@ const seedFace = async (
   });
   const { assetFace } = await ctx.newAssetFace({
     assetId: asset.id,
-    personId: input.personId ?? null,
+    personGroupId: input.personId ?? null,
     sourceType: SourceType.MachineLearning,
   });
   await ctx.database.insertInto('face_search').values({ faceId: assetFace.id, embedding: input.embedding }).execute();
@@ -137,7 +142,7 @@ const seedFace = async (
 // sample to search from.
 const newAnchoredPerson = async (ctx: MediumTestContext, ownerId: string, name: string) => {
   const { person } = await ctx.newPerson({ ownerId, name });
-  await seedFace(ctx, { ownerId, personId: person.id, embedding: ANCHOR });
+  await seedFace(ctx, { ownerId, personId: person.personGroupId, embedding: ANCHOR });
   return person;
 };
 
@@ -173,7 +178,7 @@ const newCandidateFace = (ctx: MediumTestContext, ownerId: string) => seedFace(c
 
 const pendingFor = async (
   ctx: MediumTestContext,
-  column: 'personId' | 'spacePersonId',
+  column: 'personGroupId' | 'spacePersonId',
   targetId: string,
   assetFaceId: string,
 ) => {
@@ -210,18 +215,20 @@ describe('face suggestion engine reads the shared verdict layer (D3)', () => {
     // exclusion is owner-agnostic: it doesn't matter who the face was linked to, only that a human already
     // placed it, so it must never surface as a suggestion again for anyone, anywhere.
     const { person: zed } = await ctx.newPerson({ ownerId: user.id, name: 'Zed' });
-    const zedIdentity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(zed.id);
+    const zedIdentity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(zed.personGroupId);
     await ctx
       .get(FaceIdentityRepository)
       .replaceFaceIdentity({ assetFaceId: face.id, identityId: zedIdentity.id, source: 'manual' });
 
-    await expect(faceSuggestion.handlePersonSuggestionScan({ id: anna.id })).resolves.toBe(JobStatus.Success);
+    await expect(faceSuggestion.handlePersonSuggestionScan({ id: anna.personGroupId })).resolves.toBe(
+      JobStatus.Success,
+    );
     await expect(faceSuggestion.handleSpacePersonSuggestionScan({ id: spaceAlice.id })).resolves.toBe(
       JobStatus.Success,
     );
     await expect(faceSuggestion.handleSpacePersonSuggestionScan({ id: spaceCarl.id })).resolves.toBe(JobStatus.Success);
 
-    expect(await pendingFor(ctx, 'personId', anna.id, face.id)).toBe(false);
+    expect(await pendingFor(ctx, 'personGroupId', anna.personGroupId, face.id)).toBe(false);
     expect(await pendingFor(ctx, 'spacePersonId', spaceAlice.id, face.id)).toBe(false);
     expect(await pendingFor(ctx, 'spacePersonId', spaceCarl.id, face.id)).toBe(false);
   });
@@ -231,7 +238,7 @@ describe('face suggestion engine reads the shared verdict layer (D3)', () => {
     const { user } = await ctx.newUser();
     const auth = authFor(user);
     const anna = await newAnchoredPerson(ctx, user.id, 'Anna');
-    const identity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(anna.id);
+    const identity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(anna.personGroupId);
 
     const space = await newSpace(ctx, user.id);
     const spaceAnna = await newAnchoredSpacePerson(ctx, {
@@ -247,22 +254,24 @@ describe('face suggestion engine reads the shared verdict layer (D3)', () => {
     const { assetFace: face } = await newCandidateFace(ctx, user.id);
     await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: face.assetId, addedById: user.id });
 
-    await faceSuggestion.rejectFaceSuggestion(auth, anna.id, face.id);
+    await faceSuggestion.rejectFaceSuggestion(auth, anna.personGroupId, face.id);
 
-    await expect(faceSuggestion.handlePersonSuggestionScan({ id: anna.id })).resolves.toBe(JobStatus.Success);
+    await expect(faceSuggestion.handlePersonSuggestionScan({ id: anna.personGroupId })).resolves.toBe(
+      JobStatus.Success,
+    );
     await expect(faceSuggestion.handleSpacePersonSuggestionScan({ id: spaceAnna.id })).resolves.toBe(JobStatus.Success);
-    await expect(faceSuggestion.handlePersonSuggestionScan({ id: q.id })).resolves.toBe(JobStatus.Success);
+    await expect(faceSuggestion.handlePersonSuggestionScan({ id: q.personGroupId })).resolves.toBe(JobStatus.Success);
 
-    expect(await pendingFor(ctx, 'personId', anna.id, face.id)).toBe(false);
+    expect(await pendingFor(ctx, 'personGroupId', anna.personGroupId, face.id)).toBe(false);
     expect(await pendingFor(ctx, 'spacePersonId', spaceAnna.id, face.id)).toBe(false);
-    expect(await pendingFor(ctx, 'personId', q.id, face.id)).toBe(true);
+    expect(await pendingFor(ctx, 'personGroupId', q.personGroupId, face.id)).toBe(true);
   });
 
   it('an admin keep-here suppresses a later suggestion, even after the face is unassigned', async () => {
     const { ctx, faceSuggestion } = setupPerson();
     const { user } = await ctx.newUser();
     const o = await newAnchoredPerson(ctx, user.id, 'O');
-    const oIdentity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(o.id);
+    const oIdentity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(o.personGroupId);
 
     const space = await newSpace(ctx, user.id);
     const spaceO = await newAnchoredSpacePerson(ctx, {
@@ -279,16 +288,16 @@ describe('face suggestion engine reads the shared verdict layer (D3)', () => {
     // Simulates the Face Cleanup "keep here" write: a durable decline recorded as a shared negative verdict
     // against the suspected owner (source: 'cleanup') — the exact write `resolveFaces`'s stay bucket performs
     // (face-repair.service.ts, soft-stay).
-    await ctx.get(FacePersonVerdictRepository).markRejected(o.id, face.id, {
+    await ctx.get(FacePersonVerdictRepository).markRejected(o.personGroupId, face.id, {
       identityId: oIdentity.id,
       source: 'cleanup',
       actorId: user.id,
     });
 
-    await expect(faceSuggestion.handlePersonSuggestionScan({ id: o.id })).resolves.toBe(JobStatus.Success);
+    await expect(faceSuggestion.handlePersonSuggestionScan({ id: o.personGroupId })).resolves.toBe(JobStatus.Success);
     await expect(faceSuggestion.handleSpacePersonSuggestionScan({ id: spaceO.id })).resolves.toBe(JobStatus.Success);
 
-    expect(await pendingFor(ctx, 'personId', o.id, face.id)).toBe(false);
+    expect(await pendingFor(ctx, 'personGroupId', o.personGroupId, face.id)).toBe(false);
     expect(await pendingFor(ctx, 'spacePersonId', spaceO.id, face.id)).toBe(false);
   });
 
@@ -337,11 +346,11 @@ describe('face suggestion engine reads the shared verdict layer (D3)', () => {
     const { assetFace: face } = await newCandidateFace(ctx, user.id);
     await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: face.assetId, addedById: user.id });
 
-    await expect(faceSuggestion.handlePersonSuggestionScan({ id: o.id })).resolves.toBe(JobStatus.Success);
+    await expect(faceSuggestion.handlePersonSuggestionScan({ id: o.personGroupId })).resolves.toBe(JobStatus.Success);
     await expect(faceSuggestion.handleSpacePersonSuggestionScan({ id: spaceO.id })).resolves.toBe(JobStatus.Success);
 
     const verdictRepo = ctx.get(FacePersonVerdictRepository);
-    const before = await verdictRepo.getPendingForPerson(o.id, bandOpts);
+    const before = await verdictRepo.getPendingForPerson(o.personGroupId, bandOpts);
     expect(before.items.map((item) => item.assetFaceId)).toContain(face.id);
     const beforeSpace = await verdictRepo.getPendingForSpacePerson(space.id, spaceO.id, bandOpts);
     expect(beforeSpace.items.map((item) => item.assetFaceId)).toContain(face.id);
@@ -350,7 +359,7 @@ describe('face suggestion engine reads the shared verdict layer (D3)', () => {
     // bare manual link, the way a backfill or an out-of-band write might record one. This isolates the
     // READ's own self-heal from any write-path drain.
     const { person: zed } = await ctx.newPerson({ ownerId: user.id, name: 'Zed' });
-    const zedIdentity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(zed.id);
+    const zedIdentity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(zed.personGroupId);
     await ctx
       .get(FaceIdentityRepository)
       .replaceFaceIdentity({ assetFaceId: face.id, identityId: zedIdentity.id, source: 'manual' });
@@ -363,7 +372,7 @@ describe('face suggestion engine reads the shared verdict layer (D3)', () => {
     expect(rows.length).toBeGreaterThan(0);
     expect(rows.every((row) => row.status === 'pending')).toBe(true); // the write path did NOT drain it
 
-    const after = await verdictRepo.getPendingForPerson(o.id, bandOpts);
+    const after = await verdictRepo.getPendingForPerson(o.personGroupId, bandOpts);
     expect(after.items.map((item) => item.assetFaceId)).not.toContain(face.id);
     const afterSpace = await verdictRepo.getPendingForSpacePerson(space.id, spaceO.id, bandOpts);
     expect(afterSpace.items.map((item) => item.assetFaceId)).not.toContain(face.id);
@@ -382,10 +391,12 @@ describe('face suggestion engine reads the shared verdict layer (D3)', () => {
     });
     const { assetFace: timelineFace } = await seedFace(ctx, { ownerId: user.id, embedding: CANDIDATE });
 
-    await expect(faceSuggestion.handlePersonSuggestionScan({ id: anna.id })).resolves.toBe(JobStatus.Success);
+    await expect(faceSuggestion.handlePersonSuggestionScan({ id: anna.personGroupId })).resolves.toBe(
+      JobStatus.Success,
+    );
 
-    expect(await pendingFor(ctx, 'personId', anna.id, timelineFace.id)).toBe(true); // positive control
-    expect(await pendingFor(ctx, 'personId', anna.id, lockedFace.id)).toBe(false);
+    expect(await pendingFor(ctx, 'personGroupId', anna.personGroupId, timelineFace.id)).toBe(true); // positive control
+    expect(await pendingFor(ctx, 'personGroupId', anna.personGroupId, lockedFace.id)).toBe(false);
   });
 
   it('S1.5: handleSpacePersonSuggestionScan proposes only the timeline candidate, not the one on a locked asset', async () => {
@@ -421,7 +432,7 @@ describe('reject/ignore face-level authorization (F8)', () => {
     "S4.4: A cannot reject a face in B's library even when a cross-owner merge has put A's and B's " +
       '"Anna" on one identity',
     async () => {
-      const { sut: person, ctx, faceSuggestion } = setupPerson();
+      const { ctx, faceSuggestion } = setupPerson();
       const { user: userA } = await ctx.newUser();
       const { user: userB } = await ctx.newUser();
       const authA = authFor(userA);
@@ -432,7 +443,7 @@ describe('reject/ignore face-level authorization (F8)', () => {
 
       // B's own Anna — anchored so a scan for her can find candidate face F.
       const annaB = await newAnchoredPerson(ctx, userB.id, 'Anna');
-      const bIdentity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(annaB.id);
+      const bIdentity = await ctx.get(FaceIdentityRepository).ensurePersonIdentity(annaB.personGroupId);
 
       // Establish the shared identity the way production actually creates one — do NOT hand-write two person
       // rows carrying the same identityId. A space A owns/edits projects B's Anna as a space-person profile
@@ -454,18 +465,18 @@ describe('reject/ignore face-level authorization (F8)', () => {
         .returningAll()
         .executeTakeFirstOrThrow();
 
-      await person.mergeScopedPeople(authA, {
-        target: { type: 'person', id: annaA.id },
+      await ctx.getService(GalleryPeopleService).mergeScopedPeople(authA, {
+        target: { type: 'person', id: annaA.personGroupId },
         sources: [{ type: 'space-person', id: spaceBAnna.id, spaceId: space.id }],
       });
 
       const refreshed = await ctx.database
         .selectFrom('person')
-        .select(['id', 'identityId'])
-        .where('id', 'in', [annaA.id, annaB.id])
+        .select(['personGroupId', personIdentityId().as('identityId')])
+        .where('personGroupId', 'in', [annaA.personGroupId, annaB.personGroupId])
         .execute();
-      const refreshedAnnaA = refreshed.find((row) => row.id === annaA.id);
-      const refreshedAnnaB = refreshed.find((row) => row.id === annaB.id);
+      const refreshedAnnaA = refreshed.find((row) => row.personGroupId === annaA.personGroupId);
+      const refreshedAnnaB = refreshed.find((row) => row.personGroupId === annaB.personGroupId);
       // Positive control: the shared identity genuinely exists — otherwise the refusal below would be
       // trivially true for the wrong reason (different identities, not an ownership gap).
       expect(refreshedAnnaA?.identityId).not.toBeNull();
@@ -473,15 +484,17 @@ describe('reject/ignore face-level authorization (F8)', () => {
 
       // F lives in B's library, unassigned, with a pending suggestion for B's Anna.
       const { assetFace: face } = await newCandidateFace(ctx, userB.id);
-      await expect(faceSuggestion.handlePersonSuggestionScan({ id: annaB.id })).resolves.toBe(JobStatus.Success);
-      const before = await faceSuggestion.getFaceSuggestions(authB, annaB.id, { page: 1, size: 50 });
+      await expect(faceSuggestion.handlePersonSuggestionScan({ id: annaB.personGroupId })).resolves.toBe(
+        JobStatus.Success,
+      );
+      const before = await faceSuggestion.getFaceSuggestions(authB, annaB.personGroupId, { page: 1, size: 50 });
       expect(before.items.map((item) => item.assetFaceId)).toContain(face.id); // positive control
 
-      await expect(faceSuggestion.rejectFaceSuggestion(authA, annaA.id, face.id)).rejects.toBeInstanceOf(
+      await expect(faceSuggestion.rejectFaceSuggestion(authA, annaA.personGroupId, face.id)).rejects.toBeInstanceOf(
         BadRequestException,
       );
 
-      const after = await faceSuggestion.getFaceSuggestions(authB, annaB.id, { page: 1, size: 50 });
+      const after = await faceSuggestion.getFaceSuggestions(authB, annaB.personGroupId, { page: 1, size: 50 });
       expect(after.items.map((item) => item.assetFaceId)).toContain(face.id);
     },
   );
@@ -499,12 +512,14 @@ describe('reject/ignore face-level authorization (F8)', () => {
     const { assetFace: face } = await newCandidateFace(ctx, owner.id);
     await ctx.newSharedSpaceAsset({ spaceId: space.id, assetId: face.assetId, addedById: owner.id });
 
-    await expect(faceSuggestion.handlePersonSuggestionScan({ id: anna.id })).resolves.toBe(JobStatus.Success);
-    expect(await pendingFor(ctx, 'personId', anna.id, face.id)).toBe(true); // positive control: scan proposed it
+    await expect(faceSuggestion.handlePersonSuggestionScan({ id: anna.personGroupId })).resolves.toBe(
+      JobStatus.Success,
+    );
+    expect(await pendingFor(ctx, 'personGroupId', anna.personGroupId, face.id)).toBe(true); // positive control: scan proposed it
 
-    await expect(faceSuggestion.rejectFaceSuggestion(authOwner, anna.id, face.id)).resolves.toBe(true);
+    await expect(faceSuggestion.rejectFaceSuggestion(authOwner, anna.personGroupId, face.id)).resolves.toBe(true);
 
-    expect(await pendingFor(ctx, 'personId', anna.id, face.id)).toBe(false);
+    expect(await pendingFor(ctx, 'personGroupId', anna.personGroupId, face.id)).toBe(false);
   });
 
   it('S4.7: rejecting a face whose asset is in the trash 400s and writes no row', async () => {
@@ -516,11 +531,11 @@ describe('reject/ignore face-level authorization (F8)', () => {
     const { asset: trashedAsset } = await ctx.newAsset({ ownerId: user.id, deletedAt: new Date() });
     const { assetFace: trashedFace } = await ctx.newAssetFace({
       assetId: trashedAsset.id,
-      personId: null,
+      personGroupId: null,
       sourceType: SourceType.MachineLearning,
     });
 
-    await expect(faceSuggestion.rejectFaceSuggestion(auth, anna.id, trashedFace.id)).rejects.toBeInstanceOf(
+    await expect(faceSuggestion.rejectFaceSuggestion(auth, anna.personGroupId, trashedFace.id)).rejects.toBeInstanceOf(
       BadRequestException,
     );
     const rows = await ctx.database
@@ -535,10 +550,10 @@ describe('reject/ignore face-level authorization (F8)', () => {
     const { asset: liveAsset } = await ctx.newAsset({ ownerId: user.id });
     const { assetFace: liveFace } = await ctx.newAssetFace({
       assetId: liveAsset.id,
-      personId: null,
+      personGroupId: null,
       sourceType: SourceType.MachineLearning,
     });
-    await expect(faceSuggestion.rejectFaceSuggestion(auth, anna.id, liveFace.id)).resolves.toBe(true);
+    await expect(faceSuggestion.rejectFaceSuggestion(auth, anna.personGroupId, liveFace.id)).resolves.toBe(true);
     const liveRows = await ctx.database
       .selectFrom('face_person_verdict')
       .select('id')

@@ -1,19 +1,49 @@
 import { Injectable } from '@nestjs/common';
-import { ExpressionBuilder, Insertable, Kysely, RawBuilder, Selectable, sql, Transaction } from 'kysely';
+import { ExpressionBuilder, Insertable, Kysely, RawBuilder, Selectable, Transaction, sql } from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
-import { DummyValue, GenerateSql } from 'src/decorators';
-import { PeopleResponseDto, PersonResponseDto, ScopedPersonProfileRefDto } from 'src/dtos/person.dto';
-import { AssetVisibility, SharedSpaceRole, SourceType, VectorIndex } from 'src/enum';
-import { probes } from 'src/repositories/database.repository';
-import type { PeopleFaceStatistics, PersonStatistics } from 'src/repositories/person.repository';
-import { DB } from 'src/schema';
-import { FaceIdentityFaceSource, FaceIdentityFaceTable } from 'src/schema/tables/face-identity-face.table';
-import { FaceIdentityTable } from 'src/schema/tables/face-identity.table';
-import { anyUuid, retryOnDeadlock } from 'src/utils/database';
-import { asDateString, asDateTimeString } from 'src/utils/date';
-import { targetTokens } from 'src/utils/face-repair';
-import { rekeyVerdictIdentity } from 'src/utils/face-verdict-merge';
-import { accessibleTimelineAssetPredicate, spaceVisibleAssetVisibilities } from 'src/utils/shared-space-album-scope';
+import { DummyValue, GenerateSql } from 'src/decorators.js';
+import { PeopleResponseDto, PersonResponseDto, ScopedPersonProfileRefDto } from 'src/dtos/person.dto.js';
+import { AssetVisibility, SharedSpaceRole, SourceType } from 'src/enum.js';
+import type { PeopleListSortBy } from 'src/gallery/dtos/person.dto.js';
+import type { PeopleFaceStatistics } from 'src/gallery/repositories/gallery-person.repository.js';
+import { identityFavorite, moveIdentityFavorites } from 'src/gallery/utils/identity-favorite.js';
+import {
+  clearOrphanPersonIdentities,
+  personIdentityId,
+  personIsPet,
+  personSpecies,
+  personType,
+  setPersonIdentity,
+} from 'src/gallery/utils/person-sidecar.js';
+import { repairSpacePersonCovers } from 'src/gallery/utils/space-person-cover.js';
+import { foldIntoRegroupedPeople, isRegroupedPerson } from 'src/gallery/utils/space-person-succession.js';
+import type { PersonStatistics } from 'src/repositories/person.repository.js';
+import { DB } from 'src/schema/index.js';
+import { FaceIdentityFaceSource, FaceIdentityFaceTable } from 'src/schema/tables/face-identity-face.table.js';
+import { FaceIdentityTable } from 'src/schema/tables/face-identity.table.js';
+import { anyUuid, petFacePredicate, retryOnDeadlock } from 'src/utils/database.js';
+import { asDateString, asDateTimeString } from 'src/utils/date.js';
+import { targetTokens } from 'src/utils/face-repair.js';
+import { rekeyVerdictIdentity } from 'src/utils/face-verdict-merge.js';
+import {
+  accessibleTimelineAssetPredicate,
+  spaceAssetPathBranches,
+  spaceVisibilityGate,
+  spaceVisibleAssetVisibilities,
+} from 'src/utils/shared-space-album-scope.js';
+
+// Rounds of ensurePersonIdentity and ensureSpacePersonIdentity; each one after the first follows a concurrent commit.
+const ENSURE_IDENTITY_ATTEMPTS = 5;
+
+// A pet profile is listed only when it is an individual, not a species bucket (whose faces carry no embedding).
+// Pet recognition gives an individual pet_search rows (embedded_pet_identities); a human cluster the owner
+// reclassified as a pet keeps its face_search rows, checked here per identity.
+const humanEmbeddedIdentity = (identityId: RawBuilder<unknown>) => sql<boolean>`EXISTS (
+  SELECT 1
+  FROM face_identity_face AS embedded_face
+  INNER JOIN face_search ON face_search."faceId" = embedded_face."assetFaceId"
+  WHERE embedded_face."identityId" = ${identityId}
+)`;
 
 export type FaceIdentity = Selectable<FaceIdentityTable>;
 export type FaceIdentityFace = Selectable<FaceIdentityFaceTable>;
@@ -67,11 +97,11 @@ export type MergeIdentitiesResult = {
 };
 
 /**
- * A pair of `shared_space_person` rows in the SAME space that both hold one side of an identity
- * merge — one row on the target identity, one on a source identity. Merging would collide with the
- * `(spaceId, identityId)` unique partial index, so these pairs are collapsed (loser folded into the
- * survivor) before the identity merge runs.
- */
+A pair of `shared_space_person` rows in the SAME space that both hold one side of an identity
+merge — one row on the target identity, one on a source identity. Merging would collide with the
+`(spaceId, identityId)` unique partial index, so these pairs are collapsed (loser folded into the
+survivor) before the identity merge runs.
+*/
 export type SpaceMergeConflictPair = {
   spaceId: string;
   sourceId: string;
@@ -112,17 +142,15 @@ const MERGE_IDENTITY_CENTROID_SAMPLE_SIZE = 200;
 // link already corrupt in the database. See specs/2026-05-30-hagen-face-cluster-corruption-diagnosis.md.
 const REPAIR_FACE_MAX_PERSON_DISTANCE = 0.5;
 
-export type AccessibleIdentityFaceMatch = {
-  identityId: string;
-  type: string;
-  distance: number;
-};
-
 type AccessiblePeopleOptions = {
   withHidden: boolean;
   page: number;
   size: number;
   minimumFaceCount?: number;
+  /** People-page type filter: 'person' or 'pet'. Undefined returns both. */
+  type?: string;
+  /** Order applied before paging (#1417). Undefined keeps the name order. */
+  sortBy?: PeopleListSortBy;
 };
 
 type AccessiblePeopleSearchOptions = {
@@ -134,7 +162,7 @@ type AccessiblePeopleSearchOptions = {
 
 type ProfileKind = 'person' | 'space-person';
 type PersonalBackfillRow = {
-  id: string;
+  personGroupId: string;
   ownerId: string;
   identityId: string | null;
 };
@@ -189,10 +217,10 @@ type RepairProfile = {
 };
 
 /**
- * An origin profile of a scoped merge, resolved with the merge RBAC: the actor's own `person`, or a
- * `shared_space_person` in a space where they are Owner/Editor. `identityId` may be null — a profile that
- * predates the identity model gets one minted by the planner rather than being refused.
- */
+An origin profile of a scoped merge, resolved with the merge RBAC: the actor's own `person`, or a
+`shared_space_person` in a space where they are Owner/Editor. `identityId` may be null — a profile that
+predates the identity model gets one minted by the planner rather than being refused.
+*/
 export type ScopedMergeOrigin = {
   kind: ProfileKind;
   id: string;
@@ -208,10 +236,10 @@ type AccessiblePeopleIdentityPageRow = {
 };
 
 /**
- * What the page query actually returns before the repository tidies it. `identityId` is null only
- * on the placeholder row a `withTotals` query emits when the requested page is past the end — the
- * row that still carries the header figures. Kept private so no consumer has to think about it.
- */
+What the page query actually returns before the repository tidies it. `identityId` is null only
+on the placeholder row a `withTotals` query emits when the requested page is past the end — the
+row that still carries the header figures. Kept private so no consumer has to think about it.
+*/
 type AccessiblePeoplePageRawRow = {
   identityId: string | null;
   visibleAssetCount: string | number;
@@ -220,12 +248,32 @@ type AccessiblePeoplePageRawRow = {
 };
 
 /**
- * Reshape the page query's rows into the map {@link FaceIdentityRepository.hydrateAccessiblePeople}
- * takes, so hydrate does not recompute a count the page query already produced. `visibleAssetCount`
- * arrives as a string when postgres returns the bigint aggregate.
- */
+Reshape the page query's rows into the map {@link FaceIdentityRepository.hydrateAccessiblePeople}
+takes, so hydrate does not recompute a count the page query already produced. `visibleAssetCount`
+arrives as a string when postgres returns the bigint aggregate.
+*/
 const toAssetCounts = (rows: AccessiblePeopleIdentityPageRow[]): ReadonlyMap<string, number> =>
   new Map(rows.map((row) => [row.identityId, Number(row.visibleAssetCount)]));
+
+/**
+Whether a people search term can take the name-first path (specs/2026-12-01-people-name-search-performance-design.md).
+
+It needs one character that every name matching `f_unaccent(name) ILIKE '%' || f_unaccent(term) || '%'` must
+contain and that `BTRIM` cannot remove. Then every match is a named profile, so the page query's face-count gate
+always passes and its count order term never applies. A term made only of spaces and the pattern characters `%`,
+`_` and `\` (which can match a blank name) keeps the general path. So do the characters `unaccent` turns into a
+pattern character (`∖ ﹨ ＼` into `\`, `﹪ ％` into `%`, `＿` into `_`) and the combining marks, which it deletes
+(U+0300-U+0362 and some of U+20DD-U+20E4; every mark is kept off this path, which only ever costs speed).
+*/
+export const isNameFirstSearchTerm = (term: string | undefined): term is string =>
+  /[^ %_\\\u{2216}\u{FE68}\u{FE6A}\u{FF05}\u{FF3C}\u{FF3F}\p{M}]/u.test(term ?? '');
+
+/**
+A typed person name matches regardless of diacritics, as upstream's `PersonRepository.getByName` does:
+both sides go through `f_unaccent`, so `roz` finds `Róza` (specs/2026-12-16-people-filter-unaccent-design.md).
+*/
+const unaccentedNameMatches = (name: RawBuilder<unknown>, pattern: string) =>
+  sql`f_unaccent(${name}) ILIKE f_unaccent(${pattern})`;
 
 type AccessiblePeopleCountRow = {
   total: string | number | null;
@@ -311,11 +359,11 @@ export class FaceIdentityRepository {
     if (ownPersonTokenIds.size > 0) {
       const rows = await this.db
         .selectFrom('person')
-        .select(['id', 'identityId'])
+        .select(['personGroupId', personIdentityId().as('identityId')])
         .where('ownerId', '=', input.userId)
-        .where('id', 'in', [...ownPersonTokenIds])
+        .where('personGroupId', 'in', [...ownPersonTokenIds])
         .execute();
-      const rowsById = new Map(rows.map((row) => [row.id, row]));
+      const rowsById = new Map(rows.map((row) => [row.personGroupId, row]));
 
       for (const personId of ownPersonTokenIds) {
         const row = rowsById.get(personId);
@@ -389,88 +437,6 @@ export class FaceIdentityRepository {
     };
   }
 
-  @GenerateSql({
-    params: [
-      {
-        userId: DummyValue.UUID,
-        embedding: DummyValue.VECTOR,
-        maxDistance: 0.6,
-        type: 'person',
-        excludeIdentityId: DummyValue.UUID,
-      },
-    ],
-  })
-  async findClosestAccessibleIdentityForFace(input: {
-    userId: string;
-    embedding: string;
-    maxDistance: number;
-    type: string;
-    excludeIdentityId?: string | null;
-  }): Promise<AccessibleIdentityFaceMatch | undefined> {
-    return this.db.transaction().execute(async (trx) => {
-      await sql`set local vchordrq.probes = ${sql.lit(probes[VectorIndex.Face])}`.execute(trx);
-
-      const result = await sql<AccessibleIdentityFaceMatch>`
-        WITH identity_matches AS (
-          SELECT
-            shared_space_person."identityId" AS "identityId",
-            shared_space_person.type,
-            MIN(face_search.embedding <=> ${input.embedding})::float8 AS distance
-          FROM shared_space_person
-          INNER JOIN shared_space_member
-            ON shared_space_member."spaceId" = shared_space_person."spaceId"
-            AND shared_space_member."userId" = ${input.userId}
-            AND shared_space_member."showInTimeline" = true
-          INNER JOIN shared_space_person_face
-            ON shared_space_person_face."personId" = shared_space_person.id
-          INNER JOIN asset_face
-            ON asset_face.id = shared_space_person_face."assetFaceId"
-          INNER JOIN asset
-            ON asset.id = asset_face."assetId"
-          INNER JOIN face_search
-            ON face_search."faceId" = asset_face.id
-          WHERE shared_space_person."identityId" IS NOT NULL
-            AND shared_space_person.type = ${input.type}
-            AND shared_space_person."isHidden" = false
-            ${input.excludeIdentityId ? sql`AND shared_space_person."identityId" <> ${input.excludeIdentityId}` : sql``}
-            AND asset_face."deletedAt" IS NULL
-            AND asset_face."isVisible" = true
-            AND asset."deletedAt" IS NULL
-            AND asset."isOffline" = false
-            AND asset.visibility = ${AssetVisibility.Timeline}
-            AND NOT EXISTS (
-              SELECT 1
-              FROM person existing_person
-              WHERE existing_person."ownerId" = ${input.userId}
-                AND existing_person."identityId" = shared_space_person."identityId"
-            )
-            ${
-              input.excludeIdentityId
-                ? sql`
-                  AND NOT EXISTS (
-                    SELECT 1
-                    FROM shared_space_person source_space_person
-                    INNER JOIN shared_space_person target_space_person
-                      ON target_space_person."spaceId" = source_space_person."spaceId"
-                      AND target_space_person."identityId" = shared_space_person."identityId"
-                    WHERE source_space_person."identityId" = ${input.excludeIdentityId}
-                  )
-                `
-                : sql``
-            }
-          GROUP BY shared_space_person."identityId", shared_space_person.type
-        )
-        SELECT "identityId", type, distance
-        FROM identity_matches
-        WHERE distance <= ${input.maxDistance}
-        ORDER BY distance
-        LIMIT 2
-      `.execute(trx);
-
-      return result.rows.length === 1 ? result.rows[0] : undefined;
-    });
-  }
-
   async getBackfillWork(): Promise<FaceIdentityBackfillWork> {
     const result = await sql<Pick<FaceIdentityBackfillWork, 'hasPersonalIdentityWork' | 'hasSpacePersonIdentityWork'>>`
       SELECT
@@ -478,14 +444,14 @@ export class FaceIdentityRepository {
           EXISTS (
             SELECT 1
             FROM person
-            WHERE person."identityId" IS NULL
+            WHERE ${personIdentityId()} IS NULL
           )
           OR EXISTS (
             SELECT 1
             FROM asset_face
             INNER JOIN asset ON asset.id = asset_face."assetId"
             LEFT JOIN face_identity_face ON face_identity_face."assetFaceId" = asset_face.id
-            WHERE asset_face."personId" IS NOT NULL
+            WHERE asset_face."personGroupId" IS NOT NULL
               AND asset_face."deletedAt" IS NULL
               AND asset_face."isVisible" = true
               AND asset."deletedAt" IS NULL
@@ -495,13 +461,13 @@ export class FaceIdentityRepository {
             SELECT 1
             FROM asset_face
             INNER JOIN asset ON asset.id = asset_face."assetId"
-            INNER JOIN person ON person.id = asset_face."personId"
+            INNER JOIN person ON person."personGroupId" = asset_face."personGroupId"
             INNER JOIN face_identity_face ON face_identity_face."assetFaceId" = asset_face.id
-            WHERE asset_face."personId" IS NOT NULL
+            WHERE asset_face."personGroupId" IS NOT NULL
               AND asset_face."deletedAt" IS NULL
               AND asset_face."isVisible" = true
               AND asset."deletedAt" IS NULL
-              AND person."identityId" IS DISTINCT FROM face_identity_face."identityId"
+              AND ${personIdentityId()} IS DISTINCT FROM face_identity_face."identityId"
           )
         ) AS "hasPersonalIdentityWork",
         EXISTS (
@@ -512,11 +478,14 @@ export class FaceIdentityRepository {
               ON shared_space_person_face."personId" = shared_space_person.id
             INNER JOIN asset_face
               ON asset_face.id = shared_space_person_face."assetFaceId"
+            INNER JOIN asset ON asset.id = asset_face."assetId"
             INNER JOIN face_identity_face
               ON face_identity_face."assetFaceId" = asset_face.id
             WHERE shared_space."faceRecognitionEnabled" = true
               AND asset_face."deletedAt" IS NULL
               AND asset_face."isVisible" = true
+              AND asset."deletedAt" IS NULL
+              AND asset.visibility IN (${sql.join(peopleAssetVisibilities)})
               AND shared_space_person."identityId" IS DISTINCT FROM face_identity_face."identityId"
         ) AS "hasSpacePersonIdentityWork"
     `.execute(this.db);
@@ -557,18 +526,18 @@ export class FaceIdentityRepository {
           asset.id AS "assetId",
           asset_face.id AS "assetFaceId",
           face_identity_face."identityId",
-          COALESCE(person.type, 'person') AS type
+          ${personType()} AS type
         FROM shared_space_asset
         INNER JOIN shared_space ON shared_space.id = shared_space_asset."spaceId"
         INNER JOIN asset ON asset.id = shared_space_asset."assetId"
         INNER JOIN asset_face ON asset_face."assetId" = asset.id
         INNER JOIN face_identity_face ON face_identity_face."assetFaceId" = asset_face.id
-        LEFT JOIN person ON person.id = asset_face."personId"
+        LEFT JOIN person ON person."personGroupId" = asset_face."personGroupId"
         WHERE shared_space."faceRecognitionEnabled" = true
           AND asset."deletedAt" IS NULL
           AND asset."isOffline" = false
           AND asset.visibility IN (${sql.join(peopleAssetVisibilities)})
-          AND asset_face."personId" IS NOT NULL
+          AND asset_face."personGroupId" IS NOT NULL
           AND asset_face."deletedAt" IS NULL
           AND asset_face."isVisible" = true
           ${assetFaceFilter}
@@ -580,18 +549,18 @@ export class FaceIdentityRepository {
           asset.id AS "assetId",
           asset_face.id AS "assetFaceId",
           face_identity_face."identityId",
-          COALESCE(person.type, 'person') AS type
+          ${personType()} AS type
         FROM shared_space_library
         INNER JOIN shared_space ON shared_space.id = shared_space_library."spaceId"
         INNER JOIN asset ON asset."libraryId" = shared_space_library."libraryId"
         INNER JOIN asset_face ON asset_face."assetId" = asset.id
         INNER JOIN face_identity_face ON face_identity_face."assetFaceId" = asset_face.id
-        LEFT JOIN person ON person.id = asset_face."personId"
+        LEFT JOIN person ON person."personGroupId" = asset_face."personGroupId"
         WHERE shared_space."faceRecognitionEnabled" = true
           AND asset."deletedAt" IS NULL
           AND asset."isOffline" = false
           AND asset.visibility IN (${sql.join(peopleAssetVisibilities)})
-          AND asset_face."personId" IS NOT NULL
+          AND asset_face."personGroupId" IS NOT NULL
           AND asset_face."deletedAt" IS NULL
           AND asset_face."isVisible" = true
           ${assetFaceFilter}
@@ -603,7 +572,7 @@ export class FaceIdentityRepository {
           asset.id AS "assetId",
           asset_face.id AS "assetFaceId",
           face_identity_face."identityId",
-          COALESCE(person.type, 'person') AS type
+          ${personType()} AS type
         FROM shared_space_album
         INNER JOIN shared_space ON shared_space.id = shared_space_album."spaceId"
         INNER JOIN album ON album.id = shared_space_album."albumId" AND album."deletedAt" IS NULL
@@ -611,12 +580,12 @@ export class FaceIdentityRepository {
         INNER JOIN asset ON asset.id = album_asset."assetId"
         INNER JOIN asset_face ON asset_face."assetId" = asset.id
         INNER JOIN face_identity_face ON face_identity_face."assetFaceId" = asset_face.id
-        LEFT JOIN person ON person.id = asset_face."personId"
+        LEFT JOIN person ON person."personGroupId" = asset_face."personGroupId"
         WHERE shared_space."faceRecognitionEnabled" = true
           AND asset."deletedAt" IS NULL
           AND asset."isOffline" = false
           AND asset.visibility IN (${sql.join(peopleAssetVisibilities)})
-          AND asset_face."personId" IS NOT NULL
+          AND asset_face."personGroupId" IS NOT NULL
           AND asset_face."deletedAt" IS NULL
           AND asset_face."isVisible" = true
           ${assetFaceFilter}
@@ -629,7 +598,7 @@ export class FaceIdentityRepository {
           asset.id AS "assetId",
           asset_face.id AS "assetFaceId",
           face_identity_face."identityId",
-          COALESCE(person.type, 'person') AS type
+          ${personType()} AS type
         FROM shared_space_album
         INNER JOIN shared_space ON shared_space.id = shared_space_album."spaceId"
         INNER JOIN album ON album.id = shared_space_album."albumId" AND album."deletedAt" IS NULL
@@ -638,12 +607,12 @@ export class FaceIdentityRepository {
         INNER JOIN asset ON asset.id = album_space_asset."assetId"
         INNER JOIN asset_face ON asset_face."assetId" = asset.id
         INNER JOIN face_identity_face ON face_identity_face."assetFaceId" = asset_face.id
-        LEFT JOIN person ON person.id = asset_face."personId"
+        LEFT JOIN person ON person."personGroupId" = asset_face."personGroupId"
         WHERE shared_space."faceRecognitionEnabled" = true
           AND asset."deletedAt" IS NULL
           AND asset."isOffline" = false
           AND asset.visibility IN (${sql.join(peopleAssetVisibilities)})
-          AND asset_face."personId" IS NOT NULL
+          AND asset_face."personGroupId" IS NOT NULL
           AND asset_face."deletedAt" IS NULL
           AND asset_face."isVisible" = true
           ${assetFaceFilter}
@@ -713,7 +682,7 @@ export class FaceIdentityRepository {
           AND asset."isOffline" = false
           AND asset.visibility IN (${sql.join(peopleAssetVisibilities)})
           AND asset_face.id = ${anyUuid(uniqueAssetFaceIds)}
-          AND asset_face."personId" IS NOT NULL
+          AND asset_face."personGroupId" IS NOT NULL
           AND asset_face."deletedAt" IS NULL
           AND asset_face."isVisible" = true
           AND NOT EXISTS (
@@ -739,7 +708,7 @@ export class FaceIdentityRepository {
           AND asset."isOffline" = false
           AND asset.visibility IN (${sql.join(peopleAssetVisibilities)})
           AND asset_face.id = ${anyUuid(uniqueAssetFaceIds)}
-          AND asset_face."personId" IS NOT NULL
+          AND asset_face."personGroupId" IS NOT NULL
           AND asset_face."deletedAt" IS NULL
           AND asset_face."isVisible" = true
           AND NOT EXISTS (
@@ -767,7 +736,7 @@ export class FaceIdentityRepository {
           AND asset."isOffline" = false
           AND asset.visibility IN (${sql.join(peopleAssetVisibilities)})
           AND asset_face.id = ${anyUuid(uniqueAssetFaceIds)}
-          AND asset_face."personId" IS NOT NULL
+          AND asset_face."personGroupId" IS NOT NULL
           AND asset_face."deletedAt" IS NULL
           AND asset_face."isVisible" = true
           AND NOT EXISTS (
@@ -797,7 +766,7 @@ export class FaceIdentityRepository {
           AND asset."isOffline" = false
           AND asset.visibility IN (${sql.join(peopleAssetVisibilities)})
           AND asset_face.id = ${anyUuid(uniqueAssetFaceIds)}
-          AND asset_face."personId" IS NOT NULL
+          AND asset_face."personGroupId" IS NOT NULL
           AND asset_face."deletedAt" IS NULL
           AND asset_face."isVisible" = true
           AND NOT EXISTS (
@@ -919,19 +888,19 @@ export class FaceIdentityRepository {
     return {
       people: people
         .filter((person) => person.name !== '')
-        .map((person) => ({ id: person.filterId ?? `person:${person.id}`, name: person.name })),
+        .map((person) => ({ id: person.filterId ?? `person:${person.id}`, name: person.name ?? '' })),
       hasUnnamedPeople: people.some((person) => person.name === ''),
     };
   }
 
   /**
-   * Does this viewer belong to any space whose assets appear on their timeline surfaces?
-   *
-   * When they do not, every space arm of {@link accessibleTimelineAssetPredicate} is dead and the
-   * People-page aggregates can run a far cheaper predicate. This is a single indexed lookup, and
-   * it is resolved per request rather than cached so that joining or leaving a space takes effect
-   * on the next page load.
-   */
+  Does this viewer belong to any space whose assets appear on their timeline surfaces?
+  
+  When they do not, every space arm of {@link accessibleTimelineAssetPredicate} is dead and the
+  People-page aggregates can run a far cheaper predicate. This is a single indexed lookup, and
+  it is resolved per request rather than cached so that joining or leaving a space takes effect
+  on the next page load.
+  */
   private async hasTimelineSpaces(userId: string): Promise<boolean> {
     const row = await this.db
       .selectFrom('shared_space_member')
@@ -957,6 +926,8 @@ export class FaceIdentityRepository {
       offset: (page - 1) * size,
       minimumFaceCount,
       hasTimelineSpaces,
+      type: options.type,
+      sortBy: options.sortBy,
     });
 
     const pageRows = rows.slice(0, size);
@@ -1002,7 +973,7 @@ export class FaceIdentityRepository {
           AND asset."isOffline" = false
           AND asset.visibility IN (${sql.join(peopleAssetVisibilities)})
           AND (
-            ${accessibleTimelineAssetPredicate({ userId, hasTimelineSpaces })}
+            ${accessibleTimelineAssetPredicate({ userId, hasTimelineSpaces, wholeScope: true })}
           )
       ),
       accessible_faces AS (
@@ -1020,16 +991,17 @@ export class FaceIdentityRepository {
         GROUP BY accessible_faces."identityId"
       ),
       accessible_profiles AS (
-        SELECT person."identityId", person."isHidden", person.name
+        SELECT ${personIdentityId()} AS "identityId", person."isHidden", person.name, ${personType()} AS type
         FROM person
         WHERE person."ownerId" = ${userId}
-          AND person."identityId" IS NOT NULL
-          AND EXISTS (SELECT 1 FROM accessible_faces WHERE accessible_faces."identityId" = person."identityId")
+          AND ${personIdentityId()} IS NOT NULL
+          AND EXISTS (SELECT 1 FROM accessible_faces WHERE accessible_faces."identityId" = ${personIdentityId()})
         UNION ALL
         SELECT
           shared_space_person."identityId",
           shared_space_person."isHidden",
-          COALESCE(NULLIF(shared_space_person_alias.alias, ''), shared_space_person.name, '') AS name
+          COALESCE(NULLIF(shared_space_person_alias.alias, ''), shared_space_person.name, '') AS name,
+          shared_space_person.type
         FROM shared_space_person
         INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_person."spaceId"
         LEFT JOIN shared_space_person_alias
@@ -1053,7 +1025,8 @@ export class FaceIdentityRepository {
         SELECT
           "identityId",
           bool_or("isHidden" = false) AS "hasVisibleProfile",
-          bool_or(NULLIF(name, '') IS NOT NULL) AS "hasNamedProfile"
+          bool_or(NULLIF(name, '') IS NOT NULL) AS "hasNamedProfile",
+          bool_or(type = 'pet') AS "hasPetProfile"
         FROM accessible_profiles
         GROUP BY "identityId"
       ),
@@ -1106,7 +1079,7 @@ export class FaceIdentityRepository {
           AND asset."isOffline" = false
           AND asset.visibility IN (${sql.join(peopleAssetVisibilities)})
           AND (
-            ${accessibleTimelineAssetPredicate({ userId, hasTimelineSpaces })}
+            ${accessibleTimelineAssetPredicate({ userId, hasTimelineSpaces, wholeScope: true })}
           )
       ),
       accessible_faces AS (
@@ -1125,16 +1098,17 @@ export class FaceIdentityRepository {
         GROUP BY accessible_faces."identityId"
       ),
       accessible_profiles AS (
-        SELECT person."identityId", person."isHidden", person.name
+        SELECT ${personIdentityId()} AS "identityId", person."isHidden", person.name, ${personType()} AS type
         FROM person
         WHERE person."ownerId" = ${userId}
-          AND person."identityId" IS NOT NULL
-          AND EXISTS (SELECT 1 FROM accessible_faces WHERE accessible_faces."identityId" = person."identityId")
+          AND ${personIdentityId()} IS NOT NULL
+          AND EXISTS (SELECT 1 FROM accessible_faces WHERE accessible_faces."identityId" = ${personIdentityId()})
         UNION ALL
         SELECT
           shared_space_person."identityId",
           shared_space_person."isHidden",
-          COALESCE(NULLIF(shared_space_person_alias.alias, ''), shared_space_person.name, '') AS name
+          COALESCE(NULLIF(shared_space_person_alias.alias, ''), shared_space_person.name, '') AS name,
+          shared_space_person.type
         FROM shared_space_person
         INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_person."spaceId"
         LEFT JOIN shared_space_person_alias
@@ -1160,6 +1134,7 @@ export class FaceIdentityRepository {
           bool_or("isHidden" = false) AS "hasVisibleProfile",
           bool_or("isHidden" = true) AS "hasHiddenProfile",
           bool_or(NULLIF(BTRIM(name), '') IS NOT NULL) AS "hasNamedProfile",
+          bool_or(type = 'pet') AS "hasPetProfile",
           bool_or("isHidden" = false AND NULLIF(BTRIM(name), '') IS NOT NULL) AS "hasNamedVisibleProfile"
         FROM accessible_profiles
         GROUP BY "identityId"
@@ -1200,11 +1175,11 @@ export class FaceIdentityRepository {
 
     const row = result.rows[0];
     return {
-      detectedFaceCount: Number(row?.detectedFaceCount ?? 0),
-      assignedVisibleFaceCount: Number(row?.assignedVisibleFaceCount ?? 0),
-      namedVisiblePersonCount: Number(row?.namedVisiblePersonCount ?? 0),
-      assignedHiddenFaceCount: Number(row?.assignedHiddenFaceCount ?? 0),
-      unassignedFaceCount: Number(row?.unassignedFaceCount ?? 0),
+      detectedFaceCount: row?.detectedFaceCount ?? 0,
+      assignedVisibleFaceCount: row?.assignedVisibleFaceCount ?? 0,
+      namedVisiblePersonCount: row?.namedVisiblePersonCount ?? 0,
+      assignedHiddenFaceCount: row?.assignedHiddenFaceCount ?? 0,
+      unassignedFaceCount: row?.unassignedFaceCount ?? 0,
     };
   }
 
@@ -1243,8 +1218,8 @@ export class FaceIdentityRepository {
 
     const row = result.rows[0];
     return {
-      assets: Number(row?.assets ?? 0),
-      faces: Number(row?.faces ?? 0),
+      assets: row?.assets ?? 0,
+      faces: row?.faces ?? 0,
     };
   }
 
@@ -1309,13 +1284,13 @@ export class FaceIdentityRepository {
   }
 
   /**
-   * Resolve the identity-wide person view for a viewer who already holds a person row for that
-   * identity (typically the library owner accessing their own person). Mirrors the read-time
-   * name/birthday resolution used by {@link getAccessiblePersonByProfileId}, so an owner viewing a
-   * single person sees a birthday set on a sibling shared-space profile of the same identity rather
-   * than the raw (often empty) `person.birthDate`. Not decorated with `@GenerateSql`: it issues the
-   * exact `hydrateAccessiblePeople` query already documented under that method.
-   */
+  Resolve the identity-wide person view for a viewer who already holds a person row for that
+  identity (typically the library owner accessing their own person). Mirrors the read-time
+  name/birthday resolution used by {@link getAccessiblePersonByProfileId}, so an owner viewing a
+  single person sees a birthday set on a sibling shared-space profile of the same identity rather
+  than the raw (often empty) `person.birthDate`. Not decorated with `@GenerateSql`: it issues the
+  exact `hydrateAccessiblePeople` query already documented under that method.
+  */
   async getResolvedPersonByIdentityId(userId: string, identityId: string): Promise<PersonResponseDto | undefined> {
     const people = await this.hydrateAccessiblePeople({ userId, identityIds: [identityId], withHidden: false });
     return people[0];
@@ -1335,63 +1310,222 @@ export class FaceIdentityRepository {
     };
   }
 
-  async detachScopedProfile(profileRef: ScopedPersonProfileRefDto): Promise<string> {
+  /**
+  Gives the target the earliest manual-link stamp among the target and the people merged into it (#1317), so a
+  person linked by hand keeps that link after a personal merge deletes it. Run before the sources are removed.
+  */
+  @GenerateSql({ params: [{ targetPersonId: DummyValue.UUID, sourcePersonIds: [DummyValue.UUID] }] })
+  async carryManualLinks(
+    { targetPersonId, sourcePersonIds }: { targetPersonId: string; sourcePersonIds: string[] },
+    db: Kysely<DB> = this.db,
+  ): Promise<void> {
+    if (sourcePersonIds.length === 0) {
+      return;
+    }
+    await db
+      .updateTable('person_identity')
+      // least() skips nulls, so an unstamped target takes the earliest source stamp and a stamped one keeps its own.
+      .set({
+        manualLinkAt: sql`least(${sql.ref('person_identity.manualLinkAt')}, (${db
+          .selectFrom('person_identity as source')
+          .select((eb) => eb.fn.min('source.manualLinkAt').as('stamp'))
+          .where('source.personGroupId', 'in', sourcePersonIds)}))`,
+      })
+      .where('person_identity.personGroupId', '=', targetPersonId)
+      .execute();
+  }
+
+  /** Stamps the personal people a human linked to another scope by hand (#1317); the cross-owner repair keeps them. */
+  @GenerateSql({ params: [[DummyValue.UUID]] })
+  async markManualLinks(personGroupIds: string[], db: Kysely<DB> = this.db): Promise<void> {
+    if (personGroupIds.length === 0) {
+      return;
+    }
+    await db
+      .updateTable('person_identity')
+      .set({ manualLinkAt: sql`now()` })
+      .where('personGroupId', 'in', personGroupIds)
+      .execute();
+  }
+
+  /**
+  Personal people the cross-owner repair detaches (#1317, spec 5b), ordered by personGroupId. A person is a
+  candidate when all three hold:
+    - its identity is shared: another owner's person or any space person sits on it;
+    - it is not backed: its owner has no live face of the person, or bound to the identity, on a live Timeline or
+      Archive asset that a space holding a space person on the identity can see (direct, linked library, linked
+      album or album contribution). Membership is not required, because linked libraries and albums reach assets of
+      people who never joined. The person's own faces count without their per-face identity row, which the identity
+      backfill may not have written yet: the nightly sweep queues the repair without waiting for it;
+    - no human linked it there by hand (`manualLinkAt` is null).
+  */
+  @GenerateSql({ params: [{ afterPersonGroupId: DummyValue.UUID, limit: 100 }] })
+  getCrossOwnerRepairCandidates({ afterPersonGroupId, limit }: { afterPersonGroupId?: string; limit: number }) {
+    return this.crossOwnerRepairCandidates()
+      .select(['person_identity.personGroupId', 'person_identity.ownerId', 'person_identity.identityId'])
+      .$if(!!afterPersonGroupId, (qb) => qb.where('person_identity.personGroupId', '>', afterPersonGroupId!))
+      .orderBy('person_identity.personGroupId')
+      .limit(limit)
+      .execute();
+  }
+
+  /**
+  Detaches one candidate of `getCrossOwnerRepairCandidates`, unless it stopped being one since the page was listed
+  (#1317). It takes the merge engine's lock and re-checks the rule in the same transaction, so a manual link
+  committed after the listing is kept. Returns whether the person was detached.
+  */
+  @GenerateSql({ params: [DummyValue.UUID] })
+  async detachCrossOwnerCandidate(personGroupId: string): Promise<boolean> {
     return this.db.transaction().execute(async (trx) => {
-      const profile = await this.getProfileForDetach(profileRef, trx);
-      const identity = await trx
-        .insertInto('face_identity')
-        .values({
-          type: profile.identityType,
-          representativeFaceId: profile.representativeFaceId,
-        } satisfies Insertable<FaceIdentityTable>)
-        .returningAll()
-        .executeTakeFirstOrThrow();
-
-      await (
-        profileRef.type === 'person'
-          ? trx.updateTable('person').set({ identityId: identity.id }).where('id', '=', profileRef.id)
-          : trx
-              .updateTable('shared_space_person')
-              .set({ identityId: identity.id })
-              .where('id', '=', profileRef.id)
-              .where('spaceId', '=', profileRef.spaceId!)
-      ).execute();
-
-      const faceIds = await this.getScopedProfileFaceIds(profileRef, trx);
-      if (faceIds.length > 0) {
-        // Re-key the faces onto the fresh identity and touch NOTHING else. `source` is deliberately absent:
-        // separating a profile is a statement about grouping ("this profile is not the same human as the ones
-        // it was grouped with"), not a per-face attestation, and `source='manual'` means precisely the latter
-        // — both engines read it, owner-agnostically, as "a human confirmed this face" and exclude it from the
-        // cleanup console and from suggestions forever (see isSettledForOwner in utils/face-repair.ts and the
-        // manual-link anti-join in face-person-verdict.repository.ts). Stamping it here buried every ML
-        // mistake in exactly the contaminated cluster a user separates BECAUSE it is contaminated, with no UI
-        // to undo it — the same over-claim the R1 people-merge decision reversed. The identityId rewrite is
-        // what makes the separation stick; the source label plays no part in it.
-        await trx
-          .updateTable('face_identity_face')
-          .set({ identityId: identity.id })
-          .where('assetFaceId', 'in', faceIds)
-          .execute();
-
-        if (profile.representativeFaceId && faceIds.includes(profile.representativeFaceId)) {
-          const replacement = await trx
-            .selectFrom('face_identity_face')
-            .select('assetFaceId')
-            .where('identityId', '=', profile.identityId)
-            .orderBy('updatedAt', 'desc')
-            .executeTakeFirst();
-
-          await trx
-            .updateTable('face_identity')
-            .set({ representativeFaceId: replacement?.assetFaceId ?? null })
-            .where('id', '=', profile.identityId)
-            .execute();
-        }
+      // The lock IdentityMergePropagationService.lockMergePropagation takes before any merge writes.
+      await sql`select pg_advisory_xact_lock(hashtext('identity-merge-propagation'))`.execute(trx);
+      const candidate = await this.crossOwnerRepairCandidates(trx)
+        .select('person_identity.personGroupId')
+        .where('person_identity.personGroupId', '=', personGroupId)
+        .executeTakeFirst();
+      if (!candidate) {
+        return false;
       }
-
-      return identity.id;
+      await this.detachScopedProfileIn(trx, { type: 'person', id: personGroupId });
+      return true;
     });
+  }
+
+  @GenerateSql()
+  async hasCrossOwnerRepairWork(): Promise<boolean> {
+    const row = await this.crossOwnerRepairCandidates()
+      .select('person_identity.personGroupId')
+      .limit(1)
+      .executeTakeFirst();
+    return !!row;
+  }
+
+  private crossOwnerRepairCandidates(db: Kysely<DB> = this.db) {
+    /** The owner's own live faces on photos of a space that shows the person's identity. */
+    const sharedFaces = (eb: ExpressionBuilder<DB, 'person_identity'>) =>
+      eb
+        .selectFrom('asset_face')
+        .innerJoin('asset', 'asset.id', 'asset_face.assetId')
+        .innerJoin('shared_space_person', 'shared_space_person.identityId', 'person_identity.identityId')
+        .select(sql.lit(1).as('one'))
+        .whereRef('asset.ownerId', '=', 'person_identity.ownerId')
+        .where('asset_face.deletedAt', 'is', null)
+        .where('asset.deletedAt', 'is', null)
+        .where((eb) => spaceVisibilityGate(eb))
+        .where((eb) =>
+          eb.or(
+            spaceAssetPathBranches(eb, {
+              correlateAssetId: 'asset.id',
+              correlateLibraryId: 'asset.libraryId',
+              scope: { spaceIdRef: 'shared_space_person.spaceId' },
+              albumTimelineGate: 'none',
+            }),
+          ),
+        );
+    return (
+      db
+        .selectFrom('person_identity')
+        .where('person_identity.manualLinkAt', 'is', null)
+        .where((eb) =>
+          eb.or([
+            eb.exists(
+              eb
+                .selectFrom('person_identity as other')
+                .select(sql.lit(1).as('one'))
+                .whereRef('other.identityId', '=', 'person_identity.identityId')
+                .whereRef('other.ownerId', '!=', 'person_identity.ownerId'),
+            ),
+            eb.exists(
+              eb
+                .selectFrom('shared_space_person')
+                .select(sql.lit(1).as('one'))
+                .whereRef('shared_space_person.identityId', '=', 'person_identity.identityId'),
+            ),
+          ]),
+        )
+        // One condition per way a face belongs to the person: as a single OR neither can use its index, and each person
+        // read every face of the library.
+        .where((eb) =>
+          eb.not(eb.exists(sharedFaces(eb).whereRef('asset_face.personGroupId', '=', 'person_identity.personGroupId'))),
+        )
+        .where((eb) =>
+          eb.not(
+            eb.exists(
+              sharedFaces(eb)
+                .innerJoin('face_identity_face', 'face_identity_face.assetFaceId', 'asset_face.id')
+                .whereRef('face_identity_face.identityId', '=', 'person_identity.identityId'),
+            ),
+          ),
+        )
+    );
+  }
+
+  async detachScopedProfile(profileRef: ScopedPersonProfileRefDto): Promise<string> {
+    return this.db.transaction().execute((trx) => this.detachScopedProfileIn(trx, profileRef));
+  }
+
+  private async detachScopedProfileIn(trx: Kysely<DB>, profileRef: ScopedPersonProfileRefDto): Promise<string> {
+    const profile = await this.getProfileForDetach(profileRef, trx);
+    const identity = await trx
+      .insertInto('face_identity')
+      .values({
+        type: profile.identityType,
+        representativeFaceId: profile.representativeFaceId,
+      } satisfies Insertable<FaceIdentityTable>)
+      .returningAll()
+      .executeTakeFirstOrThrow();
+
+    await (profileRef.type === 'person'
+      ? setPersonIdentity(trx, profileRef.id, identity.id)
+      : trx
+          .updateTable('shared_space_person')
+          .set({ identityId: identity.id })
+          .where('id', '=', profileRef.id)
+          .where('spaceId', '=', profileRef.spaceId!)
+          .execute());
+    if (profileRef.type === 'person') {
+      // A detached person is no longer linked by hand to anything (#1317).
+      await trx
+        .updateTable('person_identity')
+        .set({ manualLinkAt: null })
+        .where('personGroupId', '=', profileRef.id)
+        .execute();
+    }
+
+    const faceIds = await this.getScopedProfileFaceIds(profileRef, trx);
+    if (faceIds.length > 0) {
+      // Re-key the faces onto the fresh identity and touch NOTHING else. `source` is deliberately absent:
+      // separating a profile is a statement about grouping ("this profile is not the same human as the ones
+      // it was grouped with"), not a per-face attestation, and `source='manual'` means precisely the latter
+      // — both engines read it, owner-agnostically, as "a human confirmed this face" and exclude it from the
+      // cleanup console and from suggestions forever (see isSettledForOwner in utils/face-repair.ts and the
+      // manual-link anti-join in face-person-verdict.repository.ts). Stamping it here buried every ML
+      // mistake in exactly the contaminated cluster a user separates BECAUSE it is contaminated, with no UI
+      // to undo it — the same over-claim the R1 people-merge decision reversed. The identityId rewrite is
+      // what makes the separation stick; the source label plays no part in it.
+      await trx
+        .updateTable('face_identity_face')
+        .set({ identityId: identity.id })
+        .where('assetFaceId', 'in', faceIds)
+        .execute();
+
+      if (profile.representativeFaceId && faceIds.includes(profile.representativeFaceId)) {
+        const replacement = await trx
+          .selectFrom('face_identity_face')
+          .select('assetFaceId')
+          .where('identityId', '=', profile.identityId)
+          .orderBy('updatedAt', 'desc')
+          .executeTakeFirst();
+
+        await trx
+          .updateTable('face_identity')
+          .set({ representativeFaceId: replacement?.assetFaceId ?? null })
+          .where('id', '=', profile.identityId)
+          .execute();
+      }
+    }
+
+    return identity.id;
   }
 
   private isRepairRole(role: string | null | undefined): boolean {
@@ -1399,12 +1533,12 @@ export class FaceIdentityRepository {
   }
 
   /**
-   * Resolve the origin profiles a scoped merge names, applying the merge RBAC to each: a `person` ref must
-   * be the actor's own, a `space-person` ref must sit in a space where the actor is Owner/Editor. Returns
-   * null if any ref fails to resolve, so the caller refuses the whole merge rather than silently dropping a
-   * source. Unlike the profiles the planner later fans out to, these are the ones the actor explicitly named
-   * — the fan-out is deliberately not RBAC-filtered (see IdentityMergePropagationService).
-   */
+  Resolve the origin profiles a scoped merge names, applying the merge RBAC to each: a `person` ref must
+  be the actor's own, a `space-person` ref must sit in a space where the actor is Owner/Editor. Returns
+  null if any ref fails to resolve, so the caller refuses the whole merge rather than silently dropping a
+  source. Unlike the profiles the planner later fans out to, these are the ones the actor explicitly named
+  — the fan-out is deliberately not RBAC-filtered (see IdentityMergePropagationService).
+  */
   async resolveScopedMergeOrigins(
     actorUserId: string,
     refs: ScopedPersonProfileRefDto[],
@@ -1416,8 +1550,13 @@ export class FaceIdentityRepository {
       if (ref.type === 'person') {
         const row = await db
           .selectFrom('person')
-          .select(['person.id', 'person.ownerId', 'person.identityId', 'person.type'])
-          .where('person.id', '=', ref.id)
+          .select([
+            'person.personGroupId',
+            'person.ownerId',
+            personIdentityId().as('identityId'),
+            personType().as('type'),
+          ])
+          .where('person.personGroupId', '=', ref.id)
           .where('person.ownerId', '=', actorUserId)
           .executeTakeFirst();
 
@@ -1427,7 +1566,7 @@ export class FaceIdentityRepository {
 
         origins.push({
           kind: 'person',
-          id: row.id,
+          id: row.personGroupId,
           ownerId: row.ownerId,
           identityId: row.identityId,
           type: row.type,
@@ -1480,21 +1619,22 @@ export class FaceIdentityRepository {
     if (ref.type === 'person') {
       const row = await this.db
         .selectFrom('person')
-        .innerJoin('face_identity', 'face_identity.id', 'person.identityId')
+        .innerJoin('person_identity', 'person_identity.personGroupId', 'person.personGroupId')
+        .innerJoin('face_identity', 'face_identity.id', 'person_identity.identityId')
         .select([
-          'person.id',
-          'person.identityId',
+          'person.personGroupId',
+          'person_identity.identityId',
           'person.faceAssetId as representativeFaceId',
           'face_identity.type as identityType',
         ])
-        .where('person.id', '=', ref.id)
+        .where('person.personGroupId', '=', ref.id)
         .where('person.ownerId', '=', actorUserId)
         .executeTakeFirst();
 
       return row?.identityId
         ? {
             type: 'person',
-            id: row.id,
+            id: row.personGroupId,
             spaceId: null,
             identityId: row.identityId,
             identityType: row.identityType,
@@ -1546,19 +1686,20 @@ export class FaceIdentityRepository {
     if (profileRef.type === 'person') {
       const row = await db
         .selectFrom('person')
-        .innerJoin('face_identity', 'face_identity.id', 'person.identityId')
+        .innerJoin('person_identity', 'person_identity.personGroupId', 'person.personGroupId')
+        .innerJoin('face_identity', 'face_identity.id', 'person_identity.identityId')
         .select([
-          'person.id',
-          'person.identityId',
+          'person.personGroupId',
+          'person_identity.identityId',
           'person.faceAssetId as representativeFaceId',
           'face_identity.type as identityType',
         ])
-        .where('person.id', '=', profileRef.id)
+        .where('person.personGroupId', '=', profileRef.id)
         .executeTakeFirstOrThrow();
 
       return {
         type: 'person',
-        id: row.id,
+        id: row.personGroupId,
         spaceId: null,
         identityId: row.identityId!,
         identityType: row.identityType,
@@ -1592,7 +1733,7 @@ export class FaceIdentityRepository {
 
   private async getScopedProfileFaceIds(profileRef: ScopedPersonProfileRefDto, db: Kysely<DB> = this.db) {
     if (profileRef.type === 'person') {
-      const rows = await db.selectFrom('asset_face').select('id').where('personId', '=', profileRef.id).execute();
+      const rows = await db.selectFrom('asset_face').select('id').where('personGroupId', '=', profileRef.id).execute();
       return rows.map((row) => row.id);
     }
 
@@ -1615,10 +1756,10 @@ export class FaceIdentityRepository {
 
     const inaccessiblePersonal = await this.db
       .selectFrom('asset_face')
-      .innerJoin('person', 'person.id', 'asset_face.personId')
+      .innerJoin('person', 'person.personGroupId', 'asset_face.personGroupId')
       .select('asset_face.id')
       .where('asset_face.id', 'in', faceIds)
-      .$if(profileRef.type === 'person', (qb) => qb.where('person.id', '!=', profileRef.id))
+      .$if(profileRef.type === 'person', (qb) => qb.where('person.personGroupId', '!=', profileRef.id))
       .where('person.ownerId', '!=', actorUserId)
       .limit(1)
       .executeTakeFirst();
@@ -1659,14 +1800,18 @@ export class FaceIdentityRepository {
     searchName?: string;
     hasTimelineSpaces?: boolean;
   }): Promise<AccessiblePeopleIdentityPageRow[]> {
+    if (isNameFirstSearchTerm(input.searchName)) {
+      return this.queryAccessiblePeopleByName({ ...input, searchName: input.searchName });
+    }
+
     const rows = await this.queryAccessiblePeoplePage({ ...input, withTotals: false });
     return rows.filter((row): row is AccessiblePeopleIdentityPageRow => row.identityId !== null);
   }
 
   /**
-   * The page plus the library-wide header figures, from one query. See {@link withTotals} on
-   * {@link queryAccessiblePeoplePage} for why the totals are not simply the page's own numbers.
-   */
+  The page plus the library-wide header figures, from one query. See {@link withTotals} on
+  {@link queryAccessiblePeoplePage} for why the totals are not simply the page's own numbers.
+  */
   @GenerateSql({
     params: [
       { userId: DummyValue.UUID, withHidden: true, limit: 51, offset: 0, minimumFaceCount: 3, hasTimelineSpaces: true },
@@ -1675,11 +1820,13 @@ export class FaceIdentityRepository {
   async getAccessiblePeoplePageWithTotals(input: {
     userId: string;
     withHidden: boolean;
+    type?: string;
     limit: number;
     offset: number;
     minimumFaceCount: number;
     searchName?: string;
     hasTimelineSpaces?: boolean;
+    sortBy?: PeopleListSortBy;
   }): Promise<{ rows: AccessiblePeopleIdentityPageRow[]; total: number; hidden: number }> {
     const raw = await this.queryAccessiblePeoplePage({ ...input, withTotals: true });
     return {
@@ -1694,6 +1841,8 @@ export class FaceIdentityRepository {
   private async queryAccessiblePeoplePage(input: {
     userId: string;
     withHidden: boolean;
+    /** People-page type filter: 'person' or 'pet'. Undefined/empty returns both. */
+    type?: string;
     limit: number;
     offset: number;
     minimumFaceCount: number;
@@ -1701,14 +1850,21 @@ export class FaceIdentityRepository {
     /** Resolved by the caller when it runs several of these queries, to avoid repeating the lookup. */
     hasTimelineSpaces?: boolean;
     /**
-     * Also derive the library-wide total/hidden header figures from the CTEs this query already
-     * builds, instead of a third query that rebuilt them from scratch. Every
-     * returned row carries them; a page past the end returns a single row whose `identityId` is
-     * null and which carries only the totals.
-     */
+    Order applied before LIMIT/OFFSET (#1417). `photoCount` puts the visible asset count ahead of the name within
+    each tier; it is already computed for every candidate (`identity_counts`, needed by the face-count gate), so
+    the choice costs only the sort key. Undefined or `name` keeps the alphabetical order.
+    */
+    sortBy?: PeopleListSortBy;
+    /**
+    Also derive the library-wide total/hidden header figures from the CTEs this query already
+    builds, instead of a third query that rebuilt them from scratch. Every
+    returned row carries them; a page past the end returns a single row whose `identityId` is
+    null and which carries only the totals.
+    */
     withTotals?: boolean;
   }): Promise<AccessiblePeoplePageRawRow[]> {
     const searchName = input.searchName ?? '';
+    const typeFilter = input.type ?? '';
     const hasTimelineSpaces = input.hasTimelineSpaces ?? (await this.hasTimelineSpaces(input.userId));
 
     // Fix C — the People header's total/hidden used to come from a third query that rebuilt
@@ -1735,7 +1891,8 @@ export class FaceIdentityRepository {
         SELECT
           "identityId",
           bool_or("isHidden" = false) AS "hasVisibleProfile",
-          bool_or(NULLIF(name, '') IS NOT NULL) AS "hasNamedProfile"
+          bool_or(NULLIF(name, '') IS NOT NULL) AS "hasNamedProfile",
+          bool_or(type = 'pet') AS "hasPetProfile"
         FROM accessible_profiles
         GROUP BY "identityId"
       ),
@@ -1746,11 +1903,24 @@ export class FaceIdentityRepository {
         FROM identity_visibility
         INNER JOIN all_identity_counts ON all_identity_counts."identityId" = identity_visibility."identityId"
         WHERE identity_visibility."hasNamedProfile" = true
+          OR (${typeFilter} = 'pet' AND identity_visibility."hasPetProfile")
           OR all_identity_counts."visibleAssetCount" >= ${input.minimumFaceCount}
       )`
       : sql``;
     const totalsColumns = input.withTotals ? sql`, totals.total, totals.hidden` : sql``;
     const totalsFrom = input.withTotals ? sql`FROM totals LEFT JOIN page_rows ON true` : sql`FROM page_rows`;
+
+    // Favorites first and unnamed people last, in either order; unnamed people always go by count, then id.
+    const namedKey = sql`lower(NULLIF(BTRIM(best_profiles.name), '')) ASC NULLS LAST`;
+    const countKey = sql`identity_counts."visibleAssetCount" DESC`;
+    const unnamedCountKey = sql`CASE
+                WHEN NULLIF(BTRIM(best_profiles.name), '') IS NULL THEN identity_counts."visibleAssetCount"
+              END DESC NULLS LAST`;
+    const pageOrder = sql`
+              COALESCE(identity_favorites."isFavorite", false) DESC,
+              NULLIF(BTRIM(best_profiles.name), '') IS NULL,
+              ${input.sortBy === 'photoCount' ? sql`${countKey}, ${namedKey}` : sql`${namedKey}, ${unnamedCountKey}`},
+              identity_counts."identityId"`;
 
     const result = await sql<AccessiblePeoplePageRawRow>`
       WITH timeline_spaces AS (
@@ -1772,32 +1942,45 @@ export class FaceIdentityRepository {
           AND asset."isOffline" = false
           AND asset.visibility = ${AssetVisibility.Timeline}
           AND (
-            ${accessibleTimelineAssetPredicate({ userId: input.userId, hasTimelineSpaces })}
+            ${accessibleTimelineAssetPredicate({ userId: input.userId, hasTimelineSpaces, wholeScope: true })}
           )
+      ),
+      embedded_pet_identities AS (
+        SELECT DISTINCT face_identity_face."identityId"
+        FROM face_identity_face
+        INNER JOIN pet_search ON pet_search."faceId" = face_identity_face."assetFaceId"
       ),
       accessible_profiles AS (
         SELECT
-          person."identityId",
+          ${personIdentityId()} AS "identityId",
           person.name,
           person."isHidden",
           person."isFavorite",
           person."updatedAt",
-          person.id AS "profileId",
+          person."personGroupId" AS "profileId",
+          ${personType()} AS type,
           0 AS "profileRank"
         FROM person
         WHERE person."ownerId" = ${input.userId}
-          AND person."identityId" IS NOT NULL
+          AND ${personIdentityId()} IS NOT NULL
           AND EXISTS (
-            SELECT 1 FROM accessible_faces WHERE accessible_faces."identityId" = person."identityId"
+            SELECT 1 FROM accessible_faces WHERE accessible_faces."identityId" = ${personIdentityId()}
+          )
+          AND (${typeFilter} = '' OR ${personType()} = ${typeFilter})
+          AND (
+            NOT ${personIsPet()}
+            OR ${personIdentityId()} IN (SELECT "identityId" FROM embedded_pet_identities)
+            OR ${humanEmbeddedIdentity(personIdentityId())}
           )
         UNION ALL
         SELECT
           shared_space_person."identityId",
           COALESCE(NULLIF(shared_space_person_alias.alias, ''), shared_space_person.name, '') AS name,
           shared_space_person."isHidden",
-          NULL::boolean AS "isFavorite",
+          ${identityFavorite(input.userId, sql.ref<string | null>('shared_space_person.identityId'))} AS "isFavorite",
           shared_space_person."updatedAt",
           shared_space_person.id AS "profileId",
+          shared_space_person.type,
           CASE WHEN NULLIF(shared_space_person_alias.alias, '') IS NULL THEN 2 ELSE 1 END AS "profileRank"
         FROM shared_space_person
         INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_person."spaceId"
@@ -1817,12 +2000,26 @@ export class FaceIdentityRepository {
           AND EXISTS (
             SELECT 1 FROM accessible_faces WHERE accessible_faces."identityId" = shared_space_person."identityId"
           )
+          AND (${typeFilter} = '' OR shared_space_person.type = ${typeFilter})
+          AND (
+            shared_space_person.type <> 'pet'
+            OR shared_space_person."identityId" IN (SELECT "identityId" FROM embedded_pet_identities)
+            OR ${humanEmbeddedIdentity(sql.ref('shared_space_person.identityId'))}
+          )
       ),
       eligible_profiles AS (
         SELECT *
         FROM accessible_profiles
         WHERE (${input.withHidden}::boolean OR "isHidden" = false)
-          AND (${searchName} = '' OR name ILIKE ${`%${searchName}%`})
+          AND (${searchName} = '' OR ${unaccentedNameMatches(sql.ref('name'), `%${searchName}%`)})
+      ),
+      -- Pets are exempt from the minimumFaceCount gate below: pet clustering already applied its
+      -- own petRecognition.minFaces, and re-applying a human-tuned threshold hides exactly the
+      -- single-photo pets that setting exists to surface.
+      identity_types AS (
+        SELECT "identityId", bool_or(type = 'pet') AS "isPet"
+        FROM eligible_profiles
+        GROUP BY "identityId"
       ),
       identity_counts AS (
         SELECT
@@ -1858,29 +2055,15 @@ export class FaceIdentityRepository {
         SELECT
           identity_counts."identityId",
           identity_counts."visibleAssetCount",
-          ROW_NUMBER() OVER (
-            ORDER BY
-              COALESCE(identity_favorites."isFavorite", false) DESC,
-              NULLIF(BTRIM(best_profiles.name), '') IS NULL,
-              lower(NULLIF(BTRIM(best_profiles.name), '')) ASC NULLS LAST,
-              CASE
-                WHEN NULLIF(BTRIM(best_profiles.name), '') IS NULL THEN identity_counts."visibleAssetCount"
-              END DESC NULLS LAST,
-              identity_counts."identityId"
-          ) AS ord
+          ROW_NUMBER() OVER (ORDER BY ${pageOrder}) AS ord
         FROM identity_counts
         INNER JOIN best_profiles ON best_profiles."identityId" = identity_counts."identityId"
         INNER JOIN identity_favorites ON identity_favorites."identityId" = identity_counts."identityId"
+        INNER JOIN identity_types ON identity_types."identityId" = identity_counts."identityId"
         WHERE NULLIF(BTRIM(best_profiles.name), '') IS NOT NULL
+          OR (${typeFilter} = 'pet' AND identity_types."isPet")
           OR identity_counts."visibleAssetCount" >= ${input.minimumFaceCount}
-        ORDER BY
-          COALESCE(identity_favorites."isFavorite", false) DESC,
-          NULLIF(BTRIM(best_profiles.name), '') IS NULL,
-          lower(NULLIF(BTRIM(best_profiles.name), '')) ASC NULLS LAST,
-          CASE
-            WHEN NULLIF(BTRIM(best_profiles.name), '') IS NULL THEN identity_counts."visibleAssetCount"
-          END DESC NULLS LAST,
-          identity_counts."identityId"
+        ORDER BY ${pageOrder}
         LIMIT ${input.limit}
         OFFSET ${input.offset}
       )${totalsCtes}
@@ -1889,6 +2072,162 @@ export class FaceIdentityRepository {
         page_rows."visibleAssetCount"${totalsColumns}
       ${totalsFrom}
       ORDER BY page_rows.ord
+    `.execute(this.db);
+
+    return result.rows;
+  }
+
+  /**
+  The people search page for a term {@link isNameFirstSearchTerm} accepts, name first (#1234). Same rows and order
+  as {@link queryAccessiblePeoplePage} with that term; see specs/2026-12-01-people-name-search-performance-design.md.
+
+  The general query materialises every accessible face of the library (`accessible_faces`) before the name filter
+  applies, so a search costs as much as listing everyone. Here the two profile branches keep their expressions but
+  filter by hidden state and name first; each candidate identity is then checked with one EXISTS over the same face
+  conditions, which stops at its first accessible face; and the visible assets are counted only for the page.
+
+  What the general query computes and this one drops, because a name-first term makes it constant: the face-count
+  gate (every best name is non-blank), the count term of the order (it applies to unnamed identities only), and the
+  type filter (the search sends none).
+  */
+  private async queryAccessiblePeopleByName(input: {
+    userId: string;
+    withHidden: boolean;
+    limit: number;
+    offset: number;
+    searchName: string;
+    hasTimelineSpaces?: boolean;
+  }): Promise<AccessiblePeopleIdentityPageRow[]> {
+    const hasTimelineSpaces = input.hasTimelineSpaces ?? (await this.hasTimelineSpaces(input.userId));
+    const namePattern = `%${input.searchName}%`;
+    // The conditions of `accessible_faces` in queryAccessiblePeoplePage, for one identity.
+    const accessibleFacesOf = (identityId: RawBuilder<unknown>) => sql`
+        FROM face_identity_face
+        INNER JOIN asset_face ON asset_face.id = face_identity_face."assetFaceId"
+        INNER JOIN asset ON asset.id = asset_face."assetId"
+        WHERE face_identity_face."identityId" = ${identityId}
+          AND asset_face."deletedAt" IS NULL
+          AND asset_face."isVisible" = true
+          AND asset."deletedAt" IS NULL
+          AND asset."isOffline" = false
+          AND asset.visibility = ${AssetVisibility.Timeline}
+          AND (
+            ${accessibleTimelineAssetPredicate({ userId: input.userId, hasTimelineSpaces })}
+          )`;
+
+    // `ordered_identities` sorts before the EXISTS test and OFFSET 0 keeps the planner from pushing that test below
+    // the sort, so the LIMIT stops the EXISTS probes once the page is full instead of probing every candidate.
+    const result = await sql<AccessiblePeopleIdentityPageRow>`
+      WITH timeline_spaces AS (
+        SELECT "spaceId"
+        FROM shared_space_member
+        WHERE "userId" = ${input.userId}
+          AND "showInTimeline" = true
+      ),
+      embedded_pet_identities AS (
+        SELECT DISTINCT face_identity_face."identityId"
+        FROM face_identity_face
+        INNER JOIN pet_search ON pet_search."faceId" = face_identity_face."assetFaceId"
+      ),
+      candidate_profiles AS (
+        SELECT
+          ${personIdentityId()} AS "identityId",
+          person.name,
+          person."isFavorite",
+          person."updatedAt",
+          person."personGroupId" AS "profileId",
+          0 AS "profileRank"
+        FROM person
+        WHERE person."ownerId" = ${input.userId}
+          AND ${personIdentityId()} IS NOT NULL
+          AND (${input.withHidden}::boolean OR person."isHidden" = false)
+          AND ${unaccentedNameMatches(sql.ref('person.name'), namePattern)}
+          AND (
+            NOT ${personIsPet()}
+            OR ${personIdentityId()} IN (SELECT "identityId" FROM embedded_pet_identities)
+            OR ${humanEmbeddedIdentity(personIdentityId())}
+          )
+        UNION ALL
+        SELECT
+          shared_space_person."identityId",
+          COALESCE(NULLIF(shared_space_person_alias.alias, ''), shared_space_person.name, '') AS name,
+          ${identityFavorite(input.userId, sql.ref<string | null>('shared_space_person.identityId'))} AS "isFavorite",
+          shared_space_person."updatedAt",
+          shared_space_person.id AS "profileId",
+          CASE WHEN NULLIF(shared_space_person_alias.alias, '') IS NULL THEN 2 ELSE 1 END AS "profileRank"
+        FROM shared_space_person
+        INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_person."spaceId"
+        LEFT JOIN shared_space_person_alias
+          ON shared_space_person_alias."personId" = shared_space_person.id
+          AND shared_space_person_alias."userId" = ${input.userId}
+        WHERE shared_space_person."identityId" IS NOT NULL
+          AND (${input.withHidden}::boolean OR shared_space_person."isHidden" = false)
+          AND ${unaccentedNameMatches(
+            sql`COALESCE(NULLIF(shared_space_person_alias.alias, ''), shared_space_person.name, '')`,
+            namePattern,
+          )}
+          AND EXISTS (
+            SELECT 1
+            FROM shared_space_person_face
+            INNER JOIN asset_face AS profile_face
+              ON profile_face.id = shared_space_person_face."assetFaceId"
+            WHERE shared_space_person_face."personId" = shared_space_person.id
+              AND profile_face."deletedAt" IS NULL
+              AND profile_face."isVisible" = true
+          )
+          AND (
+            shared_space_person.type <> 'pet'
+            OR shared_space_person."identityId" IN (SELECT "identityId" FROM embedded_pet_identities)
+            OR ${humanEmbeddedIdentity(sql.ref('shared_space_person.identityId'))}
+          )
+      ),
+      best_profiles AS (
+        SELECT DISTINCT ON ("identityId")
+          "identityId",
+          name
+        FROM candidate_profiles
+        ORDER BY
+          "identityId",
+          NULLIF(BTRIM(name), '') IS NULL,
+          "profileRank",
+          lower(NULLIF(BTRIM(name), '')),
+          "updatedAt" DESC,
+          "profileId"
+      ),
+      identity_favorites AS (
+        SELECT
+          "identityId",
+          bool_or(COALESCE("isFavorite", false)) AS "isFavorite"
+        FROM candidate_profiles
+        GROUP BY "identityId"
+      ),
+      ordered_identities AS (
+        SELECT
+          best_profiles."identityId",
+          COALESCE(identity_favorites."isFavorite", false) AS "isFavorite",
+          lower(NULLIF(BTRIM(best_profiles.name), '')) AS "sortName"
+        FROM best_profiles
+        INNER JOIN identity_favorites ON identity_favorites."identityId" = best_profiles."identityId"
+        ORDER BY "isFavorite" DESC, "sortName" ASC NULLS LAST, "identityId"
+        OFFSET 0
+      ),
+      page_rows AS (
+        SELECT ordered_identities.*
+        FROM ordered_identities
+        WHERE EXISTS (
+          SELECT 1 ${accessibleFacesOf(sql.ref('ordered_identities.identityId'))}
+        )
+        ORDER BY "isFavorite" DESC, "sortName" ASC NULLS LAST, "identityId"
+        LIMIT ${input.limit}
+        OFFSET ${input.offset}
+      )
+      SELECT
+        page_rows."identityId",
+        (
+          SELECT COUNT(DISTINCT asset_face."assetId") ${accessibleFacesOf(sql.ref('page_rows.identityId'))}
+        ) AS "visibleAssetCount"
+      FROM page_rows
+      ORDER BY page_rows."isFavorite" DESC, page_rows."sortName" ASC NULLS LAST, page_rows."identityId"
     `.execute(this.db);
 
     return result.rows;
@@ -1904,21 +2243,21 @@ export class FaceIdentityRepository {
     identityIds: string[];
     withHidden: boolean;
     /**
-     * Per-identity `COUNT(DISTINCT assetId)` the caller has already computed, keyed by identity id.
-     *
-     * `getAccessiblePeopleIdentityPage` produces exactly this number (its `visibleAssetCount`) for
-     * every identity it returns, so the two callers that page first — {@link getAccessiblePeople}
-     * and {@link searchAccessiblePeople} — can hand it over instead of making this query rebuild
-     * the `accessible_faces` CTE to recompute the identical value. On a large library that
-     * recomputation dominated `GET /api/people`.
-     *
-     * Supplying it must not change the result. Two invariants make that hold, and both are pinned
-     * by tests: the counts are the same aggregate over the same CTE definition, and an identity
-     * only reaches this method because the page query already established it is accessible — which
-     * is what the dropped `EXISTS (accessible_faces)` guard was re-checking. Identities absent from
-     * the map (or counted zero, which the page query never emits) are dropped, matching the
-     * uncounted path where they fall out of `ranked_profiles`.
-     */
+    Per-identity `COUNT(DISTINCT assetId)` the caller has already computed, keyed by identity id.
+    
+    `getAccessiblePeopleIdentityPage` produces exactly this number (its `visibleAssetCount`) for
+    every identity it returns, so the two callers that page first — {@link getAccessiblePeople}
+    and {@link searchAccessiblePeople} — can hand it over instead of making this query rebuild
+    the `accessible_faces` CTE to recompute the identical value. On a large library that
+    recomputation dominated `GET /api/people`.
+    
+    Supplying it must not change the result. Two invariants make that hold, and both are pinned
+    by tests: the counts are the same aggregate over the same CTE definition, and an identity
+    only reaches this method because the page query already established it is accessible — which
+    is what the dropped `EXISTS (accessible_faces)` guard was re-checking. Identities absent from
+    the map (or counted zero, which the page query never emits) are dropped, matching the
+    uncounted path where they fall out of `ranked_profiles`.
+    */
     assetCounts?: ReadonlyMap<string, number>;
     /** Resolved by the caller when it runs several of these queries, to avoid repeating the lookup. */
     hasTimelineSpaces?: boolean;
@@ -1938,9 +2277,8 @@ export class FaceIdentityRepository {
 
     // Only the uncounted path emits an accessibility predicate, so skip the lookup entirely on the
     // hot path rather than paying a round-trip for a value that is never interpolated.
-    const hasTimelineSpaces = countedIdentities
-      ? false
-      : (input.hasTimelineSpaces ?? (await this.hasTimelineSpaces(input.userId)));
+    const hasTimelineSpaces =
+      !countedIdentities && (input.hasTimelineSpaces ?? (await this.hasTimelineSpaces(input.userId)));
 
     // With counts supplied, carry them alongside the ids through a parallel unnest so the whole
     // accessible_faces/asset_counts pair can be dropped from the query.
@@ -2008,9 +2346,9 @@ export class FaceIdentityRepository {
       profiles AS (
         SELECT
           'user-person'::text AS "profileType",
-          person.id AS "profileId",
+          person."personGroupId" AS "profileId",
           NULL::uuid AS "spaceId",
-          person."identityId",
+          ${personIdentityId()} AS "identityId",
           person.name,
           person."birthDate",
           CASE WHEN person."birthDate" IS NOT NULL THEN 'manual' ELSE 'none' END AS "birthDateSource",
@@ -2020,11 +2358,12 @@ export class FaceIdentityRepository {
           person."isFavorite",
           person.color,
           person."updatedAt",
-          person.type,
-          person.species,
+          ${personType()} AS type,
+          ${personSpecies()} AS species,
           0 AS "profileRank"
         FROM person
-        INNER JOIN requested_identities ON requested_identities."identityId" = person."identityId"
+        INNER JOIN person_identity ON person_identity."personGroupId" = person."personGroupId"
+        INNER JOIN requested_identities ON requested_identities."identityId" = person_identity."identityId"
         WHERE person."ownerId" = ${input.userId}
           AND (${input.withHidden}::boolean OR person."isHidden" = false)
         UNION ALL
@@ -2039,7 +2378,7 @@ export class FaceIdentityRepository {
           shared_space_person."birthDateSourceUpdatedAt",
           ''::text AS "thumbnailPath",
           shared_space_person."isHidden",
-          NULL::boolean AS "isFavorite",
+          ${identityFavorite(input.userId, sql.ref<string | null>('shared_space_person.identityId'))} AS "isFavorite",
           NULL::text AS color,
           shared_space_person."updatedAt",
           shared_space_person.type,
@@ -2154,41 +2493,86 @@ export class FaceIdentityRepository {
       numberOfAssets: Number(row.numberOfAssets ?? 0),
       type: row.type ?? 'person',
       species: row.species,
+      // Gallery: person sharing is dormant (specs/2026-10-01-upstream-person-sharing-dormant-design.md).
+      otherPeople: [],
+      sharedBy: [],
+      sharedWith: [],
     };
   }
 
+  /**
+  The rule every writer and merge follows, so that a merge and another save on the same people wait for each
+  other instead of crossing (#1691):
+
+  - A merge locks its identity rows first, in id order, before it writes anything (`lockIdentitiesForMerge`).
+  - A writer holds FOR KEY SHARE on the identity it was given until it commits. It is taken here, and the
+    foreign key of any row that points at an identity takes the same lock. So an identity
+    is never deleted under a link that is being written, and a writer that waited for a merge gets the
+    surviving identity from the re-read below.
+  - A profile's link is only created while it is still empty. It is never overwritten here.
+
+  Pass a transaction and write in it: the lock ends with the transaction. Ask for the identity before
+  touching faces or profiles, as a merge does.
+  */
   @GenerateSql({ params: [DummyValue.UUID] })
   async ensurePersonIdentity(personId: string, db: Kysely<DB> | Transaction<DB> = this.db): Promise<FaceIdentity> {
     const ensure = async (runner: Kysely<DB> | Transaction<DB>) => {
-      const person = await runner
-        .selectFrom('person')
-        .select(['id', 'identityId', 'type', 'faceAssetId'])
-        .where('id', '=', personId)
-        .executeTakeFirstOrThrow();
-
-      if (person.identityId) {
-        return runner
-          .selectFrom('face_identity')
-          .selectAll()
-          .where('id', '=', person.identityId)
+      // Each further round means a merge or another ensure committed on this person since the last one.
+      for (let attempt = 0; attempt < ENSURE_IDENTITY_ATTEMPTS; attempt++) {
+        const person = await runner
+          .selectFrom('person')
+          .select([
+            'personGroupId',
+            'ownerId',
+            personIdentityId().as('identityId'),
+            personType().as('type'),
+            'faceAssetId',
+          ])
+          .where('personGroupId', '=', personId)
           .executeTakeFirstOrThrow();
+
+        if (person.identityId) {
+          // Not by person.identityId: a merge committed since that read re-pointed the person and deleted the identity (#1550).
+          const identity = await runner
+            .selectFrom('person_identity')
+            .innerJoin('face_identity', 'face_identity.id', 'person_identity.identityId')
+            .selectAll('face_identity')
+            .where('person_identity.personGroupId', '=', person.personGroupId)
+            .forKeyShare('face_identity')
+            .executeTakeFirst();
+          if (identity) {
+            return identity;
+          }
+          // the lock waited for a merge that deleted the identity: read the person's new link
+          continue;
+        }
+
+        const identity = await runner
+          .insertInto('face_identity')
+          .values({
+            type: person.type,
+            representativeFaceId: person.faceAssetId,
+          } satisfies Insertable<FaceIdentityTable>)
+          .returningAll()
+          .executeTakeFirstOrThrow();
+
+        // Only into an empty link. This waits for a merge or another ensure that is linking the person right now,
+        // and then leaves that link alone: overwriting it undid the merge.
+        const linked = await runner
+          .insertInto('person_identity')
+          .values({ personGroupId: person.personGroupId, ownerId: person.ownerId, identityId: identity.id })
+          .onConflict((oc) => oc.column('personGroupId').doNothing())
+          .returning('personGroupId')
+          .executeTakeFirst();
+        if (linked) {
+          return identity;
+        }
+        await runner.deleteFrom('face_identity').where('id', '=', identity.id).execute();
       }
-
-      const identity = await runner
-        .insertInto('face_identity')
-        .values({
-          type: person.type,
-          representativeFaceId: person.faceAssetId,
-        } satisfies Insertable<FaceIdentityTable>)
-        .returningAll()
-        .executeTakeFirstOrThrow();
-
-      await runner.updateTable('person').set({ identityId: identity.id }).where('id', '=', person.id).execute();
-
-      return identity;
+      throw new Error(`Person ${personId} kept changing identity, try again`);
     };
 
-    return db === this.db ? this.db.transaction().execute(ensure) : ensure(db);
+    return db.isTransaction ? ensure(db) : db.transaction().execute(ensure);
   }
 
   async getMergePropagationProfiles(
@@ -2199,33 +2583,36 @@ export class FaceIdentityRepository {
     const profiles: MergePropagationProfile[] = [];
 
     if (personIds.length > 0 || identityIds.length > 0) {
-      let query = db.selectFrom('person').select(({ selectFrom }) => [
-        'person.id',
-        'person.ownerId',
-        'person.identityId',
-        'person.type',
-        'person.name',
-        selectFrom('asset_face')
-          .select(sql<number>`count(*)::int`.as('faceCount'))
-          .whereRef('asset_face.personId', '=', 'person.id')
-          .as('faceCount'),
-      ]);
+      let query = db
+        .selectFrom('person')
+        .leftJoin('person_identity', 'person_identity.personGroupId', 'person.personGroupId')
+        .select(({ selectFrom }) => [
+          'person.personGroupId',
+          'person.ownerId',
+          'person_identity.identityId',
+          personType().as('type'),
+          'person.name',
+          selectFrom('asset_face')
+            .select(sql<number>`count(*)::int`.as('faceCount'))
+            .whereRef('asset_face.personGroupId', '=', 'person.personGroupId')
+            .as('faceCount'),
+        ]);
 
       query =
         personIds.length > 0
-          ? query.where('person.id', 'in', personIds)
-          : query.where('person.identityId', 'in', identityIds);
+          ? query.where('person.personGroupId', 'in', personIds)
+          : query.where('person_identity.identityId', 'in', identityIds);
 
       const people = await query.execute();
       profiles.push(
         ...people.map((person) => ({
           kind: 'person' as const,
-          id: person.id,
+          id: person.personGroupId,
           ownerId: person.ownerId,
           identityId: person.identityId,
           type: person.type,
           name: person.name,
-          faceCount: Number(person.faceCount ?? 0),
+          faceCount: person.faceCount ?? 0,
         })),
       );
     }
@@ -2252,7 +2639,7 @@ export class FaceIdentityRepository {
           identityId: person.identityId,
           type: person.type,
           name: person.name,
-          faceCount: Number(person.faceCount ?? 0),
+          faceCount: person.faceCount ?? 0,
         })),
       );
     }
@@ -2287,45 +2674,107 @@ export class FaceIdentityRepository {
     }
   }
 
+  /**
+  The space person's identity, minting one if it has none.
+  
+  `adoptIdentityId`: when the space person has no identity yet, take this existing one instead of
+  minting a new one. The caller passes it when the space person is the same human as an existing
+  owner person (§6.3.1), so the owner layer reuses that person rather than gaining a duplicate.
+  Skipped when another space person in the same space already holds the identity, because
+  `(spaceId, identityId)` is unique; the person then gets a fresh identity as before.
+  */
   @GenerateSql({ params: [DummyValue.UUID] })
   async ensureSpacePersonIdentity(
     spacePersonId: string,
     db: Kysely<DB> | Transaction<DB> = this.db,
+    { adoptIdentityId }: { adoptIdentityId?: string | null } = {},
   ): Promise<FaceIdentity> {
+    // The locking and write rule is on ensurePersonIdentity.
     const ensure = async (runner: Kysely<DB> | Transaction<DB>) => {
-      const person = await runner
-        .selectFrom('shared_space_person')
-        .select(['id', 'identityId', 'type', 'representativeFaceId'])
-        .where('id', '=', spacePersonId)
-        .executeTakeFirstOrThrow();
-
-      if (person.identityId) {
-        return runner
-          .selectFrom('face_identity')
-          .selectAll()
-          .where('id', '=', person.identityId)
+      for (let attempt = 0; attempt < ENSURE_IDENTITY_ATTEMPTS; attempt++) {
+        const person = await runner
+          .selectFrom('shared_space_person')
+          .select(['id', 'spaceId', 'identityId', 'type', 'representativeFaceId'])
+          .where('id', '=', spacePersonId)
           .executeTakeFirstOrThrow();
+
+        if (person.identityId) {
+          // Not by person.identityId: a merge committed since that read re-pointed the person and deleted the identity.
+          const identity = await runner
+            .selectFrom('shared_space_person')
+            .innerJoin('face_identity', 'face_identity.id', 'shared_space_person.identityId')
+            .selectAll('face_identity')
+            .where('shared_space_person.id', '=', person.id)
+            .forKeyShare('face_identity')
+            .executeTakeFirst();
+          if (identity) {
+            return identity;
+          }
+          continue;
+        }
+
+        // A guarded update that finds the link taken still leaves its row lock on the Space person. Holding that
+        // while waiting for an identity is the reverse of a merge's order, so a round that loses is rolled back.
+        await sql`SAVEPOINT ensure_space_person_identity`.execute(runner);
+
+        // The caller read adoptIdentityId earlier. Locked first, so a merge either waits for this link and takes
+        // the person along, or has already deleted the identity and nothing is adopted.
+        const adoptable = adoptIdentityId
+          ? await runner
+              .selectFrom('face_identity')
+              .selectAll()
+              .where('id', '=', adoptIdentityId)
+              .forKeyShare()
+              .executeTakeFirst()
+          : undefined;
+        if (adoptable) {
+          const adopted = await runner
+            .updateTable('shared_space_person')
+            .set({ identityId: adoptable.id })
+            .where('id', '=', person.id)
+            .where('identityId', 'is', null)
+            .where((eb) =>
+              eb.not(
+                eb.exists(
+                  eb
+                    .selectFrom('shared_space_person as holder')
+                    .select('holder.id')
+                    .where('holder.spaceId', '=', person.spaceId)
+                    .where('holder.identityId', '=', adoptable.id),
+                ),
+              ),
+            )
+            .executeTakeFirst();
+          if (Number(adopted.numUpdatedRows) > 0) {
+            return adoptable;
+          }
+        }
+
+        const identity = await runner
+          .insertInto('face_identity')
+          .values({
+            type: person.type,
+            representativeFaceId: person.representativeFaceId,
+          } satisfies Insertable<FaceIdentityTable>)
+          .returningAll()
+          .executeTakeFirstOrThrow();
+
+        // Only while the link is still empty: this waits for a merge that is linking the person right now.
+        const linked = await runner
+          .updateTable('shared_space_person')
+          .set({ identityId: identity.id })
+          .where('id', '=', person.id)
+          .where('identityId', 'is', null)
+          .executeTakeFirst();
+        if (Number(linked.numUpdatedRows) > 0) {
+          return identity;
+        }
+        await sql`ROLLBACK TO SAVEPOINT ensure_space_person_identity`.execute(runner);
       }
-
-      const identity = await runner
-        .insertInto('face_identity')
-        .values({
-          type: person.type,
-          representativeFaceId: person.representativeFaceId,
-        } satisfies Insertable<FaceIdentityTable>)
-        .returningAll()
-        .executeTakeFirstOrThrow();
-
-      await runner
-        .updateTable('shared_space_person')
-        .set({ identityId: identity.id })
-        .where('id', '=', person.id)
-        .execute();
-
-      return identity;
+      throw new Error(`Space person ${spacePersonId} kept changing identity, try again`);
     };
 
-    return db === this.db ? this.db.transaction().execute(ensure) : ensure(db);
+    return db.isTransaction ? ensure(db) : db.transaction().execute(ensure);
   }
 
   @GenerateSql({
@@ -2335,11 +2784,30 @@ export class FaceIdentityRepository {
     return this.replaceFaceIdentity(input);
   }
 
+  // Spec §6.2 (Slice 4): does this face already carry an identity? `createSpacePerson` needs this
+  // BEFORE deciding whether a plain `createPerson` is safe, or whether it must route through
+  // `createOrGetPersonForIdentity` instead — a face left over from an earlier attach/detach cycle
+  // (or ML backfill) may already resolve to an identity that a space person here already holds,
+  // and a plain insert would violate `shared_space_person_spaceId_identityId_key` (F-33).
+  // `assetFaceId` is `face_identity_face`'s primary key, so at most one row can match.
+  @GenerateSql({ params: [DummyValue.UUID] })
+  async getIdentityIdForFace(
+    assetFaceId: string,
+    db: Kysely<DB> | Transaction<DB> = this.db,
+  ): Promise<string | undefined> {
+    const row = await db
+      .selectFrom('face_identity_face')
+      .select('identityId')
+      .where('assetFaceId', '=', assetFaceId)
+      .executeTakeFirst();
+    return row?.identityId;
+  }
+
   // The positive verdict read, scoped to a bounded set of faces. `source='manual'` is the durable record
   // that a human placed a face on a person — written by every human reassignment, keyed by identity so it
   // survives merges, and replaced (never accumulated) by the next human reassignment. Both face engines
   // exclude these faces from their queues.
-  // H6: face-verdict.service.ts calls this for every flagged face in a scan. minFaces is admin-settable, so
+  // H6: face-assignment.service.ts calls this for every flagged face in a scan. minFaces is admin-settable, so
   // a full-library scan can pass every flagged face in the instance — chunked at 1000, matching every
   // sibling bulk face path in this file (replaceFaceIdentities, demoteManualFaceLinks): one id is one bind
   // parameter, so an unchunked IN-list breaks at Postgres's 65 535-parameter ceiling.
@@ -2367,7 +2835,7 @@ export class FaceIdentityRepository {
   // IDENTITY has to match a suspicion aimed at the person itself, which is what the identity token provides;
   // the person token remains so verdicts written before the person had an identity keep matching.
   //
-  // H6: chunked at 1000 for the same reason as getManualLinkedFaceIds above — face-verdict.service.ts calls
+  // H6: chunked at 1000 for the same reason as getManualLinkedFaceIds above — face-assignment.service.ts calls
   // this for every suspected owner in a scan, and minFaces is admin-settable.
   @GenerateSql({ params: [[DummyValue.UUID]] })
   async getPersonVerdictTokens(personIds: string[]): Promise<Map<string, string[]>> {
@@ -2378,11 +2846,11 @@ export class FaceIdentityRepository {
     for (let index = 0; index < personIds.length; index += 1000) {
       const rows = await this.db
         .selectFrom('person')
-        .select(['id', 'identityId'])
-        .where('id', 'in', personIds.slice(index, index + 1000))
+        .select(['personGroupId', personIdentityId().as('identityId')])
+        .where('personGroupId', 'in', personIds.slice(index, index + 1000))
         .execute();
       for (const row of rows) {
-        map.set(row.id, targetTokens({ personId: row.id, identityId: row.identityId }));
+        map.set(row.personGroupId, targetTokens({ personGroupId: row.personGroupId, identityId: row.identityId }));
       }
     }
     return map;
@@ -2449,12 +2917,12 @@ export class FaceIdentityRepository {
   }
 
   /**
-   * Returns the asset-face ids actually written. With `requirePersonId` set, only faces still assigned to
-   * that person are written (H5): the caller's eligibility read happens outside the transaction, so a
-   * concurrent reassign would otherwise leave the face on one person while this re-points its identity to
-   * another — the torn state `reattributeFaces` and `detachFaces` both guard against at write time, and
-   * which a later FaceIdentityBackfill resolves in the wrong direction.
-   */
+  Returns the asset-face ids actually written. With `requirePersonId` set, only faces still assigned to
+  that person are written (H5): the caller's eligibility read happens outside the transaction, so a
+  concurrent reassign would otherwise leave the face on one person while this re-points its identity to
+  another — the torn state `reattributeFaces` and `detachFaces` both guard against at write time, and
+  which a later FaceIdentityBackfill resolves in the wrong direction.
+  */
   async replaceFaceIdentities(
     input: {
       assetFaceIds: string[];
@@ -2483,7 +2951,7 @@ export class FaceIdentityRepository {
           .selectFrom('asset_face')
           .select('id')
           .where('id', 'in', chunk)
-          .where('personId', '=', input.requirePersonId)
+          .where('personGroupId', '=', input.requirePersonId)
           .execute();
         chunk = stillOnPerson.map((row) => row.id);
         if (chunk.length === 0) {
@@ -2529,7 +2997,7 @@ export class FaceIdentityRepository {
             eb.val(input.source).as('source'),
             eb.val(null).as('confidence'),
           ])
-          .where('asset_face.personId', '=', input.personId)
+          .where('asset_face.personGroupId', '=', input.personId)
           .where('asset_face.deletedAt', 'is', null)
           .where('asset_face.isVisible', '=', true)
           .where('asset.deletedAt', 'is', null)
@@ -2577,23 +3045,77 @@ export class FaceIdentityRepository {
     await this.db.deleteFrom('face_identity_face').where('assetFaceId', 'in', assetFaceIds).execute();
   }
 
+  // Removes the face's link only while it still points at `identityId`. Returns whether a row went.
+  @GenerateSql({ params: [{ assetFaceId: DummyValue.UUID, identityId: DummyValue.UUID }] })
+  async unlinkFaceFromIdentity(
+    input: { assetFaceId: string; identityId: string },
+    db: Kysely<DB> | Transaction<DB> = this.db,
+  ): Promise<boolean> {
+    const result = await db
+      .deleteFrom('face_identity_face')
+      .where('assetFaceId', '=', input.assetFaceId)
+      .where('identityId', '=', input.identityId)
+      .executeTakeFirst();
+    return Number(result.numDeletedRows) > 0;
+  }
+
   @GenerateSql({ params: [SourceType.MachineLearning] })
-  async unlinkFacesBySourceType(sourceType: SourceType): Promise<void> {
+  async unlinkFacesBySourceType(sourceType: SourceType, options: { excludePetFaces?: boolean } = {}): Promise<void> {
     await this.db
       .deleteFrom('face_identity_face')
-      .where('assetFaceId', 'in', this.db.selectFrom('asset_face').select('id').where('sourceType', '=', sourceType))
+      .where(
+        'assetFaceId',
+        'in',
+        this.db
+          .selectFrom('asset_face')
+          .select('id')
+          .where('sourceType', '=', sourceType)
+          // Human resets must not unlink pet identities: pet faces share this sourceType (F1).
+          .$if(!!options.excludePetFaces, (qb) => qb.where((eb) => eb.not(petFacePredicate(eb)))),
+      )
       .execute();
   }
 
   async deleteUnreferencedIdentities(): Promise<void> {
-    await this.db
+    // Lock first, check after: a DELETE that waits for a link being written does not look again, and the cascade
+    // would then remove that link. An identity somebody is linking right now is skipped.
+    await this.db.transaction().execute(async (trx) => {
+      const unlinked = await trx
+        .selectFrom('face_identity')
+        .select('id')
+        .where(({ not, exists, selectFrom, ref }) =>
+          not(
+            exists(
+              selectFrom('face_identity_face')
+                .select(sql`1`.as('one'))
+                .whereRef('face_identity_face.identityId', '=', ref('face_identity.id')),
+            ),
+          ),
+        )
+        .forUpdate()
+        .skipLocked()
+        .execute();
+      if (unlinked.length === 0) {
+        return;
+      }
+      await this.deleteUnreferencedIn(
+        trx,
+        unlinked.map(({ id }) => id),
+      );
+    });
+  }
+
+  private async deleteUnreferencedIn(trx: Transaction<DB>, identityIds: string[]): Promise<void> {
+    await trx
       .deleteFrom('face_identity')
+      .where('id', '=', anyUuid(identityIds))
       .where(({ not, exists, selectFrom, ref }) =>
         not(
           exists(
-            selectFrom('person')
+            selectFrom('person_identity')
+              .innerJoin('person', 'person.personGroupId', 'person_identity.personGroupId')
               .select(sql`1`.as('one'))
-              .whereRef('person.identityId', '=', ref('face_identity.id')),
+              .whereRef('person_identity.identityId', '=', ref('face_identity.id')),
           ),
         ),
       )
@@ -2621,9 +3143,9 @@ export class FaceIdentityRepository {
   async backfillPersonalIdentities(input: { cursor?: string; limit: number }): Promise<BackfillResult> {
     const people = await this.db
       .selectFrom('person')
-      .select(['id', 'ownerId', 'identityId'])
-      .$if(!!input.cursor, (qb) => qb.where('id', '>', input.cursor!))
-      .orderBy('id')
+      .select(['personGroupId', 'ownerId', personIdentityId().as('identityId')])
+      .$if(!!input.cursor, (qb) => qb.where('personGroupId', '>', input.cursor!))
+      .orderBy('personGroupId')
       .limit(input.limit + 1)
       .execute();
 
@@ -2635,7 +3157,7 @@ export class FaceIdentityRepository {
         .innerJoin('asset', 'asset.id', 'asset_face.assetId')
         .leftJoin('face_identity_face', 'face_identity_face.assetFaceId', 'asset_face.id')
         .select('asset_face.id')
-        .where('asset_face.personId', '=', person.id)
+        .where('asset_face.personGroupId', '=', person.personGroupId)
         .where('asset_face.deletedAt', 'is', null)
         .where('asset_face.isVisible', '=', true)
         .where('asset.deletedAt', 'is', null)
@@ -2647,10 +3169,32 @@ export class FaceIdentityRepository {
         ...(await this.addPendingSharedSpaceFaceMatchBackfillTargetsForAssetFaces(personAssetFaceIds)),
       );
 
-      const identity = await this.ensurePersonIdentity(person.id);
-      for (const face of faces) {
-        await this.linkFace({ assetFaceId: face.id, identityId: identity.id, source: 'backfill' });
-      }
+      // one transaction, so the identity is not merged away between the read and the links
+      const identity = await this.db.transaction().execute(async (trx) => {
+        const identity = await this.ensurePersonIdentity(person.personGroupId, trx);
+        // in chunks, not one statement per face: the identity stays locked until the last link is written
+        for (let index = 0; index < faces.length; index += 1000) {
+          await trx
+            .insertInto('face_identity_face')
+            .values(
+              faces.slice(index, index + 1000).map((face) => ({
+                assetFaceId: face.id,
+                identityId: identity.id,
+                source: 'backfill' as const,
+                confidence: null,
+              })),
+            )
+            .onConflict((oc) =>
+              oc.column('assetFaceId').doUpdateSet({
+                identityId: identity.id,
+                source: preserveManualSource('backfill'),
+                confidence: null,
+              }),
+            )
+            .execute();
+        }
+        return identity;
+      });
 
       const currentPerson = { ...person, identityId: identity.id };
       affectedSpaceAssets.push(
@@ -2661,7 +3205,7 @@ export class FaceIdentityRepository {
 
     return {
       processed: page.length,
-      nextCursor: people.length > input.limit ? page.at(-1)?.id : undefined,
+      nextCursor: people.length > input.limit ? page.at(-1)?.personGroupId : undefined,
       affectedSpaceAssets: this.dedupeSharedSpaceFaceMatchBackfillTargets(affectedSpaceAssets),
     };
   }
@@ -2673,32 +3217,38 @@ export class FaceIdentityRepository {
     const affectedAssetFaceIds = new Set<string>();
 
     for (const group of groups) {
-      const targetPerson = await this.getPersonByIdentity(person.ownerId, group.identityId, person.id);
+      const targetPerson = await this.getPersonByIdentity(person.ownerId, group.identityId, person.personGroupId);
       if (!targetPerson) {
         // No person of this owner references the linked identity, so there is nowhere to move the
         // faces. Trust the person they are already on and realign the link — otherwise
         // person.identityId stays DISTINCT FROM face_identity_face.identityId, getBackfillWork()
         // reports work forever, and handleFaceIdentityBackfill re-queues in a loop.
-        const strandedAssetFaceIds = await this.getPersonalBackfillAssetFaceIdsForIdentity(person.id, group.identityId);
-        await this.realignFacesToPersonIdentity(person.id, strandedAssetFaceIds);
+        const strandedAssetFaceIds = await this.getPersonalBackfillAssetFaceIdsForIdentity(
+          person.personGroupId,
+          group.identityId,
+        );
+        await this.realignFacesToPersonIdentity(person.personGroupId, strandedAssetFaceIds);
         continue;
       }
 
-      const candidateAssetFaceIds = await this.getPersonalBackfillAssetFaceIdsForIdentity(person.id, group.identityId);
+      const candidateAssetFaceIds = await this.getPersonalBackfillAssetFaceIdsForIdentity(
+        person.personGroupId,
+        group.identityId,
+      );
       if (candidateAssetFaceIds.length === 0) {
         continue;
       }
 
       // Only move faces that actually resemble the target person — a corrupt identity link must not be
       // allowed to reassign a face onto someone it looks nothing like.
-      const assetFaceIds = await this.filterFacesResemblingPerson(targetPerson.id, candidateAssetFaceIds);
+      const assetFaceIds = await this.filterFacesResemblingPerson(targetPerson.personGroupId, candidateAssetFaceIds);
 
       // Faces we refuse to move keep their current person; realign their identity link to that person so
       // the mismatch is genuinely resolved. Otherwise person.identityId stays DISTINCT FROM the face's
       // identity, getBackfillWork() reports work forever, and handleFaceIdentityBackfill re-queues in a loop.
       const resembling = new Set(assetFaceIds);
       const blockedAssetFaceIds = candidateAssetFaceIds.filter((id) => !resembling.has(id));
-      await this.realignFacesToPersonIdentity(person.id, blockedAssetFaceIds);
+      await this.realignFacesToPersonIdentity(person.personGroupId, blockedAssetFaceIds);
 
       if (assetFaceIds.length === 0) {
         continue;
@@ -2706,8 +3256,8 @@ export class FaceIdentityRepository {
 
       await this.db
         .updateTable('asset_face')
-        .set({ personId: targetPerson.id })
-        .where('personId', '=', person.id)
+        .set({ personGroupId: targetPerson.personGroupId })
+        .where('personGroupId', '=', person.personGroupId)
         .where('id', 'in', assetFaceIds)
         .execute();
 
@@ -2726,13 +3276,13 @@ export class FaceIdentityRepository {
       return [];
     }
 
-    const assetFaceIds = await this.getPersonalBackfillAssetFaceIdsForMismatch(person.id, person.identityId);
+    const assetFaceIds = await this.getPersonalBackfillAssetFaceIdsForMismatch(person.personGroupId, person.identityId);
     if (assetFaceIds.length === 0) {
       return [];
     }
 
     const affectedSpaceAssets = await this.addPendingSharedSpaceFaceMatchBackfillTargetsForAssetFaces(assetFaceIds);
-    await this.linkPersonFaces({ personId: person.id, identityId: person.identityId, source: 'backfill' });
+    await this.linkPersonFaces({ personId: person.personGroupId, identityId: person.identityId, source: 'backfill' });
     return affectedSpaceAssets;
   }
 
@@ -2742,7 +3292,7 @@ export class FaceIdentityRepository {
       .innerJoin('asset', 'asset.id', 'asset_face.assetId')
       .innerJoin('face_identity_face', 'face_identity_face.assetFaceId', 'asset_face.id')
       .select('face_identity_face.identityId')
-      .where('asset_face.personId', '=', person.id)
+      .where('asset_face.personGroupId', '=', person.personGroupId)
       .where('asset_face.deletedAt', 'is', null)
       .where('asset_face.isVisible', '=', true)
       .where('asset.deletedAt', 'is', null)
@@ -2758,7 +3308,7 @@ export class FaceIdentityRepository {
       .innerJoin('asset', 'asset.id', 'asset_face.assetId')
       .innerJoin('face_identity_face', 'face_identity_face.assetFaceId', 'asset_face.id')
       .select('asset_face.id')
-      .where('asset_face.personId', '=', personId)
+      .where('asset_face.personGroupId', '=', personId)
       .where('face_identity_face.identityId', '=', identityId)
       .where('asset_face.deletedAt', 'is', null)
       .where('asset_face.isVisible', '=', true)
@@ -2774,6 +3324,8 @@ export class FaceIdentityRepository {
   // is why the vchord-based test harness never surfaced it). `faces` is a sub-select exposing
   // "group_key" and "embedding" columns; this returns one ("group_key", centroid) row per non-empty
   // group. A group with no embedded faces yields no row — callers treat "cannot assess" as consistent.
+  // The centroid is a `vector` on every engine. face_search.embedding is a halfvec on pgvector since immich-33836,
+  // and pgvector has no operator between the two, so a comparison with the column reads it as `::real[]::vector`.
   private faceSetCentroidsByGroup(faces: RawBuilder<unknown>): RawBuilder<unknown> {
     return sql`
       SELECT grouped."group_key" AS "group_key",
@@ -2801,7 +3353,7 @@ export class FaceIdentityRepository {
       FROM (
         SELECT asset_face.id
         FROM asset_face
-        WHERE asset_face."personId" = ${targetPersonId}
+        WHERE asset_face."personGroupId" = ${targetPersonId}
           AND asset_face."deletedAt" IS NULL
           AND asset_face."isVisible" = true
         LIMIT ${sql.lit(MERGE_IDENTITY_CENTROID_SAMPLE_SIZE)}
@@ -2819,7 +3371,7 @@ export class FaceIdentityRepository {
         AND (
           candidate_search.embedding IS NULL
           OR target_centroid.centroid IS NULL
-          OR (target_centroid.centroid <=> candidate_search.embedding) <= ${sql.lit(REPAIR_FACE_MAX_PERSON_DISTANCE)}
+          OR (target_centroid.centroid <=> candidate_search.embedding::real[]::vector) <= ${sql.lit(REPAIR_FACE_MAX_PERSON_DISTANCE)}
         )
     `.execute(this.db);
 
@@ -2833,21 +3385,23 @@ export class FaceIdentityRepository {
     if (assetFaceIds.length === 0) {
       return;
     }
-    const identity = await this.ensurePersonIdentity(personId);
-    await this.db
-      .updateTable('face_identity_face')
-      .set({
-        identityId: identity.id,
-        // Realigning WHICH human a face is linked to is this method's job; erasing the fact that a HUMAN
-        // placed it is not. `source='manual'` is the durable record that a person confirmed a face — it is
-        // what both the Face Cleanup scan and the face-suggestion scan use to exclude a face from ever being
-        // re-proposed. A blanket `source: 'backfill'` here silently downgraded that record whenever a link
-        // drifted from its person's identity (most commonly right after a people merge), re-exposing
-        // human-confirmed faces to both queues. Preserve 'manual'; realign everything else as before.
-        source: preserveManualSource('backfill'),
-      })
-      .where('assetFaceId', 'in', assetFaceIds)
-      .execute();
+    await this.db.transaction().execute(async (trx) => {
+      const identity = await this.ensurePersonIdentity(personId, trx);
+      await trx
+        .updateTable('face_identity_face')
+        .set({
+          identityId: identity.id,
+          // Realigning WHICH human a face is linked to is this method's job; erasing the fact that a HUMAN
+          // placed it is not. `source='manual'` is the durable record that a person confirmed a face — it is
+          // what both the Face Cleanup scan and the face-suggestion scan use to exclude a face from ever being
+          // re-proposed. A blanket `source: 'backfill'` here silently downgraded that record whenever a link
+          // drifted from its person's identity (most commonly right after a people merge), re-exposing
+          // human-confirmed faces to both queues. Preserve 'manual'; realign everything else as before.
+          source: preserveManualSource('backfill'),
+        })
+        .where('assetFaceId', 'in', assetFaceIds)
+        .execute();
+    });
   }
 
   private async getPersonalBackfillAssetFaceIdsForMismatch(personId: string, identityId: string): Promise<string[]> {
@@ -2856,7 +3410,7 @@ export class FaceIdentityRepository {
       .innerJoin('asset', 'asset.id', 'asset_face.assetId')
       .innerJoin('face_identity_face', 'face_identity_face.assetFaceId', 'asset_face.id')
       .select('asset_face.id')
-      .where('asset_face.personId', '=', personId)
+      .where('asset_face.personGroupId', '=', personId)
       .where('face_identity_face.identityId', '!=', identityId)
       .where('asset_face.deletedAt', 'is', null)
       .where('asset_face.isVisible', '=', true)
@@ -2869,10 +3423,11 @@ export class FaceIdentityRepository {
   private getPersonByIdentity(ownerId: string, identityId: string, excludePersonId?: string) {
     return this.db
       .selectFrom('person')
-      .select(['id'])
-      .where('ownerId', '=', ownerId)
-      .where('identityId', '=', identityId)
-      .$if(!!excludePersonId, (qb) => qb.where('id', '!=', excludePersonId!))
+      .innerJoin('person_identity', 'person_identity.personGroupId', 'person.personGroupId')
+      .select(['person.personGroupId'])
+      .where('person.ownerId', '=', ownerId)
+      .where('person_identity.identityId', '=', identityId)
+      .$if(!!excludePersonId, (qb) => qb.where('person.personGroupId', '!=', excludePersonId!))
       .executeTakeFirst();
   }
 
@@ -2920,8 +3475,14 @@ export class FaceIdentityRepository {
       if (currentIdentityId === group.identityId) {
         targetPersonId = person.id;
       } else {
+        if (currentIdentityId && (await this.carryOverRegroupedPerson(currentIdentityId, group.identityId))) {
+          // This space person now has the identity of its faces.
+          currentIdentityId = group.identityId;
+        }
         const existingPerson = await this.getSpacePersonByIdentity(person.spaceId, group.identityId, person.id);
-        if (existingPerson) {
+        if (currentIdentityId === group.identityId) {
+          targetPersonId = person.id;
+        } else if (existingPerson) {
           targetPersonId = existingPerson.id;
         } else if (currentIdentityId) {
           // Race-safe: a concurrent backfill/face-match pass may create this identity's space person
@@ -2985,23 +3546,29 @@ export class FaceIdentityRepository {
   }
 
   private getSpacePersonBackfillIdentityGroups(personId: string): Promise<SpacePersonBackfillIdentityGroup[]> {
-    return this.db
-      .selectFrom('shared_space_person_face')
-      .innerJoin('asset_face', 'asset_face.id', 'shared_space_person_face.assetFaceId')
-      .innerJoin('face_identity_face', 'face_identity_face.assetFaceId', 'asset_face.id')
-      .innerJoin('face_identity', 'face_identity.id', 'face_identity_face.identityId')
-      .select(['face_identity_face.identityId', 'face_identity.type'])
-      .select(() => [
-        sql<number>`count(*)::int`.as('faceCount'),
-        sql<string>`min(asset_face.id::text)::uuid`.as('representativeFaceId'),
-      ])
-      .where('shared_space_person_face.personId', '=', personId)
-      .where('asset_face.deletedAt', 'is', null)
-      .where('asset_face.isVisible', '=', true)
-      .groupBy(['face_identity_face.identityId', 'face_identity.type'])
-      .orderBy(sql`count(*)`, 'desc')
-      .$castTo<SpacePersonBackfillIdentityGroup>()
-      .execute();
+    return (
+      this.db
+        .selectFrom('shared_space_person_face')
+        .innerJoin('asset_face', 'asset_face.id', 'shared_space_person_face.assetFaceId')
+        .innerJoin('face_identity_face', 'face_identity_face.assetFaceId', 'asset_face.id')
+        .innerJoin('asset', 'asset.id', 'asset_face.assetId')
+        .innerJoin('face_identity', 'face_identity.id', 'face_identity_face.identityId')
+        .select(['face_identity_face.identityId', 'face_identity.type'])
+        .select(() => [
+          sql<number>`count(*)::int`.as('faceCount'),
+          sql<string>`min(asset_face.id::text)::uuid`.as('representativeFaceId'),
+        ])
+        .where('shared_space_person_face.personId', '=', personId)
+        .where('asset_face.deletedAt', 'is', null)
+        .where('asset_face.isVisible', '=', true)
+        // #1317: a trashed or Locked photo is not in the space, so it must not rebuild a space person the repair undid.
+        .where('asset.deletedAt', 'is', null)
+        .where('asset.visibility', 'in', peopleAssetVisibilities)
+        .groupBy(['face_identity_face.identityId', 'face_identity.type'])
+        .orderBy(sql`count(*)`, 'desc')
+        .$castTo<SpacePersonBackfillIdentityGroup>()
+        .execute()
+    );
   }
 
   private async getSpacePersonBackfillAssetFaceIdsForIdentity(personId: string, identityId: string): Promise<string[]> {
@@ -3009,11 +3576,14 @@ export class FaceIdentityRepository {
       .selectFrom('shared_space_person_face')
       .innerJoin('asset_face', 'asset_face.id', 'shared_space_person_face.assetFaceId')
       .innerJoin('face_identity_face', 'face_identity_face.assetFaceId', 'asset_face.id')
+      .innerJoin('asset', 'asset.id', 'asset_face.assetId')
       .select('asset_face.id')
       .where('shared_space_person_face.personId', '=', personId)
       .where('face_identity_face.identityId', '=', identityId)
       .where('asset_face.deletedAt', 'is', null)
       .where('asset_face.isVisible', '=', true)
+      .where('asset.deletedAt', 'is', null)
+      .where('asset.visibility', 'in', peopleAssetVisibilities)
       .execute();
 
     return rows.map((row) => row.id);
@@ -3157,6 +3727,8 @@ export class FaceIdentityRepository {
             ]),
           )
           .execute();
+
+        await repairSpacePersonCovers(trx, personIds);
       }),
     );
   }
@@ -3196,6 +3768,60 @@ export class FaceIdentityRepository {
     );
   }
 
+  /**
+  The first statements of every merge, before any write (the rule is on ensurePersonIdentity). In id order, so
+  two merges of the same identities queue instead of deadlocking. FOR UPDATE on the identities that go away:
+  it waits for every link being written to them and stops new ones, so "unreferenced" is still true at the
+  delete. FOR NO KEY UPDATE on the target, which stays: links to it need not wait. Returns the ids that
+  still exist; a merge that committed while this waited may have deleted some.
+  */
+  async lockIdentitiesForMerge(
+    input: { targetIdentityId?: string; sourceIdentityIds: string[] },
+    db: Kysely<DB> | Transaction<DB>,
+  ): Promise<string[]> {
+    const ids = input.targetIdentityId ? [input.targetIdentityId, ...input.sourceIdentityIds] : input.sourceIdentityIds;
+    const locked: string[] = [];
+    for (const id of [...new Set(ids)].toSorted()) {
+      const row = await db
+        .selectFrom('face_identity')
+        .select('id')
+        .where('id', '=', id)
+        .$call((qb) => (id === input.targetIdentityId ? qb.forNoKeyUpdate() : qb.forUpdate()))
+        .executeTakeFirst();
+      if (row) {
+        locked.push(row.id);
+      }
+    }
+    return locked;
+  }
+
+  /**
+  A merge by hand locks the profiles it was given while it plans. Every other writer locks an identity first
+  and its profile after, so the identities those profiles point at are locked here, before the profiles.
+  */
+  async lockProfileIdentitiesForMerge(
+    input: { personIds?: string[]; spacePersonIds?: string[] },
+    db: Kysely<DB> | Transaction<DB>,
+  ): Promise<void> {
+    const people = input.personIds?.length
+      ? await db
+          .selectFrom('person_identity')
+          .select('identityId')
+          .where('personGroupId', 'in', input.personIds)
+          .execute()
+      : [];
+    const spacePeople = input.spacePersonIds?.length
+      ? await db
+          .selectFrom('shared_space_person')
+          .select('identityId')
+          .where('id', 'in', input.spacePersonIds)
+          .where('identityId', 'is not', null)
+          .execute()
+      : [];
+    const sourceIdentityIds = [...people, ...spacePeople].map(({ identityId }) => identityId as string);
+    await this.lockIdentitiesForMerge({ sourceIdentityIds }, db);
+  }
+
   async mergeIdentities(input: {
     targetIdentityId: string;
     sourceIdentityIds: string[];
@@ -3207,6 +3833,7 @@ export class FaceIdentityRepository {
     }
 
     return this.db.transaction().execute(async (trx) => {
+      await this.lockIdentitiesForMerge({ targetIdentityId: input.targetIdentityId, sourceIdentityIds }, trx);
       const identities = await trx
         .selectFrom('face_identity')
         .select(['id', 'type'])
@@ -3258,17 +3885,18 @@ export class FaceIdentityRepository {
         .where('identityId', 'in', mergeableSourceIdentityIds)
         .execute();
 
+      await clearOrphanPersonIdentities(trx, [...mergeableSourceIdentityIds, input.targetIdentityId]);
       await trx
-        .updateTable('person')
+        .updateTable('person_identity')
         .set({ identityId: input.targetIdentityId })
         .where('identityId', 'in', mergeableSourceIdentityIds)
         .where(({ not, exists, selectFrom, ref }) =>
           not(
             exists(
-              selectFrom('person as target_person')
+              selectFrom('person_identity as target_identity')
                 .select(sql`1`.as('one'))
-                .where('target_person.identityId', '=', input.targetIdentityId)
-                .whereRef('target_person.ownerId', '=', ref('person.ownerId')),
+                .where('target_identity.identityId', '=', input.targetIdentityId)
+                .whereRef('target_identity.ownerId', '=', ref('person_identity.ownerId')),
             ),
           ),
         )
@@ -3293,15 +3921,18 @@ export class FaceIdentityRepository {
       // D1: move any verdict rows off the merged-away identities onto the survivor before those
       // identities are deleted (identityId FK is SET NULL, but we re-key so identity-first reads keep working).
       await rekeyVerdictIdentity(trx, mergeableSourceIdentityIds, input.targetIdentityId);
+      await moveIdentityFavorites(trx, mergeableSourceIdentityIds, input.targetIdentityId);
 
       const deletable = await trx
         .selectFrom('face_identity')
-        .leftJoin('person', 'person.identityId', 'face_identity.id')
+        // clearOrphanPersonIdentities above leaves only live people's links to these identities
+        .leftJoin('person_identity', 'person_identity.identityId', 'face_identity.id')
+        .leftJoin('person', 'person.personGroupId', 'person_identity.personGroupId')
         .leftJoin('shared_space_person', 'shared_space_person.identityId', 'face_identity.id')
         .leftJoin('face_identity_face', 'face_identity_face.identityId', 'face_identity.id')
         .select('face_identity.id')
         .where('face_identity.id', 'in', mergeableSourceIdentityIds)
-        .where('person.id', 'is', null)
+        .where('person.personGroupId', 'is', null)
         .where('shared_space_person.id', 'is', null)
         .where('face_identity_face.assetFaceId', 'is', null)
         .execute();
@@ -3316,6 +3947,37 @@ export class FaceIdentityRepository {
         spaceProfileConflictCount,
       };
     });
+  }
+
+  /**
+  Gives the space people of a person who no longer exists the identity recognition put their faces on, when that is
+  certainly the same person ({@link isRegroupedPerson}). The space people stay the rows they are, so whatever editors
+  gave them stays too. Returns whether it did.
+  */
+  @GenerateSql({ params: [DummyValue.UUID, DummyValue.UUID] })
+  async carryOverRegroupedPerson(fromIdentityId: string, toIdentityId: string): Promise<boolean> {
+    const carriedOver = await retryOnDeadlock(() =>
+      this.db.transaction().execute(async (trx) => {
+        if (!(await isRegroupedPerson(trx, fromIdentityId, toIdentityId))) {
+          return [];
+        }
+        // The merge engine's lock (IdentityMergePropagationService.lockMergePropagation): a merge by hand decides first.
+        await sql`select pg_advisory_xact_lock(hashtext('identity-merge-propagation'))`.execute(trx);
+        // Like every merge, before any write (the rule is on ensurePersonIdentity).
+        await this.lockIdentitiesForMerge({ targetIdentityId: toIdentityId, sourceIdentityIds: [fromIdentityId] }, trx);
+        if (!(await isRegroupedPerson(trx, fromIdentityId, toIdentityId))) {
+          return [];
+        }
+        await foldIntoRegroupedPeople(trx, fromIdentityId, toIdentityId);
+        await this.mergeIdentitiesAfterProfileResolution(
+          { targetIdentityId: toIdentityId, sourceIdentityIds: [fromIdentityId], source: 'shared-space-evidence' },
+          trx,
+        );
+        return trx.selectFrom('shared_space_person').select('id').where('identityId', '=', toIdentityId).execute();
+      }),
+    );
+    await this.recountSpacePersons(carriedOver.map(({ id }) => id));
+    return carriedOver.length > 0;
   }
 
   async mergeIdentitiesAfterProfileResolution(
@@ -3367,8 +4029,9 @@ export class FaceIdentityRepository {
       .where('identityId', 'in', sourceIdentityIds)
       .execute();
 
+    await clearOrphanPersonIdentities(db, [...sourceIdentityIds, input.targetIdentityId]);
     await db
-      .updateTable('person')
+      .updateTable('person_identity')
       .set({ identityId: input.targetIdentityId })
       .where('identityId', 'in', sourceIdentityIds)
       .execute();
@@ -3383,12 +4046,41 @@ export class FaceIdentityRepository {
     // carry that type, so a re-pointed pet profile does not keep type='pet' while pointing at a person identity —
     // a mismatch the automatic dedup/matching queries (which filter on type) would misread (#733 review). The
     // type-inequality guard keeps this a no-op for the common same-type merge.
-    await db
-      .updateTable('person')
-      .set({ type: targetIdentity.type })
-      .where('identityId', '=', input.targetIdentityId)
-      .where('type', '!=', targetIdentity.type)
-      .execute();
+    // A person's type is its person_pet row.
+    const retyped =
+      targetIdentity.type === 'pet'
+        ? await db
+            .insertInto('person_pet')
+            .columns(['personGroupId'])
+            .expression((eb) =>
+              eb
+                .selectFrom('person_identity')
+                .innerJoin('person', 'person.personGroupId', 'person_identity.personGroupId')
+                .select('person_identity.personGroupId')
+                .where('person_identity.identityId', '=', input.targetIdentityId),
+            )
+            .onConflict((oc) => oc.doNothing())
+            .returning('personGroupId')
+            .execute()
+        : await db
+            .deleteFrom('person_pet')
+            .where('personGroupId', 'in', (eb) =>
+              eb.selectFrom('person_identity').select('personGroupId').where('identityId', '=', input.targetIdentityId),
+            )
+            .returning('personGroupId')
+            .execute();
+    if (retyped.length > 0) {
+      // touch the retyped people so sync re-delivers them, as the in-place person.type update did
+      await db
+        .updateTable('person')
+        .set((eb) => ({ name: eb.ref('person.name') }))
+        .where(
+          'personGroupId',
+          'in',
+          retyped.map(({ personGroupId }) => personGroupId),
+        )
+        .execute();
+    }
     await db
       .updateTable('shared_space_person')
       .set({ type: targetIdentity.type })
@@ -3398,15 +4090,18 @@ export class FaceIdentityRepository {
 
     // D1: same re-key as mergeIdentities, on the production person-merge path.
     await rekeyVerdictIdentity(db, sourceIdentityIds, input.targetIdentityId);
+    await moveIdentityFavorites(db, sourceIdentityIds, input.targetIdentityId);
 
     const deletable = await db
       .selectFrom('face_identity')
-      .leftJoin('person', 'person.identityId', 'face_identity.id')
+      // clearOrphanPersonIdentities above leaves only live people's links to these identities
+      .leftJoin('person_identity', 'person_identity.identityId', 'face_identity.id')
+      .leftJoin('person', 'person.personGroupId', 'person_identity.personGroupId')
       .leftJoin('shared_space_person', 'shared_space_person.identityId', 'face_identity.id')
       .leftJoin('face_identity_face', 'face_identity_face.identityId', 'face_identity.id')
       .select('face_identity.id')
       .where('face_identity.id', 'in', sourceIdentityIds)
-      .where('person.id', 'is', null)
+      .where('person.personGroupId', 'is', null)
       .where('shared_space_person.id', 'is', null)
       .where('face_identity_face.assetFaceId', 'is', null)
       .execute();
@@ -3484,14 +4179,16 @@ export class FaceIdentityRepository {
 
     const [personalConflicts, spaceConflicts] = await Promise.all([
       db
-        .selectFrom('person as source_person')
-        .innerJoin('person as target_person', (join) =>
+        .selectFrom('person_identity as source_identity')
+        .innerJoin('person as source_person', 'source_person.personGroupId', 'source_identity.personGroupId')
+        .innerJoin('person_identity as target_identity', (join) =>
           join
-            .onRef('target_person.ownerId', '=', 'source_person.ownerId')
-            .on('target_person.identityId', '=', input.targetIdentityId),
+            .onRef('target_identity.ownerId', '=', 'source_identity.ownerId')
+            .on('target_identity.identityId', '=', input.targetIdentityId),
         )
-        .select('source_person.id')
-        .where('source_person.identityId', 'in', sourceIdentityIds)
+        .innerJoin('person as target_person', 'target_person.personGroupId', 'target_identity.personGroupId')
+        .select('source_person.personGroupId')
+        .where('source_identity.identityId', 'in', sourceIdentityIds)
         .execute(),
       db
         .selectFrom('shared_space_person as source_person')
@@ -3519,12 +4216,85 @@ export class FaceIdentityRepository {
   }
 
   /**
-   * Returns the same-space `shared_space_person` conflict pairs that block this identity merge:
-   * for every space holding both a target-identity row and a source-identity row, the two rows with
-   * the fields needed to choose a collapse survivor (id, name, nameSource, faceCount). Spans all
-   * spaces because {@link mergeIdentities} checks conflicts globally — collapsing only the current
-   * space would still leave the merge blocked by another space's pair.
-   */
+  Whether an automatic merge is ruled out for another reason than a profile conflict: the identities differ in type, a
+  hidden person or space person is on one of them, the person of one was deleted (its space person waits for recognition
+  to group those faces again, and a look-alike must not take its typed name), or their faces do not look alike as a whole.
+  */
+  @GenerateSql({ params: [{ targetIdentityId: DummyValue.UUID, sourceIdentityIds: [DummyValue.UUID] }] })
+  async isAutomaticMergeRefused(input: { targetIdentityId: string; sourceIdentityIds: string[] }): Promise<boolean> {
+    const identityIds = [input.targetIdentityId, ...input.sourceIdentityIds];
+    const refused = await this.db
+      .selectFrom('face_identity')
+      .select('face_identity.id')
+      .where('face_identity.id', 'in', identityIds)
+      .where((eb) =>
+        eb.or([
+          eb(
+            'face_identity.type',
+            '!=',
+            eb
+              .selectFrom('face_identity as target')
+              .select('target.type')
+              .where('target.id', '=', input.targetIdentityId),
+          ),
+          eb.exists(
+            eb
+              .selectFrom('person_identity')
+              .innerJoin('person', 'person.personGroupId', 'person_identity.personGroupId')
+              .whereRef('person_identity.identityId', '=', 'face_identity.id')
+              .where('person.isHidden', '=', true),
+          ),
+          eb.exists(
+            eb
+              .selectFrom('shared_space_person')
+              .whereRef('shared_space_person.identityId', '=', 'face_identity.id')
+              .where('shared_space_person.isHidden', '=', true),
+          ),
+          // Nobody has the person, but somebody had: faces only editors placed are all linked by hand.
+          eb.and([
+            eb.not(
+              eb.exists(
+                eb
+                  .selectFrom('person_identity')
+                  .innerJoin('person', 'person.personGroupId', 'person_identity.personGroupId')
+                  .whereRef('person_identity.identityId', '=', 'face_identity.id'),
+              ),
+            ),
+            eb.exists(
+              eb
+                .selectFrom('shared_space_person')
+                .innerJoin('shared_space_person_face', 'shared_space_person_face.personId', 'shared_space_person.id')
+                .innerJoin(
+                  'face_identity_face',
+                  'face_identity_face.assetFaceId',
+                  'shared_space_person_face.assetFaceId',
+                )
+                .whereRef('shared_space_person.identityId', '=', 'face_identity.id')
+                .where('face_identity_face.source', '!=', 'manual'),
+            ),
+          ]),
+        ]),
+      )
+      .limit(1)
+      .executeTakeFirst();
+    if (refused) {
+      return true;
+    }
+    const inconsistent = await this.getEmbeddingInconsistentSourceIdentityIds(
+      this.db,
+      input.targetIdentityId,
+      input.sourceIdentityIds,
+    );
+    return inconsistent.length > 0;
+  }
+
+  /**
+  Returns the same-space `shared_space_person` conflict pairs that block this identity merge:
+  for every space holding both a target-identity row and a source-identity row, the two rows with
+  the fields needed to choose a collapse survivor (id, name, nameSource, faceCount). Spans all
+  spaces because {@link mergeIdentities} checks conflicts globally — collapsing only the current
+  space would still leave the merge blocked by another space's pair.
+  */
   async getSpaceMergeConflictPairs(input: {
     targetIdentityId: string;
     sourceIdentityIds: string[];

@@ -1,10 +1,12 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { contrastRatio } from '$lib/styles/contrast';
-import { readThemeTokens } from '$lib/styles/theme-tokens';
+import { contrastRatio } from '#lib/styles/contrast.ts';
+import { readThemeTokens } from '#lib/styles/theme-tokens.ts';
+import { commands } from 'vitest/browser';
+
+// Relative to web/; a `?raw` import comes back empty because CSS is stubbed in unit tests.
+const css = await commands.readFile('src/styles/gallery-theme.css');
 
 describe('gallery-theme.css', () => {
-  const t = readThemeTokens();
+  const t = readThemeTokens(css);
 
   it('defines a light and a dark token block', () => {
     expect(Object.keys(t.light).length).toBeGreaterThan(0);
@@ -13,7 +15,7 @@ describe('gallery-theme.css', () => {
 });
 
 describe('L1 accent', () => {
-  const t = readThemeTokens();
+  const t = readThemeTokens(css);
   const PRIMARY = [50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 950].map((s) => `--immich-ui-primary-${s}`);
 
   it('defines the full primary ramp in both modes', () => {
@@ -40,7 +42,7 @@ describe('L1 accent', () => {
 });
 
 describe('L2 neutrals', () => {
-  const t = readThemeTokens();
+  const t = readThemeTokens(css);
   it('defines neutral anchors in both modes', () => {
     for (const name of ['--immich-ui-light', '--immich-ui-dark', '--immich-ui-muted', '--immich-ui-default-border']) {
       expect(t.light[name], `light ${name}`).toBeDefined();
@@ -62,8 +64,6 @@ describe('L2 neutrals', () => {
 });
 
 describe('L3 typography', () => {
-  const css = readFileSync(resolve(process.cwd(), 'src/styles/gallery-theme.css'), 'utf8');
-
   it('imports the self-hosted variable fonts', () => {
     expect(css).toMatch(/@import\s+['"]@fontsource-variable\/dm-sans['"]/);
     expect(css).toMatch(/@import\s+['"]@fontsource-variable\/bricolage-grotesque['"]/);
@@ -76,9 +76,31 @@ describe('L3 typography', () => {
     expect(css).toMatch(/h1,\s*h2,\s*h3[\s\S]*font-family:\s*var\(--font-display\)/);
   });
   it('declares the font tokens inside the @theme block', () => {
-    const theme = css.match(/@theme\s*\{[\s\S]*?\n\}/);
+    const theme = /@theme\s*\{[\s\S]*?\n\}/.exec(css);
     expect(theme, '@theme block present').not.toBeNull();
     expect(theme![0]).toMatch(/--font-sans:\s*['"]DM Sans Variable['"]/);
     expect(theme![0]).toMatch(/--font-display:\s*['"]Bricolage Grotesque Variable['"]/);
+  });
+});
+
+describe('content panel chrome gutter', () => {
+  const panelRule = (prefix: string) =>
+    css.match(new RegExp(String.raw`${prefix}main:has\(> div\.absolute\.overflow-y-auto\)\s*\{[\s\S]*?\n\}`));
+
+  it('omits the inline-start gutter while a sidebar is rendered', () => {
+    // Desktop intent: the chrome-tinted sidebar IS the panel's left boundary, so a gutter there
+    // would widen the chrome band past the sidebar itself and de-centre the rail's icons.
+    const rule = panelRule(String.raw`\n`);
+    expect(rule, 'content panel rule present').not.toBeNull();
+    expect(rule![0]).toMatch(/margin-inline:\s*0\s+8px/);
+  });
+
+  it('restores the inline-start gutter when the sidebar column is collapsed', () => {
+    // Below 850px `sidebarModeStore.layout` is 'overlay', so UserPageLayout renders
+    // --sidebar-width: 0px / data-sidebar-width="0" and no sidebar is left to stand in for the
+    // gutter — the panel butts against the window edge with its left corners squared off.
+    const rule = panelRule(String.raw`\[data-sidebar-width=['"]0['"]\]\s*`);
+    expect(rule, 'collapsed-sidebar panel rule present').not.toBeNull();
+    expect(rule![0]).toMatch(/margin-inline-start:\s*8px/);
   });
 });

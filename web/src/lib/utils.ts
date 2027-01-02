@@ -1,17 +1,21 @@
+import { defaultLang, locales } from '#lib/constants.ts';
+import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+import { executeMutation } from '#lib/queries/client.ts';
+import { startOAuthMutation } from '#lib/queries/oauth.query.ts';
+import { alwaysLoadOriginalFile, lang, locale } from '#lib/stores/preferences.store.ts';
+import { isWebCompatibleImage } from '#lib/utils/asset-utils.ts';
+import { handleError } from '#lib/utils/handle-error.ts';
+import { convertBCP47, langs } from '#lib/utils/i18n.ts';
+import { getMemoryTitle } from '#lib/utils/memory-card.ts';
 import {
   AssetMediaSize,
   AssetTypeEnum,
-  MemoryType,
-  finishOAuth,
   getAssetOriginalPath,
   getAssetPlaybackPath,
   getAssetThumbnailPath,
   getBaseUrl,
   getPeopleThumbnailPath,
   getUserProfileImagePath,
-  linkOAuthAccount,
-  startOAuth,
-  unlinkOAuthAccount,
   type AssetResponseDto,
   type MemoryResponseDto,
   type PersonResponseDto,
@@ -21,30 +25,13 @@ import {
 } from '@immich/sdk';
 import { toastManager, type ActionItem, type IfLike } from '@immich/ui';
 import { init, register, t } from 'svelte-i18n';
-import { derived, get, type Readable } from 'svelte/store';
-import { defaultLang, locales } from '$lib/constants';
-import { authManager } from '$lib/managers/auth-manager.svelte';
-import { downloadManager } from '$lib/managers/download-manager.svelte';
-import { alwaysLoadOriginalFile, lang } from '$lib/stores/preferences.store';
-import { isWebCompatibleImage } from '$lib/utils/asset-utils';
-import { handleError } from '$lib/utils/handle-error';
-import { convertBCP47, langs } from '$lib/utils/i18n';
-
-interface DownloadRequestOptions<T = unknown> {
-  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
-  url: string;
-  data?: T;
-  signal?: AbortSignal;
-  onDownloadProgress?: (event: ProgressEvent<XMLHttpRequestEventTarget>) => void;
-}
+import { derived, get } from 'svelte/store';
 
 interface DateFormatter {
   formatDate: (date: Date) => string;
   formatTime: (date: Date) => string;
   formatDateTime: (date: Date) => string;
 }
-
-type MessageFormatter = typeof t extends Readable<infer Formatter> ? Formatter : never;
 
 export const initLanguage = async () => {
   const preferenceLang = get(lang);
@@ -62,10 +49,6 @@ interface UploadRequestOptions {
   onUploadProgress?: (event: ProgressEvent<XMLHttpRequestEventTarget>) => void;
 }
 
-export class AbortError extends Error {
-  override name = 'AbortError';
-}
-
 class ApiError extends Error {
   override name = 'ApiError';
 
@@ -77,10 +60,6 @@ class ApiError extends Error {
     super(message);
   }
 }
-
-export const sleep = (ms: number) => {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-};
 
 let unsubscribeId = 0;
 const uploads: Record<number, () => void> = {};
@@ -129,46 +108,6 @@ export const uploadRequest = async <T>(options: UploadRequestOptions): Promise<{
   });
 };
 
-export const downloadRequest = <TBody = unknown>(options: DownloadRequestOptions<TBody> | string) => {
-  if (typeof options === 'string') {
-    options = { url: options };
-  }
-
-  const { signal, method, url, data: body, onDownloadProgress: onProgress } = options;
-
-  return new Promise<{ data: Blob; status: number }>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-
-    xhr.addEventListener('error', (error) => reject(error));
-    xhr.addEventListener('abort', () => reject(new AbortError()));
-    xhr.addEventListener('load', () => {
-      if (xhr.readyState === 4 && xhr.status >= 200 && xhr.status < 300) {
-        resolve({ data: xhr.response as Blob, status: xhr.status });
-      } else {
-        reject(new ApiError(xhr.statusText, xhr.status, xhr.responseText));
-      }
-    });
-
-    if (onProgress) {
-      xhr.addEventListener('progress', (event) => onProgress(event));
-    }
-
-    if (signal) {
-      signal.addEventListener('abort', () => xhr.abort());
-    }
-
-    xhr.open(method || 'GET', url);
-    xhr.responseType = 'blob';
-
-    if (body) {
-      xhr.setRequestHeader('Content-Type', 'application/json');
-      xhr.send(JSON.stringify(body));
-    } else {
-      xhr.send();
-    }
-  });
-};
-
 let _sharedLink: SharedLinkResponseDto | undefined;
 
 export const setSharedLink = (sharedLink: typeof _sharedLink) => (_sharedLink = sharedLink);
@@ -193,7 +132,7 @@ type AssetUrlOptions = {
   id: string;
   cacheKey?: string | null;
   edited?: boolean;
-  size?: AssetMediaSize;
+  size?: AssetMediaSize | 'original';
   download?: boolean;
 };
 
@@ -230,18 +169,16 @@ const forceUseOriginal = (asset: AssetResponseDto) => {
   return asset.type === AssetTypeEnum.Image && asset.duration;
 };
 
-export const targetImageSize = (asset: AssetResponseDto, forceOriginal: boolean) => {
+const targetImageSize = (asset: AssetResponseDto, forceOriginal: boolean) => {
   if (forceOriginal || get(alwaysLoadOriginalFile) || forceUseOriginal(asset)) {
-    return asset.type === AssetTypeEnum.Video || isWebCompatibleImage(asset)
-      ? AssetMediaSize.Original
-      : AssetMediaSize.Fullsize;
+    return asset.type === AssetTypeEnum.Video || isWebCompatibleImage(asset) ? 'original' : AssetMediaSize.Fullsize;
   }
   return AssetMediaSize.Preview;
 };
 
 export const getAssetMediaUrl = (options: AssetUrlOptions) => {
   const { id, size, cacheKey: c, edited = true, download } = options;
-  const isOriginal = size === AssetMediaSize.Original;
+  const isOriginal = size === 'original';
   const path = isOriginal ? getAssetOriginalPath(id) : getAssetThumbnailPath(id);
   return createUrl(path, {
     ...authManager.params,
@@ -268,8 +205,8 @@ export const getAssetHlsSessionUrl = (id: string, sessionId: string) => {
 export const getProfileImageUrl = (user: UserResponseDto) =>
   createUrl(getUserProfileImagePath(user.id), { updatedAt: user.profileChangedAt });
 
-export const getPeopleThumbnailUrl = (person: PersonResponseDto, updatedAt?: string) =>
-  createUrl(getPeopleThumbnailPath(person.id), { updatedAt: updatedAt ?? person.updatedAt });
+export const getPeopleThumbnailUrl = (person: PersonResponseDto) =>
+  createUrl(getPeopleThumbnailPath(person.id), { updatedAt: person.updatedAt });
 
 export const copyToClipboard = async (secret: string | unknown) => {
   const $t = get(t);
@@ -307,15 +244,38 @@ export const downloadUrl = (url: string, filename: string) => {
   URL.revokeObjectURL(url);
 };
 
-export const downloadBlob = (data: Blob, filename: string) => downloadUrl(URL.createObjectURL(data), filename);
+export const downloadUrlPost = (url: string, assetIds: string[], archiveName: string) => {
+  const form = document.createElement('form');
+  form.method = 'post';
+  form.action = url;
+  form.target = '_blank';
+
+  function mkInput(name: string, value: string) {
+    const input = document.createElement('input');
+    input.type = 'hidden';
+    input.name = name;
+    input.value = value;
+    form.append(input);
+  }
+
+  mkInput('assetIds', assetIds.join(','));
+  mkInput('archiveName', archiveName);
+  mkInput('edited', 'true');
+
+  document.body.append(form);
+  form.submit();
+  form.remove();
+};
+
+const downloadBlob = (data: Blob, filename: string) => downloadUrl(URL.createObjectURL(data), filename);
 
 export const downloadJson = (data: unknown, filename: string) => {
   const blob = new Blob([JSON.stringify(data, jsonReplacer, 2)], { type: 'application/json' });
   const downloadKey = filename;
-  downloadManager.add(downloadKey, blob.size);
-  downloadManager.update(downloadKey, blob.size);
   downloadBlob(blob, downloadKey);
-  setTimeout(() => downloadManager.clear(downloadKey), 5000);
+
+  const $t = get(t);
+  toastManager.info($t('downloading_filename', { values: { filename } }));
 };
 
 export const oauth = {
@@ -336,27 +296,8 @@ export const oauth = {
     const value = 'autoLaunch=1';
     return location.search.includes(value);
   },
-  authorize: async (location: Location) => {
-    const $t = get(t);
-    try {
-      const redirectUri = location.href.split('?', 1)[0];
-      const { url } = await startOAuth({ oAuthConfigDto: { redirectUri } });
-      globalThis.location.assign(url);
-      return true;
-    } catch (error) {
-      handleError(error, $t('errors.unable_to_login_with_oauth'));
-      return false;
-    }
-  },
-  login: (location: Location) => {
-    return finishOAuth({ oAuthCallbackDto: { url: location.href } });
-  },
-  link: (location: Location) => {
-    return linkOAuthAccount({ oAuthCallbackDto: { url: location.href } });
-  },
-  unlink: () => {
-    return unlinkOAuthAccount();
-  },
+  authorize: (location: Location) =>
+    executeMutation(startOAuthMutation, [{ oAuthConfigDto: { redirectUri: location.href.split('?', 1)[0] } }]),
 };
 
 export const findLocale = (code: string | undefined) => {
@@ -367,74 +308,15 @@ export const findLocale = (code: string | undefined) => {
   };
 };
 
-export const asyncTimeout = (ms: number) => {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-};
-
 export const handlePromiseError = <T>(promise: Promise<T>): void => {
   promise.catch((error) => console.error(`[utils.ts]:handlePromiseError ${error}`, error));
 };
 
-const getRuleContextValue = (memory: MemoryResponseDto, ruleId: string, key: string) => {
-  const data = memory.data as Record<string, unknown>;
-  if (memory.type !== MemoryType.Rule || data.ruleId !== ruleId) {
-    return undefined;
-  }
+export { getMemorySubtitle, getMemoryTitle } from '#lib/utils/memory-card.ts';
 
-  const context = data.context as Record<string, unknown> | undefined;
-  return context?.[key];
-};
-
-export const getMemoryTitle = (memory: MemoryResponseDto, translate: MessageFormatter, now = new Date()) => {
-  if (memory.title) {
-    return memory.title;
-  }
-
-  if (memory.type === MemoryType.OnThisDay) {
-    const year =
-      typeof (memory.data as Record<string, unknown>).year === 'number' ? (memory.data.year as number) : undefined;
-
-    if (year !== undefined) {
-      return translate('years_ago', { values: { years: now.getFullYear() - year } });
-    }
-  }
-
-  const location = getRuleContextValue(memory, 'recent_trip', 'placeLabel');
-  if (typeof location === 'string') {
-    return translate('recent_trip_title', { values: { location } });
-  }
-
-  return translate('unknown');
-};
-
-export const getMemorySubtitle = (memory: MemoryResponseDto, translate: MessageFormatter) => {
-  if (memory.subtitle) {
-    return memory.subtitle;
-  }
-
-  const assetCount = getRuleContextValue(memory, 'recent_trip', 'assetCount');
-  const dayCount = getRuleContextValue(memory, 'recent_trip', 'dayCount');
-  if (typeof assetCount === 'number' && typeof dayCount === 'number') {
-    return translate('recent_trip_subtitle', { values: { assetCount, dayCount } });
-  }
-
-  return '';
-};
-
-export const memoryLaneTitle = derived(t, ($t) => {
-  return (memory: MemoryResponseDto) => getMemoryTitle(memory, $t);
+export const memoryLaneTitle = derived([t, locale], ([$t, $locale]) => {
+  return (memory: MemoryResponseDto) => getMemoryTitle(memory, $t, new Date(), $locale);
 });
-
-export const withError = async <T>(fn: () => Promise<T>): Promise<[undefined, T] | [unknown, undefined]> => {
-  try {
-    const result = await fn();
-    return [undefined, result];
-  } catch (error) {
-    return [error, undefined];
-  }
-};
 
 // eslint-disable-next-line unicorn/prefer-code-point
 export const decodeBase64 = (data: string) => Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
@@ -479,6 +361,8 @@ export const withoutIcons = (actions: ActionItem[]): ActionItem[] =>
 
 export const isEnabled = ({ $if }: IfLike) => $if?.() ?? true;
 
+export const getLinkProps = (action: ActionItem) => ('href' in action ? { href: action.href } : {});
+
 export const transformToTitleCase = (text: string) => {
   if (text.length === 0) {
     return text;
@@ -492,4 +376,21 @@ export const transformToTitleCase = (text: string) => {
     result += word.charAt(0).toUpperCase() + word.slice(1) + ' ';
   }
   return result.trim();
+};
+
+export const truncateMiddle = (text: string, maxLength = 50): string => {
+  if (text.length <= maxLength) {
+    return text;
+  }
+
+  const lastSlash = text.lastIndexOf('/');
+  const tail = lastSlash === -1 ? text : text.slice(lastSlash);
+
+  if (tail.length >= maxLength - 3) {
+    const half = Math.floor((maxLength - 3) / 2);
+    return text.slice(0, half) + '...' + text.slice(-half);
+  }
+
+  const headLength = maxLength - 3 - tail.length;
+  return text.slice(0, headLength) + '...' + tail;
 };

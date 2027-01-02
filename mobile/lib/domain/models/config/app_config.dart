@@ -1,4 +1,6 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:immich_mobile/constants/colors.dart';
 import 'package:immich_mobile/constants/enums.dart';
 import 'package:immich_mobile/domain/models/config/album_config.dart';
@@ -7,6 +9,7 @@ import 'package:immich_mobile/domain/models/config/cleanup_config.dart';
 import 'package:immich_mobile/domain/models/config/feature_message_config.dart';
 import 'package:immich_mobile/domain/models/config/image_config.dart';
 import 'package:immich_mobile/domain/models/config/map_config.dart';
+import 'package:immich_mobile/domain/models/config/nav_config.dart';
 import 'package:immich_mobile/domain/models/config/network_config.dart';
 import 'package:immich_mobile/domain/models/config/people_config.dart';
 import 'package:immich_mobile/domain/models/config/share_config.dart';
@@ -24,125 +27,34 @@ import 'package:immich_mobile/pages/library/spaces/collection_sort.dart';
 import 'package:immich_mobile/providers/album/album_sort_by_options.provider.dart';
 import 'package:immich_mobile/utils/semver.dart';
 
+part 'app_config.freezed.dart';
+
 const defaultConfig = AppConfig();
 
-class AppConfig {
-  final LogLevel logLevel;
-  final ThemeConfig theme;
-  final CleanupConfig cleanup;
-  final MapConfig map;
-  final TimelineConfig timeline;
-  final ImageConfig image;
-  final ViewerConfig viewer;
-  final SlideshowConfig slideshow;
-  final AlbumConfig album;
-  final PeopleConfig people;
-  final SpaceAlbumsConfig spaceAlbums;
-  final SpacesConfig spaces;
-  final BackupConfig backup;
-  final NetworkConfig network;
-  final ShareConfig share;
-  final FeatureMessageConfig featureMessage;
+@freezed
+abstract class AppConfig with _$AppConfig {
+  const AppConfig._();
 
-  const AppConfig({
-    this.logLevel = .info,
-    this.theme = const .new(),
-    this.cleanup = const .new(),
-    this.map = const .new(),
-    this.timeline = const .new(),
-    this.image = const .new(),
-    this.viewer = const .new(),
-    this.slideshow = const .new(),
-    this.album = const .new(),
-    this.people = const .new(),
-    this.spaceAlbums = const .new(),
-    this.spaces = const .new(),
-    this.backup = const .new(),
-    this.network = const .new(),
-    this.share = const .new(),
-    this.featureMessage = const .new(),
-  });
-
-  AppConfig copyWith({
-    LogLevel? logLevel,
-    ThemeConfig? theme,
-    CleanupConfig? cleanup,
-    MapConfig? map,
-    TimelineConfig? timeline,
-    ImageConfig? image,
-    ViewerConfig? viewer,
-    SlideshowConfig? slideshow,
-    AlbumConfig? album,
-    PeopleConfig? people,
-    SpaceAlbumsConfig? spaceAlbums,
-    SpacesConfig? spaces,
-    BackupConfig? backup,
-    NetworkConfig? network,
-    ShareConfig? share,
-    FeatureMessageConfig? featureMessage,
-  }) => .new(
-    logLevel: logLevel ?? this.logLevel,
-    theme: theme ?? this.theme,
-    cleanup: cleanup ?? this.cleanup,
-    map: map ?? this.map,
-    timeline: timeline ?? this.timeline,
-    image: image ?? this.image,
-    viewer: viewer ?? this.viewer,
-    slideshow: slideshow ?? this.slideshow,
-    album: album ?? this.album,
-    people: people ?? this.people,
-    spaceAlbums: spaceAlbums ?? this.spaceAlbums,
-    spaces: spaces ?? this.spaces,
-    backup: backup ?? this.backup,
-    network: network ?? this.network,
-    share: share ?? this.share,
-    featureMessage: featureMessage ?? this.featureMessage,
-  );
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AppConfig &&
-          other.logLevel == logLevel &&
-          other.theme == theme &&
-          other.cleanup == cleanup &&
-          other.map == map &&
-          other.timeline == timeline &&
-          other.image == image &&
-          other.viewer == viewer &&
-          other.slideshow == slideshow &&
-          other.album == album &&
-          other.people == people &&
-          other.spaceAlbums == spaceAlbums &&
-          other.spaces == spaces &&
-          other.backup == backup &&
-          other.network == network &&
-          other.share == share &&
-          other.featureMessage == featureMessage);
-
-  @override
-  int get hashCode => Object.hash(
-    logLevel,
-    theme,
-    cleanup,
-    map,
-    timeline,
-    image,
-    viewer,
-    slideshow,
-    album,
-    people,
-    spaceAlbums,
-    spaces,
-    backup,
-    network,
-    share,
-    featureMessage,
-  );
-
-  @override
-  String toString() =>
-      'AppConfig(logLevel: $logLevel, theme: $theme, cleanup: $cleanup, map: $map, timeline: $timeline, image: $image, viewer: $viewer, slideshow: $slideshow, album: $album, people: $people, spaceAlbums: $spaceAlbums, spaces: $spaces, backup: $backup, network: $network, share: $share, featureMessage: $featureMessage)';
+  const factory AppConfig({
+    @Default(LogLevel.info) LogLevel logLevel,
+    @Default(ThemeConfig()) ThemeConfig theme,
+    @Default(CleanupConfig()) CleanupConfig cleanup,
+    @Default(MapConfig()) MapConfig map,
+    @Default(TimelineConfig()) TimelineConfig timeline,
+    @Default(ImageConfig()) ImageConfig image,
+    @Default(ViewerConfig()) ViewerConfig viewer,
+    @Default(SlideshowConfig()) SlideshowConfig slideshow,
+    @Default(AlbumConfig()) AlbumConfig album,
+    @Default(PeopleConfig()) PeopleConfig people,
+    @Default(SpaceAlbumsConfig()) SpaceAlbumsConfig spaceAlbums,
+    @Default(SpacesConfig()) SpacesConfig spaces,
+    @Default(NavConfig()) NavConfig nav,
+    @Default(BackupConfig()) BackupConfig backup,
+    @Default(NetworkConfig()) NetworkConfig network,
+    @Default(ShareConfig()) ShareConfig share,
+    Set<String>? supportedFileExtensions,
+    @Default(FeatureMessageConfig()) FeatureMessageConfig featureMessage,
+  }) = _AppConfig;
 
   T read<T>(SettingsKey<T> key) =>
       (switch (key) {
@@ -166,10 +78,12 @@ class AppConfig {
             .albumIsReverse => album.isReverse,
             .albumIsGrid => album.isGrid,
             .peopleSortBy => people.sortBy,
+            .peopleFilterBy => people.filterBy,
             .spaceAlbumsSortMode => spaceAlbums.sortMode,
             .spaceAlbumsIsReverse => spaceAlbums.isReverse,
             .spacesSortMode => spaces.sortMode,
             .spacesIsReverse => spaces.isReverse,
+            .navShowSpaces => nav.showSpaces,
             .backupEnabled => backup.enabled,
             .backupUseCellularForVideos => backup.useCellularForVideos,
             .backupUseCellularForPhotos => backup.useCellularForPhotos,
@@ -179,6 +93,7 @@ class AppConfig {
             .timelineTilesPerRow => timeline.tilesPerRow,
             .timelineGroupAssetsBy => timeline.groupAssetsBy,
             .timelineStorageIndicator => timeline.storageIndicator,
+            .timelineSmoothScrubbing => timeline.smoothScrubbing,
             .mapShowFavoriteOnly => map.favoritesOnly,
             .mapRelativeDate => map.relativeDays,
             .mapCustomFrom => map.customFrom,
@@ -196,6 +111,7 @@ class AppConfig {
             .slideshowDuration => slideshow.duration,
             .slideshowLook => slideshow.look,
             .slideshowDirection => slideshow.direction,
+            .supportedFileExtensions => supportedFileExtensions,
             .featureMessageSeenRelease => featureMessage.seenRelease,
           })
           as T;
@@ -218,19 +134,21 @@ class AppConfig {
       .viewerTapToNavigate => copyWith(viewer: viewer.copyWith(tapToNavigate: value as bool)),
       .networkAutoEndpointSwitching => copyWith(network: network.copyWith(autoEndpointSwitching: value as bool)),
       .networkPreferredWifiName => copyWith(
-        network: network.copyWith(preferredWifiName: .fromNullable((value as String?))),
+        network: network.copyWith(preferredWifiName: .fromNullable(value as String?)),
       ),
-      .networkLocalEndpoint => copyWith(network: network.copyWith(localEndpoint: .fromNullable((value as String?)))),
+      .networkLocalEndpoint => copyWith(network: network.copyWith(localEndpoint: .fromNullable(value as String?))),
       .networkExternalEndpointList => copyWith(network: network.copyWith(externalEndpointList: value as List<String>)),
       .networkCustomHeaders => copyWith(network: network.copyWith(customHeaders: value as Map<String, String>)),
       .albumSortMode => copyWith(album: album.copyWith(sortMode: value as AlbumSortMode)),
       .albumIsReverse => copyWith(album: album.copyWith(isReverse: value as bool)),
       .albumIsGrid => copyWith(album: album.copyWith(isGrid: value as bool)),
       .peopleSortBy => copyWith(people: people.copyWith(sortBy: value as PeopleSortBy)),
+      .peopleFilterBy => copyWith(people: people.copyWith(filterBy: value as PeopleFilterBy)),
       .spaceAlbumsSortMode => copyWith(spaceAlbums: spaceAlbums.copyWith(sortMode: value as SpaceAlbumSortMode)),
       .spaceAlbumsIsReverse => copyWith(spaceAlbums: spaceAlbums.copyWith(isReverse: value as bool)),
       .spacesSortMode => copyWith(spaces: spaces.copyWith(sortMode: value as SpaceSortMode)),
       .spacesIsReverse => copyWith(spaces: spaces.copyWith(isReverse: value as bool)),
+      .navShowSpaces => copyWith(nav: nav.copyWith(showSpaces: value as bool)),
       .backupEnabled => copyWith(backup: backup.copyWith(enabled: value as bool)),
       .backupUseCellularForVideos => copyWith(backup: backup.copyWith(useCellularForVideos: value as bool)),
       .backupUseCellularForPhotos => copyWith(backup: backup.copyWith(useCellularForPhotos: value as bool)),
@@ -240,6 +158,7 @@ class AppConfig {
       .timelineTilesPerRow => copyWith(timeline: timeline.copyWith(tilesPerRow: value as int)),
       .timelineGroupAssetsBy => copyWith(timeline: timeline.copyWith(groupAssetsBy: value as GroupAssetsBy)),
       .timelineStorageIndicator => copyWith(timeline: timeline.copyWith(storageIndicator: value as bool)),
+      .timelineSmoothScrubbing => copyWith(timeline: timeline.copyWith(smoothScrubbing: value as bool)),
       .mapShowFavoriteOnly => copyWith(map: map.copyWith(favoritesOnly: value as bool)),
       .mapRelativeDate => copyWith(map: map.copyWith(relativeDays: value as int)),
       .mapCustomFrom => copyWith(map: map.copyWith(customFrom: .fromNullable(value as DateTime?))),
@@ -257,6 +176,7 @@ class AppConfig {
       .slideshowDuration => copyWith(slideshow: slideshow.copyWith(duration: value as int)),
       .slideshowLook => copyWith(slideshow: slideshow.copyWith(look: value as SlideshowLook)),
       .slideshowDirection => copyWith(slideshow: slideshow.copyWith(direction: value as SlideshowDirection)),
+      .supportedFileExtensions => copyWith(supportedFileExtensions: value as Set<String>?),
       .featureMessageSeenRelease => copyWith(featureMessage: featureMessage.copyWith(seenRelease: value as SemVer)),
     };
   }

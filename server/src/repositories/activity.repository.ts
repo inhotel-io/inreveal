@@ -1,13 +1,13 @@
 import { Injectable } from '@nestjs/common';
-import { Insertable, Kysely, NotNull, sql } from 'kysely';
+import { sql, type Insertable, type Kysely, type NotNull } from 'kysely';
 import { jsonObjectFrom } from 'kysely/helpers/postgres';
 import { InjectKysely } from 'nestjs-kysely';
-import { columns } from 'src/database';
-import { DummyValue, GenerateSql } from 'src/decorators';
-import { AssetVisibility } from 'src/enum';
-import { DB } from 'src/schema';
-import { ActivityTable } from 'src/schema/tables/activity.table';
-import { asUuid, dummy } from 'src/utils/database';
+import { columns } from 'src/database.js';
+import { DummyValue, GenerateSql } from 'src/decorators.js';
+import { AssetVisibility } from 'src/enum.js';
+import { DB } from 'src/schema/index.js';
+import { ActivityTable } from 'src/schema/tables/activity.table.js';
+import { asUuid, dummy } from 'src/utils/database.js';
 
 /** Visibility values surfaced by withDefaultVisibility (Archive + Timeline). */
 const DEFAULT_VISIBILITY = [sql.lit(AssetVisibility.Archive), sql.lit(AssetVisibility.Timeline)] as const;
@@ -34,7 +34,7 @@ export class ActivityRepository {
         join.onRef('user2.id', '=', 'activity.userId').on('user2.deletedAt', 'is', null),
       )
       .innerJoinLateral(
-        (eb) => eb.selectFrom(dummy).select(columns.userWithPrefix).as('user'),
+        (eb) => eb.selectFrom(dummy).select(columns.user2).as('user'),
         (join) => join.onTrue(),
       )
       .select((eb) => eb.fn.toJson('user').as('user'))
@@ -70,8 +70,8 @@ export class ActivityRepository {
   }
 
   @GenerateSql({ params: [DummyValue.UUID] })
-  async delete(id: string) {
-    await this.db.deleteFrom('activity').where('id', '=', asUuid(id)).execute();
+  delete(id: string) {
+    return this.db.deleteFrom('activity').where('id', '=', asUuid(id)).returning('albumId').executeTakeFirst();
   }
 
   @GenerateSql(
@@ -86,7 +86,7 @@ export class ActivityRepository {
     albumId: string;
     assetId?: string;
     /** I2: when true, drop album-level (assetId IS NULL) rows from the counts — for space-only
-     * readers, who must not learn album-level comment/like totals. */
+    readers, who must not learn album-level comment/like totals. */
     excludeAlbumLevel?: boolean;
   }): Promise<{ comments: number; likes: number }> {
     const result = await this.db

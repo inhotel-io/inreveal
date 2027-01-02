@@ -1,42 +1,44 @@
 <script lang="ts">
-  import { lazyComponent } from '$lib/utils/lazy-component.svelte';
-  import { goto } from '$app/navigation';
-  import { shortcuts, type ShortcutOptions } from '$lib/actions/shortcut';
-  import type { Action } from '$lib/components/asset-viewer/actions/action';
-  import type { AssetCursor } from '$lib/components/asset-viewer/AssetViewer.svelte';
-  import Thumbnail from '$lib/components/assets/thumbnail/Thumbnail.svelte';
-  import TimelineBucketCard from '$lib/components/timeline/TimelineBucketCard.svelte';
-  import TimelineRouteGroupingBar from '$lib/components/timeline/TimelineRouteGroupingBar.svelte';
-  import { AssetAction } from '$lib/constants';
-  import Portal from '$lib/elements/Portal.svelte';
-  import type { AssetMultiSelectManager } from '$lib/managers/asset-multi-select-manager.svelte';
-  import { assetViewerManager } from '$lib/managers/asset-viewer-manager.svelte';
-  import { featureFlagsManager } from '$lib/managers/feature-flags-manager.svelte';
+  import OnEvents from '#lib/components/OnEvents.svelte';
+  import type { AssetCursor } from '#lib/components/asset-viewer/AssetViewer.svelte';
+  import Thumbnail from '#lib/components/assets/thumbnail/Thumbnail.svelte';
+  import TimelineRouteGroupingBar from '#lib/components/timeline/TimelineRouteGroupingBar.svelte';
+  import Portal from '#lib/elements/Portal.svelte';
+  import { keptPhotoShift } from '#lib/gallery/timeline/kept-photo.ts';
+  import TimelineOverview from '#lib/gallery/timeline/overview/TimelineOverview.svelte';
+  import { layoutOverview } from '#lib/gallery/timeline/overview/overview-layout.ts';
+  import { overviewSize } from '#lib/gallery/timeline/overview/overview-size.svelte.ts';
+  import { ringMonth, ringPhoto } from '#lib/gallery/timeline/overview/ring.ts';
+  import { retryOnAnimationFrames } from '#lib/gallery/timeline/timeline-anchor.ts';
+  import type { AssetMultiSelectManager } from '#lib/managers/asset-multi-select-manager.svelte.ts';
+  import { assetViewerManager } from '#lib/managers/asset-viewer-manager.svelte.ts';
+  import { featureFlagsManager } from '#lib/managers/feature-flags-manager.svelte.ts';
   import type {
     TimelineAsset,
     TimelineGrouping,
     TimelineTemporalAnchor,
     Viewport,
-  } from '$lib/managers/timeline-manager/types';
-  import AssetDeleteConfirmModal from '$lib/modals/AssetDeleteConfirmModal.svelte';
-  import ShortcutsModal from '$lib/modals/ShortcutsModal.svelte';
-  import { Route } from '$lib/route';
-  import { keyboardManager } from '$lib/stores/keyboard-manager.svelte';
-  import { showDeleteModal } from '$lib/stores/preferences.store';
-  import { handlePromiseError } from '$lib/utils';
-  import { deleteAssets } from '$lib/utils/actions';
-  import { archiveAssets, getNextAsset, getPreviousAsset, navigateToAsset } from '$lib/utils/asset-utils';
-  import { moveFocus } from '$lib/utils/focus-util';
-  import { buildGalleryViewerBuckets, getGalleryViewerAssetDate } from '$lib/utils/gallery-viewer-grouping';
-  import { handleError } from '$lib/utils/handle-error';
-  import { getJustifiedLayoutFromAssets } from '$lib/utils/layout-utils';
-  import { navigate } from '$lib/utils/navigation';
-  import { getTimelineBucketZoomTarget, type ActivatableTimelineBucket } from '$lib/utils/timeline-zoom-navigation';
-  import { isTimelineAsset, toTimelineAsset } from '$lib/utils/timeline-util';
-  import { TUNABLES } from '$lib/utils/tunables';
-  import { AssetVisibility, type AssetResponseDto } from '@immich/sdk';
-  import { modalManager } from '@immich/ui';
+  } from '#lib/managers/timeline-manager/types.ts';
+  import AssetDeleteConfirmModal from '#lib/modals/AssetDeleteConfirmModal.svelte';
+  import ShortcutsModal from '#lib/modals/ShortcutsModal.svelte';
+  import { keyboardManager } from '#lib/stores/keyboard-manager.svelte.ts';
+  import { showDeleteModal } from '#lib/stores/preferences.store.ts';
+  import { handlePromiseError } from '#lib/utils.ts';
+  import { deleteAssets } from '#lib/utils/actions.ts';
+  import { getNextAsset, getPreviousAsset, navigateToAsset } from '#lib/utils/asset-utils.ts';
+  import { moveFocus } from '#lib/utils/focus-util.ts';
+  import { buildGalleryViewerBuckets, getGalleryViewerAssetDate } from '#lib/utils/gallery-viewer-grouping.ts';
+  import { handleError } from '#lib/utils/handle-error.ts';
+  import { getJustifiedLayoutFromAssets } from '#lib/utils/layout-utils.ts';
+  import { lazyComponent } from '#lib/utils/lazy-component.svelte.ts';
+  import { navigate } from '#lib/utils/navigation.ts';
+  import { isTimelineAsset, toTimelineAsset } from '#lib/utils/timeline-util.ts';
+  import { getTimelineBucketZoomTarget, type ActivatableTimelineBucket } from '#lib/utils/timeline-zoom-navigation.ts';
+  import { TUNABLES } from '#lib/utils/tunables.ts';
+  import { type AssetResponseDto } from '@immich/sdk';
+  import { modalManager, shortcuts, type ShortcutOptions } from '@immich/ui';
   import { debounce } from 'lodash-es';
+  import { tick, untrack } from 'svelte';
   import { t } from 'svelte-i18n';
 
   const {
@@ -47,10 +49,11 @@
     assets: AssetResponseDto[];
     viewerAssets?: AssetResponseDto[];
     assetInteraction: AssetMultiSelectManager;
-    disableAssetSelect?: boolean;
     showArchiveIcon?: boolean;
     viewport: Viewport;
     onEndReached?: (() => void) | undefined;
+    onAssetChange?: (asset: AssetResponseDto) => void;
+    onAssetRemove?: (assetId: string) => void;
     showAssetName?: boolean;
     onReload?: (() => void) | undefined;
     pageHeaderOffset?: number;
@@ -59,18 +62,22 @@
     allowDeletion?: boolean;
     enableGrouping?: boolean;
     /**
-     * Element this gallery scrolls inside. Defaults to the document, which is what the
-     * full-page callers (search, folders, memory, shared link) use. Surfaces embedded in
-     * an inner `overflow-y-auto` pane — e.g. the smart search results inside
-     * `UserPageLayout` — must pass their scroll container, otherwise `document`'s
-     * scrollTop never moves and virtualization freezes on the first viewport.
-     */
+    Element this gallery scrolls inside. Defaults to the document, which is what the
+    full-page callers (search, folders, memory, shared link) use. Surfaces embedded in
+    an inner `overflow-y-auto` pane — e.g. the smart search results inside
+    `UserPageLayout` — must pass their scroll container, otherwise `document`'s
+    scrollTop never moves and virtualization freezes on the first viewport.
+    */
     scrollElement?: HTMLElement;
+    /** Height of a row of photos. Defaults to one that suits the width. */
+    rowHeight?: number;
+    /** Where on the screen a change of `rowHeight` was asked for: the photo there stays in place. */
+    resizedAt?: () => { x: number; y: number } | undefined;
     /**
-     * Overrides click-to-open. Defaults to route navigation (`navigateToAsset`). Callers
-     * that own their own asset viewer (and so need extra context such as `spaceId`) pass
-     * their own opener together with `withAssetViewer={false}`.
-     */
+    Overrides click-to-open. Defaults to route navigation (`navigateToAsset`). Callers
+    that own their own asset viewer (and so need extra context such as `spaceId`) pass
+    their own opener together with `withAssetViewer={false}`.
+    */
     onAssetOpen?: (asset: AssetResponseDto) => void;
     /** Set to `false` when the caller mounts its own `AssetViewer`. */
     withAssetViewer?: boolean;
@@ -80,10 +87,11 @@
     assets = $bindable(),
     viewerAssets,
     assetInteraction,
-    disableAssetSelect = false,
     showArchiveIcon = false,
     viewport,
     onEndReached = undefined,
+    onAssetChange,
+    onAssetRemove,
     showAssetName = false,
     onReload = undefined,
     slidingWindowOffset = 0,
@@ -92,6 +100,8 @@
     allowDeletion = true,
     enableGrouping = false,
     scrollElement = undefined,
+    rowHeight = undefined,
+    resizedAt = undefined,
     onAssetOpen = undefined,
     withAssetViewer = true,
   }: Props = $props();
@@ -100,6 +110,19 @@
   let galleryTemporalAnchor = $state<TimelineTemporalAnchor | undefined>();
   let galleryViewerElement: HTMLElement | undefined = $state();
   let galleryBuckets = $derived(galleryGrouping === 'day' ? [] : buildGalleryViewerBuckets(assets, galleryGrouping));
+  let galleryOverview = $derived(
+    galleryGrouping === 'day'
+      ? undefined
+      : {
+          grouping: galleryGrouping,
+          layout: layoutOverview(
+            galleryGrouping,
+            galleryBuckets,
+            viewport.width,
+            overviewSize.columns(galleryGrouping, viewport.width),
+          ),
+        },
+  );
   let showRepresentativeBuckets = $derived(enableGrouping && galleryGrouping !== 'day' && assets.length > 0);
   let showGalleryGroupingControls = $derived(
     enableGrouping && assets.length > 0 && !assetInteraction.selectionActive && !assetViewerManager.isViewing,
@@ -111,7 +134,7 @@
     getJustifiedLayoutFromAssets(assets, {
       spacing: 2,
       heightTolerance: 0.5,
-      rowHeight: Math.floor(viewport.width) < 850 ? 100 : 235,
+      rowHeight: rowHeight ?? (Math.floor(viewport.width) < 850 ? 100 : 235),
       rowWidth: Math.floor(viewport.width),
     }),
   );
@@ -141,6 +164,7 @@
   const updateCurrentAsset = (asset: AssetResponseDto) => {
     const index = assets.findIndex((oldAsset) => oldAsset.id === asset.id);
     assets[index] = asset;
+    onAssetChange?.(asset);
   };
 
   const updateSlidingWindow = () => (scrollTop = (scrollElement ?? document.scrollingElement)?.scrollTop ?? 0);
@@ -155,6 +179,32 @@
     updateSlidingWindow();
     element.addEventListener('scroll', updateSlidingWindow, { passive: true });
     return () => element.removeEventListener('scroll', updateSlidingWindow);
+  });
+
+  // The photo that was pinched, or the one in the middle, stays in place when the rows get another height. Before the
+  // DOM updates: the photos at the new place are then drawn at once, not after the scroll.
+  let laidOut: { rowHeight?: number; geometry: typeof geometry; count: number } | undefined;
+  $effect.pre(() => {
+    const next = { rowHeight, geometry, count: assets.length };
+    untrack(() => {
+      const was = laidOut;
+      laidOut = next;
+      const element = scrollElement;
+      // At the very top it stays at the top.
+      if (!was || was.rowHeight === rowHeight || was.count !== next.count || !element?.scrollTop) {
+        return;
+      }
+      const grid = galleryViewerElement?.getBoundingClientRect();
+      const view = element.getBoundingClientRect();
+      if (!grid) {
+        return;
+      }
+      const { x, y } = resizedAt?.() ?? { x: view.left + view.width / 2, y: view.top + view.height / 2 };
+      const point = { x: x - grid.left, y: y - grid.top };
+      scrollTop = Math.max(0, element.scrollTop + keptPhotoShift(was.geometry, geometry, next.count, point));
+      const top = scrollTop;
+      void tick().then(() => element.scrollTo({ top }));
+    });
   });
 
   const openAsset = (asset: AssetResponseDto) => {
@@ -275,17 +325,6 @@
     assetInteraction.clear();
   };
 
-  const toggleArchive = async () => {
-    const ids = await archiveAssets(
-      assetInteraction.assets,
-      assetInteraction.isAllArchived ? AssetVisibility.Timeline : AssetVisibility.Archive,
-    );
-    if (ids) {
-      assets = assets.filter((asset) => !ids.includes(asset.id));
-      assetInteraction.clear();
-    }
-  };
-
   const focusNextAsset = () => moveFocus((element) => element.dataset.thumbnailFocusContainer !== undefined, 'next');
   const focusPreviousAsset = () =>
     moveFocus((element) => element.dataset.thumbnailFocusContainer !== undefined, 'previous');
@@ -328,7 +367,6 @@
           shortcuts.push(
             { shortcut: { key: 'Delete' }, onShortcut: onDelete },
             { shortcut: { key: 'Delete', shift: true }, onShortcut: () => trashOrDelete(true) },
-            { shortcut: { key: 'a', shift: true }, onShortcut: toggleArchive },
           );
         }
       }
@@ -353,26 +391,27 @@
     }
   };
 
-  const handleAction = async (action: Action) => {
-    switch (action.type) {
-      case AssetAction.ARCHIVE:
-      case AssetAction.DELETE:
-      case AssetAction.TRASH: {
-        const nextAsset = assetCursor.nextAsset ?? assetCursor.previousAsset;
-        assets.splice(
-          assets.findIndex((currentAsset) => currentAsset.id === action.asset.id),
-          1,
-        );
-        if (assets.length === 0) {
-          return await goto(Route.photos());
-        }
-        if (nextAsset) {
-          await navigateToAsset(nextAsset);
-        }
-        break;
-      }
-      // no default
+  const onAssetsRemove = async (assetIds: string[]) => {
+    if (assetIds.includes(assetCursor.current.id)) {
+      await removeViewedAsset();
     }
+  };
+
+  const onAssetUpdate = async ({ id, isArchived }: AssetResponseDto) => {
+    const listedAsset = assets.find((asset) => asset.id === id);
+    if (id === assetCursor.current.id && isArchived && listedAsset && !listedAsset.isArchived) {
+      await removeViewedAsset();
+    }
+  };
+
+  const removeViewedAsset = async () => {
+    const { current, nextAsset, previousAsset } =
+      listedCursor?.current.id === assetCursor.current.id ? listedCursor : assetCursor;
+    assets = assets.filter(({ id }) => id !== current.id);
+    await (assets.length === 0
+      ? navigate({ targetRoute: 'current', assetId: null })
+      : navigateToAsset(nextAsset ?? previousAsset));
+    onAssetRemove?.(current.id);
   };
 
   const assetMouseEventHandler = (asset: TimelineAsset | null) => {
@@ -403,11 +442,17 @@
   const isCurrentGalleryAnchor = (anchor: TimelineTemporalAnchor, grouping: TimelineGrouping) =>
     galleryGrouping === grouping &&
     galleryTemporalAnchor?.year === anchor.year &&
-    galleryTemporalAnchor?.month === anchor.month;
+    galleryTemporalAnchor?.month === anchor.month &&
+    galleryTemporalAnchor?.assetId === anchor.assetId;
 
   const getGalleryAnchorSelector = (anchor: TimelineTemporalAnchor, grouping: TimelineGrouping) => {
-    if (grouping === 'month' && anchor.month === undefined) {
-      return `[data-gallery-bucket-year="${anchor.year}"]`;
+    if (grouping === 'month') {
+      const year = `[data-period-year="${anchor.year}"]`;
+      return anchor.month === undefined ? year : `${year}[data-period-month="${anchor.month}"]`;
+    }
+
+    if (grouping === 'day' && anchor.assetId) {
+      return `[data-testid="gallery-viewer-asset-anchor-${anchor.assetId}"]`;
     }
 
     if (grouping === 'day' && anchor.month !== undefined) {
@@ -417,6 +462,9 @@
 
   const getFirstGalleryAssetIndexForAnchor = (anchor: TimelineTemporalAnchor) =>
     assets.findIndex((asset) => {
+      if (anchor.assetId) {
+        return asset.id === anchor.assetId;
+      }
       const date = getGalleryViewerAssetDate(asset);
       return date?.year === anchor.year && date.month === anchor.month;
     });
@@ -441,36 +489,29 @@
       return;
     }
 
-    requestAnimationFrame(() => {
+    // A day anchor whose card is not rendered yet scrolls the virtual list to its first asset,
+    // then scrolls the card into view one frame later.
+    return retryOnAnimationFrames((frame) => {
       if (!isCurrentGalleryAnchor(anchor, grouping)) {
-        return;
+        return true;
       }
 
       const target = container.querySelector<HTMLElement>(selector);
-      if (target) {
-        target.scrollIntoView({ block: 'start', inline: 'nearest' });
-        galleryTemporalAnchor = undefined;
-        return;
+      const index = !target && frame === 0 && grouping === 'day' ? getFirstGalleryAssetIndexForAnchor(anchor) : -1;
+      if (index !== -1) {
+        scrollToGalleryAssetIndex(index);
+        return false;
       }
 
-      if (grouping === 'day' && anchor.month !== undefined) {
-        const targetIndex = getFirstGalleryAssetIndexForAnchor(anchor);
-        if (targetIndex !== -1) {
-          scrollToGalleryAssetIndex(targetIndex);
-          requestAnimationFrame(() => {
-            if (!isCurrentGalleryAnchor(anchor, grouping)) {
-              return;
-            }
-
-            container.querySelector<HTMLElement>(selector)?.scrollIntoView({ block: 'start', inline: 'nearest' });
-            galleryTemporalAnchor = undefined;
-          });
-          return;
-        }
+      target?.scrollIntoView({ block: anchor.assetId ? 'center' : 'start', inline: 'nearest' });
+      if (anchor.assetId) {
+        ringPhoto(container, anchor.assetId);
+      } else if (anchor.mark && anchor.month !== undefined) {
+        ringMonth(container, { year: anchor.year, month: anchor.month });
       }
-
       galleryTemporalAnchor = undefined;
-    });
+      return true;
+    }, 1);
   });
 
   $effect(() => {
@@ -499,10 +540,17 @@
 
   // Mounting the viewer through `{#await}` leaves it permanently unreactive on reopen.
   // See lazyComponent().
-  const LazyAssetViewer = lazyComponent(() => import('$lib/components/asset-viewer/AssetViewer.svelte'));
+  const LazyAssetViewer = lazyComponent(() => import('#lib/components/asset-viewer/AssetViewer.svelte'));
+  let listedCursor = $state<AssetCursor>();
+  $effect(() => {
+    if (navigationAssets.some(({ id }) => id === assetCursor.current?.id)) {
+      listedCursor = assetCursor;
+    }
+  });
 </script>
 
-<svelte:document onselectstart={onSelectStart} use:shortcuts={shortcutList} onscroll={() => updateSlidingWindow()} />
+<svelte:window {@attach shortcuts(shortcutList)} />
+<svelte:document onselectstart={onSelectStart} onscroll={() => updateSlidingWindow()} />
 
 <div bind:this={galleryViewerElement} data-testid="gallery-viewer">
   {#if enableGrouping && assets.length > 0}
@@ -513,25 +561,20 @@
     />
   {/if}
 
-  {#if showRepresentativeBuckets}
+  {#if showRepresentativeBuckets && galleryOverview}
     <div
-      class="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-4 p-4"
+      class="relative"
+      style:height="{galleryOverview.layout.height}px"
       data-testid="gallery-viewer-representative-buckets"
       data-grouping={galleryGrouping}
     >
-      {#each galleryBuckets as bucket (bucket.viewId)}
-        <div
-          data-testid={`gallery-viewer-bucket-anchor-${bucket.viewId}`}
-          data-gallery-bucket-year={bucket.date.year}
-          data-gallery-bucket-month={bucket.date.month ?? null}
-        >
-          <TimelineBucketCard
-            {bucket}
-            disabled={assetInteraction.selectionActive}
-            onActivate={handleGalleryBucketActivate}
-          />
-        </div>
-      {/each}
+      <TimelineOverview
+        {...galleryOverview}
+        periods={galleryBuckets}
+        width={viewport.width}
+        disabled={assetInteraction.selectionActive}
+        onActivate={handleGalleryBucketActivate}
+      />
     </div>
   {:else if assets.length > 0}
     <div
@@ -541,8 +584,8 @@
     >
       {#each assets as asset, index (asset.id + '-' + index)}
         {#if isInOrNearViewport(index)}
-          {@const currentAsset = toTimelineAsset(asset)}
-          {@const assetDate = getGalleryViewerAssetDate(asset)}
+          {const currentAsset = $derived(toTimelineAsset(asset))}
+          {const assetDate = $derived(getGalleryViewerAssetDate(asset))}
           <div
             class="absolute"
             style:overflow="clip"
@@ -552,7 +595,6 @@
             data-gallery-asset-month={assetDate?.month ?? null}
           >
             <Thumbnail
-              readonly={disableAssetSelect}
               onClick={() => {
                 if (assetInteraction.selectionActive) {
                   handleSelectAssets(currentAsset);
@@ -588,10 +630,10 @@
 {#if withAssetViewer && assetViewerManager.isViewing}
   <Portal target="body">
     {#if LazyAssetViewer.current}
-      {@const AssetViewer = LazyAssetViewer.current}
+      {const AssetViewer = $derived(LazyAssetViewer.current)}
+      <OnEvents onAssetsDelete={onAssetsRemove} onAssetsArchive={onAssetsRemove} {onAssetUpdate} />
       <AssetViewer
         cursor={assetCursor}
-        onAction={handleAction}
         onRandom={handleRandom}
         onAssetChange={updateCurrentAsset}
         onClose={() => {

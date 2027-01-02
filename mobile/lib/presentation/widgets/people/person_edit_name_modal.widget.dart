@@ -1,24 +1,23 @@
-import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/material.dart';
 import 'package:fluttertoast/fluttertoast.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/person.model.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
-import 'package:immich_mobile/extensions/translate_extensions.dart';
+import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/providers/infrastructure/people.provider.dart';
-import 'package:immich_mobile/widgets/common/immich_toast.dart';
 import 'package:immich_mobile/utils/debug_print.dart';
+import 'package:immich_mobile/widgets/common/immich_toast.dart';
 
-class DriftPersonNameEditForm extends ConsumerStatefulWidget {
-  final DriftPerson person;
+class PersonNameEditForm extends ConsumerStatefulWidget {
+  final Person person;
 
-  const DriftPersonNameEditForm({super.key, required this.person});
+  const PersonNameEditForm({super.key, required this.person});
 
   @override
-  ConsumerState<DriftPersonNameEditForm> createState() => _DriftPersonNameEditFormState();
+  ConsumerState<PersonNameEditForm> createState() => _PersonNameEditFormState();
 }
 
-class _DriftPersonNameEditFormState extends ConsumerState<DriftPersonNameEditForm> {
+class _PersonNameEditFormState extends ConsumerState<PersonNameEditForm> {
   late TextEditingController _formController;
 
   @override
@@ -27,25 +26,26 @@ class _DriftPersonNameEditFormState extends ConsumerState<DriftPersonNameEditFor
     _formController = TextEditingController(text: widget.person.name);
   }
 
-  void onEdit(String newName) async {
+  Future<void> onEdit(String newName) async {
     try {
-      final result = await ref.read(driftPeopleServiceProvider).updateName(widget.person, newName);
-      if (result != 0) {
-        ref.invalidate(driftGetAllPeopleProvider);
-        ref.invalidate(driftGetAllPeopleWithSharedSpacesProvider);
-        ref.invalidate(driftSpacePeopleProvider);
+      final result = await ref.read(peopleServiceProvider).updateName(widget.person, newName);
+      if (result != 0 && mounted) {
+        // The local list is a Drift stream now, so upstream correctly dropped its invalidate.
+        // A Drift stream can never observe a server-side edit — a space-person rename writes
+        // nothing locally — so the server-backed lists must still be invalidated by hand.
+        ref.invalidateServerPeopleLists();
         context.pop<String>(newName);
       }
     } catch (error) {
       dPrint(() => 'Error updating name: $error');
 
-      if (!context.mounted) {
+      if (!mounted) {
         return;
       }
 
       ImmichToast.show(
         context: context,
-        msg: 'scaffold_body_error_occurred'.t(context: context),
+        msg: context.t.scaffold_body_error_occurred,
         gravity: ToastGravity.BOTTOM,
         toastType: ToastType.error,
       );
@@ -55,29 +55,29 @@ class _DriftPersonNameEditFormState extends ConsumerState<DriftPersonNameEditFor
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text("edit_name", style: TextStyle(fontWeight: FontWeight.bold)).tr(),
+      title: Text(context.t.edit_name, style: const TextStyle(fontWeight: FontWeight.bold)),
       content: SingleChildScrollView(
         child: TextFormField(
           controller: _formController,
           textCapitalization: TextCapitalization.words,
           autofocus: true,
-          decoration: InputDecoration(hintText: 'name'.tr(), border: const OutlineInputBorder()),
+          decoration: InputDecoration(hintText: context.t.name, border: const OutlineInputBorder()),
         ),
       ),
       actions: [
         TextButton(
           onPressed: () => context.pop(null),
           child: Text(
-            "cancel",
+            context.t.cancel,
             style: TextStyle(color: Colors.red[300], fontWeight: FontWeight.bold),
-          ).tr(),
+          ),
         ),
         TextButton(
           onPressed: () => onEdit(_formController.text),
           child: Text(
-            "save",
+            context.t.save,
             style: TextStyle(color: context.primaryColor, fontWeight: FontWeight.bold),
-          ).tr(),
+          ),
         ),
       ],
     );

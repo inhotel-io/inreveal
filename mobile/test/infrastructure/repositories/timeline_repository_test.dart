@@ -1,4 +1,4 @@
-// Reactivity regression tests for DriftTimelineRepository.sharedSpace.
+// Reactivity regression tests for SharedSpaceTimelineRepository.sharedSpace.
 //
 // The bug we're guarding against: a `.watch()` stream whose query references
 // a table only via an `isInQuery` / EXISTS subquery can silently fail to
@@ -15,21 +15,22 @@ import 'dart:async';
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:immich_mobile/data/db/main/database.dart';
+import 'package:immich_mobile/data/db/main/table/remote/asset.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/exif.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_album_asset.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_album_link.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_asset.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_library.drift.dart';
+import 'package:immich_mobile/data/db/main/table/remote/shared_space_member.drift.dart';
+import 'package:immich_mobile/data/db/main/table/user/user.drift.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
+import 'package:immich_mobile/domain/models/map.model.dart';
 import 'package:immich_mobile/domain/models/timeline.model.dart';
 import 'package:immich_mobile/domain/services/timeline.service.dart';
-import 'package:intl/date_symbol_data_local.dart';
-import 'package:immich_mobile/infrastructure/entities/exif.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/remote_asset.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space_album_asset.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space_album_link.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space_asset.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space_library.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/shared_space_member.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/entities/user.entity.drift.dart';
-import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/timeline.repository.dart';
+import 'package:intl/date_symbol_data_local.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
 
 import '_shared_permission_matrix.dart';
@@ -46,7 +47,7 @@ Future<void> _waitFor(bool Function() predicate, {Duration timeout = const Durat
 
 void main() {
   late Drift db;
-  late DriftTimelineRepository sut;
+  late SharedSpaceTimelineRepository sut;
 
   setUpAll(() async {
     // truncateDate() uses intl's DateFormat which requires locale data.
@@ -55,7 +56,7 @@ void main() {
 
   setUp(() {
     db = Drift(DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
-    sut = DriftTimelineRepository(db);
+    sut = SharedSpaceTimelineRepository(TimelineRepository(db));
   });
 
   tearDown(() async {
@@ -139,7 +140,7 @@ void main() {
     return sut.video(userIds, currentUserId, GroupAssetsBy.day).assetSource(0, 100);
   }
 
-  group('DriftTimelineRepository.video() visibility matrix', () {
+  group('SharedSpaceTimelineRepository.video() visibility matrix', () {
     test('1. owner asset visible', () async {
       await insertUser('viewer');
       await insertVideo('a1', 'viewer');
@@ -449,7 +450,7 @@ void main() {
     });
   });
 
-  group('DriftTimelineRepository.place()', () {
+  group('SharedSpaceTimelineRepository.place()', () {
     Future<void> insertExif(String assetId, String? city) =>
         db.into(db.remoteExifEntity).insert(RemoteExifEntityCompanion.insert(assetId: assetId, city: Value(city)));
 
@@ -535,7 +536,7 @@ void main() {
     });
   });
 
-  group('DriftTimelineRepository.map() bucket sheet', () {
+  group('SharedSpaceTimelineRepository.map() bucket sheet', () {
     LatLngBounds globeBounds() => LatLngBounds(southwest: const LatLng(-89, -179), northeast: const LatLng(89, 179));
 
     LatLngBounds europeBounds() => LatLngBounds(southwest: const LatLng(35, -10), northeast: const LatLng(70, 40));
@@ -556,7 +557,13 @@ void main() {
       final naBounds = LatLngBounds(southwest: const LatLng(20, -130), northeast: const LatLng(60, -60));
 
       final buckets = await sut
-          .map(['viewer'], 'viewer', TimelineMapOptions(bounds: naBounds), GroupAssetsBy.day)
+          .geographicMap(
+            ['viewer'],
+            'viewer',
+            () => TimelineMapOptions(bounds: naBounds),
+            const Stream<TimelineMapOptions>.empty(),
+            GroupAssetsBy.day,
+          )
           .bucketSource()
           .first;
       expect(buckets, isEmpty);
@@ -572,7 +579,13 @@ void main() {
       await linkAssetToSpace('space1', 'a1');
 
       final buckets = await sut
-          .map(['viewer'], 'viewer', TimelineMapOptions(bounds: europeBounds()), GroupAssetsBy.day)
+          .geographicMap(
+            ['viewer'],
+            'viewer',
+            () => TimelineMapOptions(bounds: europeBounds()),
+            const Stream<TimelineMapOptions>.empty(),
+            GroupAssetsBy.day,
+          )
           .bucketSource()
           .first;
       expect(buckets, hasLength(1));
@@ -604,7 +617,13 @@ void main() {
       await linkAssetToSpace('space1', 'a1');
 
       final buckets = await sut
-          .map(['viewer'], 'viewer', TimelineMapOptions(bounds: globeBounds(), relativeDays: 7), GroupAssetsBy.day)
+          .geographicMap(
+            ['viewer'],
+            'viewer',
+            () => TimelineMapOptions(bounds: globeBounds(), relativeDays: 7),
+            const Stream<TimelineMapOptions>.empty(),
+            GroupAssetsBy.day,
+          )
           .bucketSource()
           .first;
       expect(buckets, isEmpty);
@@ -624,7 +643,13 @@ void main() {
       await linkAssetToSpace('space1', 'a1');
 
       final assets = await sut
-          .map(['viewer'], 'viewer', TimelineMapOptions(bounds: europeBounds()), GroupAssetsBy.day)
+          .geographicMap(
+            ['viewer'],
+            'viewer',
+            () => TimelineMapOptions(bounds: europeBounds()),
+            const Stream<TimelineMapOptions>.empty(),
+            GroupAssetsBy.day,
+          )
           .assetSource(0, 100);
       expect(assets, hasLength(1));
       expect((assets.single as RemoteAsset).id, 'a1');
@@ -641,7 +666,13 @@ void main() {
 
       final emissions = <List<Bucket>>[];
       final sub = sut
-          .map(['viewer'], 'viewer', TimelineMapOptions(bounds: europeBounds()), GroupAssetsBy.day)
+          .geographicMap(
+            ['viewer'],
+            'viewer',
+            () => TimelineMapOptions(bounds: europeBounds()),
+            const Stream<TimelineMapOptions>.empty(),
+            GroupAssetsBy.day,
+          )
           .bucketSource()
           .listen(emissions.add);
 
@@ -689,7 +720,13 @@ void main() {
       }
 
       final monthBuckets = await sut
-          .map(['viewer'], 'viewer', TimelineMapOptions(bounds: europeBounds()), GroupAssetsBy.month)
+          .geographicMap(
+            ['viewer'],
+            'viewer',
+            () => TimelineMapOptions(bounds: europeBounds()),
+            const Stream<TimelineMapOptions>.empty(),
+            GroupAssetsBy.month,
+          )
           .bucketSource()
           .first;
       expect(monthBuckets, [
@@ -699,7 +736,13 @@ void main() {
       ]);
 
       final yearBuckets = await sut
-          .map(['viewer'], 'viewer', TimelineMapOptions(bounds: europeBounds()), GroupAssetsBy.year)
+          .geographicMap(
+            ['viewer'],
+            'viewer',
+            () => TimelineMapOptions(bounds: europeBounds()),
+            const Stream<TimelineMapOptions>.empty(),
+            GroupAssetsBy.year,
+          )
           .bucketSource()
           .first;
       expect(yearBuckets, [
@@ -763,7 +806,13 @@ void main() {
       ),
       count: (userIds, currentUserId) async {
         final buckets = await sut
-            .map(userIds, currentUserId, TimelineMapOptions(bounds: bounds), GroupAssetsBy.day)
+            .geographicMap(
+              userIds,
+              currentUserId,
+              () => TimelineMapOptions(bounds: bounds),
+              const Stream<TimelineMapOptions>.empty(),
+              GroupAssetsBy.day,
+            )
             .bucketSource()
             .first;
         return buckets.fold<int>(0, (sum, b) => sum + (b as TimeBucket).assetCount);
@@ -977,6 +1026,78 @@ void main() {
     await sub.cancel();
   });
 
+  // The favorite and space-album buckets reach their scope tables only through the joins they
+  // hand upstream's `_watchRemoteBucket`, in both the grouped and the ungrouped (none) count.
+  group('joined bucket streams re-emit when a joined table changes', () {
+    int total(List<Bucket> buckets) => buckets.fold<int>(0, (sum, b) => sum + b.assetCount);
+
+    Future<void> expectReemits(Stream<List<Bucket>> stream, Future<void> Function() mutate) async {
+      final emissions = <int>[];
+      final sub = stream.listen((buckets) => emissions.add(total(buckets)));
+      await _waitFor(() => emissions.isNotEmpty);
+      expect(emissions.last, 1);
+      await mutate();
+      await _waitFor(() => emissions.length >= 2);
+      expect(emissions.last, 0);
+      await sub.cancel();
+    }
+
+    Future<void> seedSharedFavorite() async {
+      await insertUser('owner');
+      await insertUser('viewer');
+      await insertVideo('a1', 'owner', type: AssetType.image);
+      await (db.update(
+        db.remoteAssetEntity,
+      )..where((t) => t.id.equals('a1'))).write(const RemoteAssetEntityCompanion(isFavorite: Value(true)));
+      await insertSpace('s1', 'owner');
+      await insertMember('s1', 'viewer');
+      await linkAssetToSpace('s1', 'a1');
+    }
+
+    Future<void> removeViewerFromSpace() =>
+        (db.delete(db.sharedSpaceMemberEntity)..where((t) => t.userId.equals('viewer'))).go();
+
+    test('favorite() day buckets re-emit when the viewer leaves the space', () async {
+      await seedSharedFavorite();
+      await expectReemits(sut.favorite('viewer', GroupAssetsBy.day).bucketSource(), removeViewerFromSpace);
+    });
+
+    test('favorite() none count re-emits when the viewer leaves the space', () async {
+      await seedSharedFavorite();
+      await expectReemits(sut.favorite('viewer', GroupAssetsBy.none).bucketSource(), removeViewerFromSpace);
+    });
+
+    Future<void> seedSpaceAlbum() async {
+      await insertUser('owner');
+      await insertVideo('a1', 'owner', type: AssetType.image);
+      await insertSpace('s1', 'owner');
+      await linkAlbumToSpace('s1', 'album-1', 'a1');
+    }
+
+    Future<void> removeFromAlbum() =>
+        (db.delete(db.sharedSpaceAlbumAssetEntity)..where((t) => t.assetId.equals('a1'))).go();
+
+    test('spaceAlbum() day buckets re-emit when the asset leaves the album', () async {
+      await seedSpaceAlbum();
+      await expectReemits(sut.spaceAlbum('s1', 'album-1', GroupAssetsBy.day).bucketSource(), removeFromAlbum);
+    });
+
+    test('spaceAlbum() none count re-emits when the asset leaves the album', () async {
+      await seedSpaceAlbum();
+      await expectReemits(sut.spaceAlbum('s1', 'album-1', GroupAssetsBy.none).bucketSource(), removeFromAlbum);
+    });
+
+    test('sharedSpace() none count re-emits when the album link hides the album', () async {
+      await seedSpaceAlbum();
+      await expectReemits(
+        sut.sharedSpace('s1', GroupAssetsBy.none).bucketSource(),
+        () => (db.update(db.sharedSpaceAlbumLinkEntity)..where((t) => t.albumId.equals('album-1'))).write(
+          const SharedSpaceAlbumLinkEntityCompanion(showInTimeline: Value(false)),
+        ),
+      );
+    });
+  });
+
   // ---------------------------------------------------------------------------
   // fromAssetStream grouped buckets (Slice 1 — data layer)
   // ---------------------------------------------------------------------------
@@ -996,7 +1117,7 @@ void main() {
     isEdited: false,
   );
 
-  group('DriftTimelineRepository.fromAssetStream() grouped buckets', () {
+  group('SharedSpaceTimelineRepository.fromAssetStream() grouped buckets', () {
     // Four test assets spanning three months / two years (all in local time).
     late List<BaseAsset> assets;
 
@@ -1219,7 +1340,7 @@ void main() {
     });
   });
 
-  group('DriftTimelineRepository.sharedSpacePerson()', () {
+  group('SharedSpaceTimelineRepository.sharedSpacePerson()', () {
     // Parity gap sibling of #727 (per-photo faces) and #737 (People page): a Space-shared
     // person's DETAIL timeline.
     //
@@ -1241,6 +1362,10 @@ void main() {
       await insertMember('s1', 'viewer', showInTimeline: true);
       await linkAssetToSpace('s1', 'a1');
       await linkAssetToSpace('s1', 'a2');
+    });
+
+    test('is a space timeline: every photo is in the space, so tiles carry no space badge', () {
+      expect(sut.sharedSpacePerson(['a1'], GroupAssetsBy.day).origin, TimelineOrigin.remoteSpace);
     });
 
     test('renders the resolved asset ids even though the viewer does not own them', () async {
@@ -1275,7 +1400,7 @@ void main() {
     });
   });
 
-  group('DriftTimelineRepository.sharedSpacePerson() archive inclusion (L12)', () {
+  group('SharedSpaceTimelineRepository.sharedSpacePerson() archive inclusion (L12)', () {
     // The space-person timeline's visibility filter historically allowed only
     // AssetVisibility.timeline, the 7th site commit 9185ff58e2 missed when it fixed the
     // other 6 (video/place/map/sharedSpace watch+get). The server (getPersonAssetIds)

@@ -1,21 +1,17 @@
-import {
-  AssetTypeEnum,
-  editAsset,
-  getAssetInfo,
-  removeAssetEdits,
-  type AssetEditsCreateDto,
-  type AssetResponseDto,
-} from '@immich/sdk';
+import TransformTool from '#lib/components/asset-viewer/editor/transform-tool/TransformTool.svelte';
+import TrimTool from '#lib/components/asset-viewer/editor/trim-tool/trim-tool.svelte';
+import { withImageAdjust } from '#lib/gallery/edit/image-adjust-manager.svelte.ts';
+import { transformManager } from '#lib/managers/edit/transform-manager.svelte.ts';
+import { trimManager } from '#lib/managers/edit/trim-manager.svelte.ts';
+import { eventManager } from '#lib/managers/event-manager.svelte.ts';
+import { queryClient } from '#lib/queries/client.ts';
+import { QueryKeys } from '#lib/queries/query-keys.ts';
+import { waitForWebsocketEvent } from '#lib/stores/websocket.ts';
+import { getFormatter } from '#lib/utils/i18n.ts';
+import { AssetTypeEnum, getAssetInfo, type AssetEditsCreateDto, type AssetResponseDto } from '@immich/sdk';
 import { ConfirmModal, modalManager, toastManager } from '@immich/ui';
 import { mdiContentCut, mdiCropRotate } from '@mdi/js';
 import type { Component } from 'svelte';
-import TransformTool from '$lib/components/asset-viewer/editor/transform-tool/TransformTool.svelte';
-import TrimTool from '$lib/components/asset-viewer/editor/trim-tool/trim-tool.svelte';
-import { transformManager } from '$lib/managers/edit/transform-manager.svelte';
-import { trimManager } from '$lib/managers/edit/trim-manager.svelte';
-import { eventManager } from '$lib/managers/event-manager.svelte';
-import { waitForWebsocketEvent } from '$lib/stores/websocket';
-import { getFormatter } from '$lib/utils/i18n';
 
 export type EditAction = AssetEditsCreateDto['edits'][number];
 export type EditActions = EditAction[];
@@ -27,6 +23,8 @@ export interface EditToolManager {
   hasChanges: boolean;
   canReset: boolean;
   edits: EditAction[];
+  /** Saves the tool's changes itself instead of through the asset edits endpoint. */
+  save?: (assetId: string) => Promise<unknown>;
 }
 
 export enum EditToolType {
@@ -34,7 +32,7 @@ export enum EditToolType {
   Trim = 'trim',
 }
 
-export interface EditTool {
+interface EditTool {
   type: EditToolType;
   icon: string;
   component: Component;
@@ -47,7 +45,8 @@ export class EditManager {
       type: EditToolType.Transform,
       icon: mdiCropRotate,
       component: TransformTool,
-      manager: transformManager,
+      // Gallery: the Adjust panel's colour adjustment saves with the transform tool.
+      manager: withImageAdjust(transformManager),
     },
     {
       type: EditToolType.Trim,
@@ -130,10 +129,10 @@ export class EditManager {
     }
   }
 
-  async applyEdits(): Promise<boolean> {
+  async applyEdits(save: (id: string, edits: EditActions) => Promise<unknown>): Promise<boolean> {
     this.isApplyingEdits = true;
 
-    const edits = this.selectedTool ? this.selectedTool.manager.edits : [];
+    const edits = this.tools.flatMap((tool) => tool.manager.edits);
     if (!this.currentAsset) {
       return false;
     }
@@ -146,20 +145,16 @@ export class EditManager {
       const timeout = this.currentAsset?.type === AssetTypeEnum.Video ? 30_000 : 10_000;
       const editCompleted = waitForWebsocketEvent('AssetEditReadyV2', (event) => event.asset.id === assetId, timeout);
 
-      await (edits.length === 0
-        ? removeAssetEdits({ id: assetId })
-        : editAsset({
-            id: assetId,
-            assetEditsCreateDto: {
-              edits,
-            },
-          }));
+      const tool = this.selectedTool?.manager;
+      await (tool?.save ? tool.save(assetId) : save(assetId, edits));
 
       await editCompleted;
 
       const refreshedAsset = await getAssetInfo({ id: assetId });
       eventManager.emit('AssetUpdate', refreshedAsset);
       eventManager.emit('AssetEditsApplied', assetId);
+      void queryClient.invalidateQueries({ queryKey: QueryKeys.assetOcr({ id: assetId }) });
+      void queryClient.invalidateQueries({ queryKey: QueryKeys.faces({ id: assetId }) });
 
       toastManager.primary(t('editor_edits_applied_success'));
       this.hasAppliedEdits = true;

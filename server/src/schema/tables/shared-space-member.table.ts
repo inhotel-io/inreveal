@@ -4,13 +4,13 @@ import {
   Column,
   CreateDateColumn,
   ForeignKeyColumn,
-  Generated,
   Table,
   Timestamp,
   UpdateDateColumn,
+  type Generated,
 } from '@immich/sql-tools';
-import { CreateIdColumn, UpdatedAtTrigger, UpdateIdColumn } from 'src/decorators';
-import { SharedSpaceRole } from 'src/enum';
+import { CreateIdColumn, UpdateIdColumn, UpdatedAtTrigger } from 'src/decorators.js';
+import { SharedSpaceRole } from 'src/enum.js';
 import {
   shared_space_member_after_insert,
   shared_space_member_after_insert_album,
@@ -18,9 +18,9 @@ import {
   shared_space_member_delete_album_audit,
   shared_space_member_delete_audit,
   shared_space_member_delete_library_audit,
-} from 'src/schema/functions';
-import { SharedSpaceTable } from 'src/schema/tables/shared-space.table';
-import { UserTable } from 'src/schema/tables/user.table';
+} from 'src/schema/functions.js';
+import { SharedSpaceTable } from 'src/schema/tables/shared-space.table.js';
+import { UserTable } from 'src/schema/tables/user.table.js';
 
 @Table('shared_space_member')
 @UpdatedAtTrigger('shared_space_member_updatedAt')
@@ -98,6 +98,10 @@ export class SharedSpaceMemberTable {
 
   @Column({ type: 'boolean', default: true })
   sharePersonMetadata!: Generated<boolean>;
+
+  // Shared favorites: this member's hearts on the Space's photos are visible to the other members. Off by default.
+  @Column({ type: 'boolean', default: false })
+  shareFavorites!: Generated<boolean>;
 
   @Column({ type: 'timestamp with time zone', nullable: true })
   lastViewedAt!: Timestamp | null;

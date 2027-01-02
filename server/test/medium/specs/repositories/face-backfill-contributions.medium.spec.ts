@@ -1,14 +1,14 @@
 // P1-7 (#752): faces on contributed-only assets must be selectable as projection targets and by
 // the link-time face-sync pager. Face fixtures are seeded with direct inserts (no factory).
 import { Kysely } from 'kysely';
-import { AssetVisibility, SharedSpaceRole } from 'src/enum';
-import { AssetRepository } from 'src/repositories/asset.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { DB } from 'src/schema';
-import { BaseService } from 'src/services/base.service';
-import { newMediumService } from 'test/medium.factory';
-import { getKyselyDB } from 'test/utils';
+import { AssetVisibility, SharedSpaceRole } from 'src/enum.js';
+import { GalleryAssetRepository } from 'src/gallery/repositories/gallery-asset.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { DB } from 'src/schema/index.js';
+import { BaseService } from 'src/services/base.service.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let db: Kysely<DB>;
 
@@ -32,7 +32,7 @@ const seedContributionWithFace = async (ctx: ReturnType<typeof setup>['ctx']) =>
   await ctx.newAlbumSpaceAsset({ albumId: album.id, assetId: asset.id, spaceId: space.id });
   // named face + identity — the CTE requires asset_face.personId NOT NULL + face_identity_face
   const { person } = await ctx.newPerson({ ownerId: carol.id });
-  const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personId: person.id });
+  const { assetFace } = await ctx.newAssetFace({ assetId: asset.id, personGroupId: person.personGroupId });
   const identity = await ctx.database
     .insertInto('face_identity')
     .values({ type: 'person' })
@@ -57,7 +57,7 @@ describe('P1-7: contributed-only assets in the face pipeline', () => {
   it('getByAlbumIdWithFaces pages a contributed asset for its tether space (re-link face sync, D1-b)', async () => {
     const { ctx } = setup();
     const s = await seedContributionWithFace(ctx);
-    const sut = ctx.get(AssetRepository);
+    const sut = ctx.get(GalleryAssetRepository);
     const rows = await sut.getByAlbumIdWithFaces(s.album.id, s.space.id);
     expect(rows.map((r) => r.id)).toContain(s.asset.id);
   });
@@ -69,7 +69,7 @@ describe('P1-7: contributed-only assets in the face pipeline', () => {
     const s = await seedContributionWithFace(ctx);
     const { space: other } = await ctx.newSharedSpace({ createdById: s.owner.id, faceRecognitionEnabled: true });
     await ctx.newSharedSpaceAlbum({ spaceId: other.id, albumId: s.album.id });
-    const sut = ctx.get(AssetRepository);
+    const sut = ctx.get(GalleryAssetRepository);
     const rows = await sut.getByAlbumIdWithFaces(s.album.id, other.id);
     expect(rows.map((r) => r.id)).not.toContain(s.asset.id);
   });

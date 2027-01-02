@@ -1,9 +1,11 @@
+import 'dart:async';
+
 import 'package:collection/collection.dart';
-import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
+import 'package:immich_mobile/generated/translations.g.dart';
 
 class DropdownSearchMenu<T> extends HookWidget {
   const DropdownSearchMenu({
@@ -29,9 +31,7 @@ class DropdownSearchMenu<T> extends HookWidget {
 
   @override
   Widget build(BuildContext context) {
-    final selectedItem = useState<DropdownMenuEntry<T>?>(
-      dropdownMenuEntries.firstWhereOrNull((item) => item.value == initialSelection),
-    );
+    final selectedItem = dropdownMenuEntries.firstWhereOrNull((item) => item.value == initialSelection);
     final showTimeZoneDropdown = useState<bool>(false);
 
     final effectiveConstraints =
@@ -52,8 +52,8 @@ class DropdownSearchMenu<T> extends HookWidget {
           onTap: () => showTimeZoneDropdown.value = true,
           child: InputDecorator(
             decoration: inputDecoration,
-            child: selectedItem.value != null
-                ? Text(selectedItem.value!.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: textStyle)
+            child: selectedItem != null
+                ? Text(selectedItem.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: textStyle)
                 : null,
           ),
         ),
@@ -70,7 +70,6 @@ class DropdownSearchMenu<T> extends HookWidget {
           );
         },
         onSelected: (option) {
-          selectedItem.value = option;
           showTimeZoneDropdown.value = false;
           onSelected?.call(option.value);
         },
@@ -79,7 +78,7 @@ class DropdownSearchMenu<T> extends HookWidget {
             autofocus: true,
             focusNode: focusNode,
             controller: textEditingController,
-            decoration: inputDecoration.copyWith(hintText: "search_timezone".tr()),
+            decoration: inputDecoration.copyWith(hintText: context.t.search_timezone),
             maxLines: 1,
             style: context.textTheme.bodyMedium,
             expands: false,
@@ -114,7 +113,7 @@ class DropdownSearchMenu<T> extends HookWidget {
                           final bool highlight = AutocompleteHighlightedOption.of(context) == index;
                           if (highlight) {
                             SchedulerBinding.instance.addPostFrameCallback((Duration timeStamp) {
-                              Scrollable.ensureVisible(context, alignment: 0.5);
+                              unawaited(Scrollable.ensureVisible(context, alignment: 0.5));
                             }, debugLabel: 'AutocompleteOptions.ensureVisible');
                           }
                           return Container(

@@ -1,16 +1,53 @@
+import { ProjectionType } from '#lib/constants.ts';
+import type { OnFavorite } from '#lib/gallery/actions/on-archive.ts';
 import {
-  AssetEditAction,
+  getGalleryAssetActions,
+  getGalleryAssetBulkActions,
+  type GalleryAssetActionOptions,
+  type GalleryAssetBulkActionOptions,
+} from '#lib/gallery/asset-actions.ts';
+import { updateAssetFavoritesMutation } from '#lib/gallery/favorites/favorite.query.ts';
+import { resetLibraryView } from '#lib/gallery/library-view/library-view.svelte.ts';
+import { animateRemoval } from '#lib/gallery/motion/index.ts';
+import { assetMultiSelectManager } from '#lib/managers/asset-multi-select-manager.svelte.ts';
+import { assetViewerManager } from '#lib/managers/asset-viewer-manager.svelte.ts';
+import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+import { eventManager } from '#lib/managers/event-manager.svelte.ts';
+import { featureFlagsManager } from '#lib/managers/feature-flags-manager.svelte.ts';
+import type { TimelineAsset } from '#lib/managers/timeline-manager/types.ts';
+import AssetAddToAlbumModal from '#lib/modals/AssetAddToAlbumModal.svelte';
+import AssetDeleteConfirmModal from '#lib/modals/AssetDeleteConfirmModal.svelte';
+import AssetSelectionChangeDateModal from '#lib/modals/AssetSelectionChangeDateModal.svelte';
+import AssetTagModal from '#lib/modals/AssetTagModal.svelte';
+import AssetUpdateDescriptionConfirmModal from '#lib/modals/AssetUpdateDescriptionConfirmModal.svelte';
+import GeolocationPointPickerModal from '#lib/modals/GeolocationPointPickerModal.svelte';
+import ProfileImageCropperModal from '#lib/modals/ProfileImageCropperModal.svelte';
+import SharedLinkCreateModal from '#lib/modals/SharedLinkCreateModal.svelte';
+import { removeAssetFromAlbumMutation } from '#lib/queries/album.query.ts';
+import {
+  deleteAssetsMutation,
+  getAssetInfoQuery,
+  runAssetJobsMutation,
+  updateAssetMutation,
+  updateAssetsMutation,
+} from '#lib/queries/asset.query.ts';
+import { executeMutation, queryClient, readPreloadedQuery, type ConfirmOptions } from '#lib/queries/client.ts';
+import { getUserConfigQuery } from '#lib/queries/config-user.query.ts';
+import { restoreAssetsMutation } from '#lib/queries/trash.query.ts';
+import { Route } from '#lib/route.ts';
+import { showDeleteModal } from '#lib/stores/preferences.store.ts';
+import { SlideshowState, slideshowStore } from '#lib/stores/slideshow.store.ts';
+import type { LatLng } from '#lib/types.ts';
+import { downloadUrl, getAssetMediaUrl, getSharedLink } from '#lib/utils.ts';
+import { delay, getOwnedAssetsWithWarning } from '#lib/utils/asset-utils.ts';
+import { handleError } from '#lib/utils/handle-error.ts';
+import { getFormatter } from '#lib/utils/i18n.ts';
+import { fromTimelinePlainDateTime, toTimelineAsset } from '#lib/utils/timeline-util.ts';
+import {
   AssetJobName,
-  AssetMediaSize,
   AssetTypeEnum,
   AssetVisibility,
-  editAsset,
-  getAssetEdits,
-  getAssetInfo,
-  removeAssetEdits,
-  runAssetJobs,
-  updateAsset,
-  type AssetEditActionItemDto,
+  type AlbumResponseDto,
   type AssetJobsDto,
   type AssetResponseDto,
 } from '@immich/sdk';
@@ -18,65 +55,55 @@ import { modalManager, toastManager, type ActionItem } from '@immich/ui';
 import {
   mdiAccountCircleOutline,
   mdiAlertOutline,
+  mdiArchiveArrowDownOutline,
+  mdiArchiveArrowUpOutline,
+  mdiCalendarEditOutline,
   mdiCogRefreshOutline,
   mdiCompare,
   mdiContentCopy,
   mdiDatabaseRefreshOutline,
+  mdiDeleteForeverOutline,
+  mdiDeleteOutline,
   mdiDownload,
   mdiDownloadBox,
   mdiFaceRecognition,
   mdiHeadSyncOutline,
   mdiHeart,
+  mdiHeartMinusOutline,
   mdiHeartOutline,
+  mdiHistory,
   mdiImageRefreshOutline,
+  mdiImageRemoveOutline,
   mdiImageSearch,
   mdiInformationOutline,
+  mdiLockOpenVariantOutline,
+  mdiLockOutline,
   mdiMagnifyMinusOutline,
   mdiMagnifyPlusOutline,
+  mdiMapMarkerMultipleOutline,
   mdiMotionPauseOutline,
   mdiMotionPlayOutline,
   mdiPlus,
   mdiPresentationPlay,
-  mdiRotateLeft,
-  mdiRotateRight,
   mdiShareVariantOutline,
+  mdiTagMultipleOutline,
   mdiTagPlusOutline,
+  mdiText,
   mdiTune,
 } from '@mdi/js';
-import type { MessageFormatter } from 'svelte-i18n';
+import { DateTime } from 'luxon';
+import { type MessageFormatter } from 'svelte-i18n';
+import { get } from 'svelte/store';
 import { goto } from '$app/navigation';
-import { ProjectionType } from '$lib/constants';
-import { assetMultiSelectManager } from '$lib/managers/asset-multi-select-manager.svelte';
-import { assetViewerManager } from '$lib/managers/asset-viewer-manager.svelte';
-import { authManager } from '$lib/managers/auth-manager.svelte';
-import { eventManager } from '$lib/managers/event-manager.svelte';
-import { featureFlagsManager } from '$lib/managers/feature-flags-manager.svelte';
-import AssetAddToCollectionModal from '$lib/modals/AssetAddToCollectionModal.svelte';
-import AssetTagModal from '$lib/modals/AssetTagModal.svelte';
-import ProfileImageCropperModal from '$lib/modals/ProfileImageCropperModal.svelte';
-import SharedLinkCreateModal from '$lib/modals/SharedLinkCreateModal.svelte';
-import { Route } from '$lib/route';
-import { SlideshowState, slideshowStore } from '$lib/stores/slideshow.store';
-import { waitForWebsocketEvent } from '$lib/stores/websocket';
-import { getAssetMediaUrl, getSharedLink, sleep } from '$lib/utils';
-import { downloadUrl } from '$lib/utils';
-import { handleError } from '$lib/utils/handle-error';
-import { getFormatter } from '$lib/utils/i18n';
 
 export const getAssetBulkActions = (
   $t: MessageFormatter,
-  {
-    restrictToSpaceId,
-  }: {
-    /**
-     * Set when the selection contains assets the user does not own: the add-to-collection
-     * picker then offers only albums linked to this space, because those are the only targets
-     * that can accept the non-owned assets (#764 contribution).
-     */
-    restrictToSpaceId?: string;
-  } = {},
+  album?: AlbumResponseDto,
+  gallery?: GalleryAssetBulkActionOptions,
 ) => {
+  const assetIds = assetMultiSelectManager.assets.map((asset) => asset.id);
   const ownedAssets = assetMultiSelectManager.ownedAssets;
+  const isAlbumOwner = album?.albumUsers[0].user.id === authManager.user.id;
 
   const onAction = async (name: AssetJobName) => {
     await handleRunAssetJob({ name, assetIds: ownedAssets.map(({ id }) => id) });
@@ -84,14 +111,119 @@ export const getAssetBulkActions = (
   };
 
   const AddToAlbum: ActionItem = {
-    title: $t('add_to_album_or_space'),
+    title: $t('add_to_album'),
     icon: mdiPlus,
     shortcuts: [{ key: 'l' }],
+    onAction: () => modalManager.show(AssetAddToAlbumModal, { assetIds }),
+  };
+
+  const Archive: ActionItem = {
+    title: $t('to_archive'),
+    icon: mdiArchiveArrowDownOutline,
+    shortcuts: [{ key: 'a', shift: true }],
+    $if: () => assetMultiSelectManager.isAllUserOwned && !assetMultiSelectManager.isAllArchived,
     onAction: () =>
-      modalManager.show(AssetAddToCollectionModal, {
-        assetIds: assetMultiSelectManager.assets.map((asset) => asset.id),
-        restrictToSpaceId,
-      }),
+      handleSetVisibility(
+        ownedAssets.filter((asset) => asset.visibility !== AssetVisibility.Archive),
+        AssetVisibility.Archive,
+      ),
+  };
+
+  const ChangeDate: ActionItem = {
+    title: $t('change_date'),
+    icon: mdiCalendarEditOutline,
+    onAction: async () => {
+      const initialDate =
+        ownedAssets.length === 1 ? fromTimelinePlainDateTime(ownedAssets[0].localDateTime) : DateTime.now();
+      if (await modalManager.show(AssetSelectionChangeDateModal, { initialDate, assets: ownedAssets })) {
+        assetMultiSelectManager.clear();
+      }
+    },
+  };
+
+  const ChangeDescription: ActionItem = {
+    title: $t('change_description'),
+    icon: mdiText,
+    onAction: async () => {
+      const description = (await modalManager.show(AssetUpdateDescriptionConfirmModal, {})) as string | undefined;
+      if (!description) {
+        return;
+      }
+
+      const ids = getOwnedAssetsWithWarning(assetMultiSelectManager.assets, authManager.user);
+      await executeMutation(
+        () => updateAssetsMutation({ error: { toast: 'errors.unable_to_change_description' } }),
+        [{ assetBulkUpdateDto: { ids, description } }],
+        { onSuccess: () => assetMultiSelectManager.clear() },
+      );
+    },
+  };
+
+  const ChangeLocation: ActionItem = {
+    title: $t('change_location'),
+    icon: mdiMapMarkerMultipleOutline,
+    onAction: async () => {
+      const point = (await modalManager.show(GeolocationPointPickerModal, {})) as LatLng | undefined;
+      if (!point) {
+        return;
+      }
+
+      const ids = getOwnedAssetsWithWarning(assetMultiSelectManager.assets, authManager.user);
+      await executeMutation(
+        () => updateAssetsMutation({ success: { toast: true }, error: { toast: 'errors.unable_to_update_location' } }),
+        [{ assetBulkUpdateDto: { ids, latitude: point.lat, longitude: point.lng } }],
+        { onSuccess: () => assetMultiSelectManager.clear() },
+      );
+    },
+  };
+
+  const CreateSharedLink: ActionItem = {
+    title: $t('share'),
+    icon: mdiShareVariantOutline,
+    onAction: () => modalManager.show(SharedLinkCreateModal, { assetIds }),
+  };
+
+  // Gallery #763: favorites are per user, so these are not limited to the caller's own assets.
+  const Favorite: ActionItem = {
+    title: $t('to_favorite'),
+    icon: mdiHeartOutline,
+    $if: () => !assetMultiSelectManager.isAllFavorite,
+    onAction: () => handleFavoriteAssets(assetMultiSelectManager.assets, true),
+  };
+
+  const RemoveFromAlbum: ActionItem = {
+    title: $t('remove_from_album'),
+    icon: mdiImageRemoveOutline,
+    shortcuts: [{ key: 'l', shift: true }],
+    $if: () => !!album && (isAlbumOwner || assetMultiSelectManager.isAllUserOwned),
+    onAction: () => handleBulkRemoveAssetsFromAlbum(assetIds, album!),
+  };
+
+  const Tag: ActionItem = {
+    title: $t('tag_add_edit'),
+    icon: mdiTagMultipleOutline,
+    $if: () => authManager.preferences.tags.enabled && assetMultiSelectManager.isAllUserOwned,
+    onAction: async () => {
+      if (await modalManager.show(AssetTagModal, { assetIds })) {
+        assetMultiSelectManager.clear();
+      }
+    },
+    shortcuts: { key: 't' },
+  };
+
+  const Unarchive: ActionItem = {
+    title: $t('unarchive'),
+    icon: mdiArchiveArrowUpOutline,
+    shortcuts: [{ key: 'a', shift: true }],
+    $if: () => assetMultiSelectManager.isAllUserOwned && assetMultiSelectManager.isAllArchived,
+    onAction: () => handleSetVisibility(ownedAssets, AssetVisibility.Timeline),
+  };
+
+  const Unfavorite: ActionItem = {
+    title: $t('remove_from_favorites'),
+    icon: mdiHeartMinusOutline,
+    $if: () => assetMultiSelectManager.isAllFavorite,
+    onAction: () => handleFavoriteAssets(assetMultiSelectManager.assets, false),
   };
 
   const RefreshFacesJob: ActionItem = {
@@ -119,51 +251,43 @@ export const getAssetBulkActions = (
     $if: () => ownedAssets.every((asset) => asset.isVideo),
   };
 
-  return { AddToAlbum, RefreshFacesJob, RefreshMetadataJob, RegenerateThumbnailJob, TranscodeVideoJob };
+  return getGalleryAssetBulkActions($t, gallery, {
+    AddToAlbum,
+    Archive,
+    ChangeDate,
+    ChangeDescription,
+    ChangeLocation,
+    CreateSharedLink,
+    Favorite,
+    RemoveFromAlbum,
+    Tag,
+    Unarchive,
+    Unfavorite,
+    RefreshFacesJob,
+    RefreshMetadataJob,
+    RegenerateThumbnailJob,
+    TranscodeVideoJob,
+  });
 };
 
 export const getAssetActions = (
   $t: MessageFormatter,
   asset: AssetResponseDto & { stackPrimaryAssetId?: string },
-  {
-    space,
-  }: {
-    /**
-     * The shared space this asset is being viewed through, when the viewer sits on a space
-     * surface. Drives the add-to-album gating below; absent everywhere else.
-     */
-    space?: { id: string; canWrite: boolean };
-  } = {},
+  album?: AlbumResponseDto,
+  gallery?: GalleryAssetActionOptions,
 ) => {
   const sharedLink = getSharedLink();
   const authUser = authManager.authenticated ? authManager.user : undefined;
   const isOwner = !!(authUser && authUser.id === asset.ownerId);
-  const smartSearchEnabled = featureFlagsManager.value.smartSearch;
-
-  // Server-side `Permission.AssetShare` is owner ∪ partner only, so album or space membership grants
-  // no share access. Gating on `authUser` alone offered a shared-album/space viewer a button that
-  // `POST /shared-links` then rejected with "Not found or no asset.share access" (#871).
-  //
-  // `|| !asset.ownerId`: a `showMetadata: false` shared link returns SanitizedAssetResponseDto, which
-  // omits `ownerId` altogether, so ownership is unknowable client-side there — treat unknown as
-  // shareable rather than hiding the button from the owner of the asset they linked.
-  const canShare = !!authUser && (isOwner || !asset.ownerId);
-
-  // #889: an asset the caller does not own reaches an album only through the #764 contribution
-  // path, which the server accepts solely for albums linked to a space where the caller is
-  // Owner/Editor. Offering the ordinary picker there lists nothing but targets the server must
-  // reject, so on a space surface the picker is narrowed to that space's albums — and dropped
-  // entirely for a space Viewer, who has no contribution path at all. Mirrors the multi-select
-  // rule in `getSelectionCapabilities`. Off a space surface `space` is undefined and nothing
-  // changes: partner-shared assets do land in the caller's own album (Permission.AssetShare),
-  // and the viewer cannot evaluate that from the DTO.
-  const canAddToAlbum = isOwner || space === undefined || space.canWrite;
-  const restrictToSpaceId = !isOwner && space?.canWrite ? space.id : undefined;
+  const isAlbumOwner = !!(authUser && authUser.id === album?.albumUsers.at(0)?.user.id);
+  const smartSearchEnabled = !!authUser && readPreloadedQuery(getUserConfigQuery()).machineLearning.clip.enabled;
+  const isLocked = asset.visibility === AssetVisibility.Locked;
+  const isDeletePermanent = asset.isTrashed || !featureFlagsManager.value.trash;
 
   const Share: ActionItem = {
     title: $t('share'),
     icon: mdiShareVariantOutline,
-    $if: () => canShare && !asset.isTrashed && asset.visibility !== AssetVisibility.Locked,
+    $if: () => !!(authUser && !asset.isTrashed && asset.visibility !== AssetVisibility.Locked),
     onAction: () => modalManager.show(SharedLinkCreateModal, { assetIds: [asset.id] }),
   };
 
@@ -228,19 +352,35 @@ export const getAssetActions = (
     shortcuts: [{ key: 'f' }],
   };
 
+  const Rate: ActionItem = {
+    title: $t('rate_asset'),
+    description: $t('rate_asset_description'),
+    $if: () => isOwner && authManager.preferences.ratings.enabled,
+    onAction: ({ event }) => handleRate(asset, event instanceof KeyboardEvent ? Number(event.key) : NaN),
+    shortcuts: [0, 1, 2, 3, 4, 5].map((key) => ({ key: String(key) })),
+  };
+
   const AddToAlbum: ActionItem = {
-    title: $t('add_to_album_or_space'),
+    title: $t('add_to_album'),
     icon: mdiPlus,
     shortcuts: [{ key: 'l' }],
-    $if: () => canAddToAlbum && asset.visibility !== AssetVisibility.Locked && !asset.isTrashed,
-    onAction: () => modalManager.show(AssetAddToCollectionModal, { assetIds: [asset.id], restrictToSpaceId }),
+    $if: () => asset.visibility !== AssetVisibility.Locked && !asset.isTrashed,
+    onAction: () => modalManager.show(AssetAddToAlbumModal, { assetIds: [asset.id] }),
+  };
+
+  const RemoveFromAlbum: ActionItem = {
+    title: $t('remove_from_album'),
+    icon: mdiImageRemoveOutline,
+    shortcuts: [{ key: 'l', shift: true }],
+    $if: () => !!album && (isOwner || isAlbumOwner),
+    onAction: () => handleRemoveAssetsFromAlbum([asset.id], album!),
   };
 
   const Offline: ActionItem = {
     title: $t('asset_offline'),
     icon: mdiAlertOutline,
     color: 'danger',
-    $if: () => !!asset.isOffline,
+    $if: () => asset.isOffline,
     onAction: () => assetViewerManager.toggleDetailPanel(),
   };
 
@@ -281,29 +421,6 @@ export const getAssetActions = (
     shortcuts: { key: 't' },
   };
 
-  const canEditImage = () =>
-    !sharedLink &&
-    isOwner &&
-    asset.type === AssetTypeEnum.Image &&
-    !asset.livePhotoVideoId &&
-    asset.exifInfo?.projectionType !== ProjectionType.EQUIRECTANGULAR &&
-    !asset.originalPath.toLowerCase().endsWith('.insp') &&
-    !asset.originalPath.toLowerCase().endsWith('.gif') &&
-    !asset.originalPath.toLowerCase().endsWith('.svg');
-
-  const canEditVideo = () => {
-    if (sharedLink || !isOwner || asset.type !== AssetTypeEnum.Video || asset.livePhotoVideoId) {
-      return false;
-    }
-    // Duration must be known and >= 2 seconds
-    if (!asset.duration) {
-      return false;
-    }
-    return asset.duration >= 2000;
-  };
-
-  const canEdit = () => canEditImage() || canEditVideo();
-
   const TagPeople: ActionItem = {
     title: $t('tag_people'),
     icon: mdiFaceRecognition,
@@ -315,9 +432,70 @@ export const getAssetActions = (
   const Edit: ActionItem = {
     title: $t('editor'),
     icon: mdiTune,
-    $if: canEdit,
+    $if: () =>
+      !sharedLink &&
+      isOwner &&
+      asset.type === AssetTypeEnum.Image &&
+      !asset.livePhotoVideoId &&
+      asset.exifInfo?.projectionType !== ProjectionType.EQUIRECTANGULAR &&
+      !asset.originalPath.toLowerCase().endsWith('.insp') &&
+      !asset.originalPath.toLowerCase().endsWith('.gif') &&
+      !asset.originalPath.toLowerCase().endsWith('.svg'),
     onAction: () => assetViewerManager.openEditor(),
     shortcuts: [{ key: 'e' }],
+  };
+
+  const Trash: ActionItem = {
+    title: $t('delete'),
+    icon: mdiDeleteOutline,
+    $if: () => isOwner && !isDeletePermanent,
+    onAction: ({ event }) => (isShiftDelete(event) ? handlePermanentlyDelete(asset) : handleTrash(asset)),
+    shortcuts: [{ key: 'Delete' }, { key: 'Delete', shift: true }],
+  };
+
+  const PermanentlyDelete: ActionItem = {
+    title: $t('permanently_delete'),
+    icon: mdiDeleteForeverOutline,
+    $if: () => isOwner && isDeletePermanent,
+    onAction: () => handlePermanentlyDelete(asset),
+    shortcuts: [{ key: 'Delete' }, { key: 'Delete', shift: true }],
+  };
+
+  const Restore: ActionItem = {
+    title: $t('restore'),
+    icon: mdiHistory,
+    $if: () => !sharedLink && !isLocked && asset.isTrashed,
+    onAction: () => handleRestore(asset),
+  };
+
+  const Archive: ActionItem = {
+    title: $t('to_archive'),
+    icon: mdiArchiveArrowDownOutline,
+    $if: () => !sharedLink && isOwner && !isLocked && !asset.isArchived,
+    onAction: () => handleArchive(asset),
+    shortcuts: [{ key: 'a', shift: true }],
+  };
+
+  const Unarchive: ActionItem = {
+    title: $t('unarchive'),
+    icon: mdiArchiveArrowUpOutline,
+    $if: () => !sharedLink && isOwner && !isLocked && asset.isArchived,
+    onAction: () => handleUnarchive(asset),
+    shortcuts: [{ key: 'a', shift: true }],
+  };
+
+  const Lock: ActionItem = {
+    title: $t('move_to_locked_folder'),
+    icon: mdiLockOutline,
+    $if: () => !sharedLink && isOwner && !asset.isTrashed && !isLocked,
+    onAction: () => handleToggleLocked(asset),
+  };
+
+  const Unlock: ActionItem = {
+    title: $t('move_off_locked_folder'),
+    icon: mdiLockOpenVariantOutline,
+    $if: () => !sharedLink && isOwner && !asset.isTrashed && isLocked,
+    onAction: () => handleToggleLocked(asset),
   };
 
   const SetProfilePicture: ActionItem = {
@@ -331,7 +509,10 @@ export const getAssetActions = (
     title: $t('view_in_timeline'),
     icon: mdiImageSearch,
     $if: () => isOwner && asset.visibility !== AssetVisibility.Locked && !asset.isArchived && !asset.isTrashed,
-    onAction: () => goto(Route.photos({ at: asset.stackPrimaryAssetId ?? asset.id })),
+    onAction: () => {
+      resetLibraryView();
+      return goto(Route.photos({ at: asset.stackPrimaryAssetId ?? asset.id }));
+    },
   };
 
   const ViewSimilar: ActionItem = {
@@ -339,28 +520,7 @@ export const getAssetActions = (
     icon: mdiCompare,
     $if: () =>
       asset.visibility !== AssetVisibility.Locked && !asset.isArchived && !asset.isTrashed && smartSearchEnabled,
-    onAction: () => goto(Route.search({ queryAssetId: asset.stackPrimaryAssetId ?? asset.id })),
-  };
-
-  const RotateRight: ActionItem = {
-    title: $t('rotate_right'),
-    icon: mdiRotateRight,
-    $if: canEditImage,
-    onAction: () => handleQuickRotate(asset, 90),
-  };
-
-  const RotateLeft: ActionItem = {
-    title: $t('rotate_left'),
-    icon: mdiRotateLeft,
-    $if: canEditImage,
-    onAction: () => handleQuickRotate(asset, 270),
-  };
-
-  const Rotate180: ActionItem = {
-    title: $t('rotate_180'),
-    icon: mdiRotateRight,
-    $if: canEditImage,
-    onAction: () => handleQuickRotate(asset, 180),
+    href: Route.photos({ similar: asset.stackPrimaryAssetId ?? asset.id }),
   };
 
   const RefreshFacesJob: ActionItem = {
@@ -388,7 +548,7 @@ export const getAssetActions = (
     $if: () => asset.type === AssetTypeEnum.Video,
   };
 
-  return {
+  return getGalleryAssetActions($t, asset, gallery, {
     Share,
     Download,
     DownloadOriginal,
@@ -397,27 +557,33 @@ export const getAssetActions = (
     Info,
     Favorite,
     Unfavorite,
+    Rate,
     PlayMotionPhoto,
     StopMotionPhoto,
     PlaySlideshow,
     AddToAlbum,
+    RemoveFromAlbum,
     ZoomIn,
     ZoomOut,
     Copy,
     Tag,
     TagPeople,
     Edit,
+    Trash,
+    PermanentlyDelete,
+    Restore,
+    Archive,
+    Unarchive,
+    Lock,
+    Unlock,
     SetProfilePicture,
     ViewInTimeline,
     ViewSimilar,
-    RotateRight,
-    RotateLeft,
-    Rotate180,
     RefreshFacesJob,
     RefreshMetadataJob,
     RegenerateThumbnailJob,
     TranscodeVideoJob,
-  };
+  });
 };
 
 export const handleDownloadAsset = async (asset: AssetResponseDto, { edited }: { edited: boolean }) => {
@@ -436,7 +602,9 @@ export const handleDownloadAsset = async (asset: AssetResponseDto, { edited }: {
   };
 
   if (asset.livePhotoVideoId) {
-    const motionAsset = await getAssetInfo({ ...authManager.params, id: asset.livePhotoVideoId });
+    const motionAsset = await queryClient.query(
+      getAssetInfoQuery({ ...authManager.params, id: asset.livePhotoVideoId }),
+    );
     if (
       !isAndroidMotionVideo(motionAsset) ||
       (authManager.authenticated && authManager.preferences.download.includeEmbeddedVideos)
@@ -458,40 +626,280 @@ export const handleDownloadAsset = async (asset: AssetResponseDto, { edited }: {
   for (const [i, { filename, id, cacheKey }] of assets.entries()) {
     if (i !== 0) {
       // play nice with Safari
-      await sleep(500);
+      await delay(500);
     }
 
     try {
       toastManager.primary($t('downloading_asset_filename', { values: { filename } }));
-      downloadUrl(getAssetMediaUrl({ id, size: AssetMediaSize.Original, edited, cacheKey, download: true }), filename);
+      downloadUrl(getAssetMediaUrl({ id, size: 'original', edited, cacheKey, download: true }), filename);
     } catch (error) {
       handleError(error, $t('errors.error_downloading', { values: { filename } }));
     }
   }
 };
 
-const handleFavorite = async (asset: AssetResponseDto) => {
+const handleFavorite = (asset: AssetResponseDto) =>
+  executeMutation(
+    () =>
+      updateAssetMutation({
+        success: { toast: 'added_to_favorites' },
+        error: { toast: 'errors.unable_to_add_remove_favorites', values: { favorite: asset.isFavorite } },
+      }),
+    [{ id: asset.id, updateAssetDto: { isFavorite: true } }],
+  );
+
+const handleUnfavorite = (asset: AssetResponseDto) =>
+  executeMutation(
+    () =>
+      updateAssetMutation({
+        success: { toast: 'removed_from_favorites' },
+        error: { toast: 'errors.unable_to_add_remove_favorites', values: { favorite: asset.isFavorite } },
+      }),
+    [{ id: asset.id, updateAssetDto: { isFavorite: false } }],
+  );
+
+const isShiftDelete = (event: Event) => event instanceof KeyboardEvent && event.key === 'Delete' && event.shiftKey;
+
+const handleTrash = async (asset: AssetResponseDto) => {
+  assetViewerManager.emit('AssetLeave', { asset, reason: 'trash' });
   const $t = await getFormatter();
 
-  try {
-    const response = await updateAsset({ id: asset.id, updateAssetDto: { isFavorite: true } });
-    toastManager.primary($t('added_to_favorites'));
-    eventManager.emit('AssetUpdate', response);
-  } catch (error) {
-    handleError(error, $t('errors.unable_to_add_remove_favorites', { values: { favorite: asset.isFavorite } }));
-  }
+  await executeMutation(deleteAssetsMutation, [{ assetBulkDeleteDto: { ids: [asset.id], force: false } }], {
+    onSuccess: () =>
+      toastManager.primary(
+        {
+          description: $t('assets_trashed_count', { values: { count: 1 } }),
+          button: assetViewerManager.hasListeners('AssetReturn')
+            ? { label: $t('undo'), color: 'secondary', onclick: () => handleUndoTrash(asset) }
+            : undefined,
+        },
+        { timeout: 5000 },
+      ),
+  });
 };
 
-const handleUnfavorite = async (asset: AssetResponseDto) => {
+const handleUndoTrash = (asset: AssetResponseDto) =>
+  executeMutation(restoreAssetsMutation, [{ bulkIdsDto: { ids: [asset.id] } }], {
+    onSuccess: () => assetViewerManager.emit('AssetReturn', asset),
+  });
+
+const handlePermanentlyDelete = async (asset: AssetResponseDto) => {
+  if (get(showDeleteModal) && !(await modalManager.show(AssetDeleteConfirmModal, { size: 1 }))) {
+    return;
+  }
+
+  assetViewerManager.emit('AssetLeave', { asset, reason: 'delete' });
+  await executeMutation(
+    () =>
+      deleteAssetsMutation({
+        success: { toast: 'permanently_deleted_asset' },
+        error: { toast: 'errors.unable_to_delete_asset' },
+      }),
+    [{ assetBulkDeleteDto: { ids: [asset.id], force: true } }],
+  );
+};
+
+const handleRestore = async (asset: AssetResponseDto) => {
   const $t = await getFormatter();
 
-  try {
-    const response = await updateAsset({ id: asset.id, updateAssetDto: { isFavorite: false } });
-    toastManager.primary($t('removed_from_favorites'));
-    eventManager.emit('AssetUpdate', response);
-  } catch (error) {
-    handleError(error, $t('errors.unable_to_add_remove_favorites', { values: { favorite: asset.isFavorite } }));
+  await executeMutation(restoreAssetsMutation, [{ bulkIdsDto: { ids: [asset.id] } }], {
+    onSuccess: () => {
+      eventManager.emit('AssetsRestore', [asset.id]);
+      toastManager.primary($t('restored_asset'));
+    },
+  });
+};
+
+const handleArchive = async (asset: AssetResponseDto) => {
+  assetViewerManager.emit('AssetLeave', { asset, reason: 'archive' });
+  const $t = await getFormatter();
+
+  await executeMutation(
+    () => updateAssetMutation({ error: { toast: 'errors.unable_to_add_remove_archive', values: { archived: false } } }),
+    [{ id: asset.id, updateAssetDto: { visibility: AssetVisibility.Archive } }],
+    {
+      onSuccess: (response) => {
+        toastManager.primary({
+          description: $t('added_to_archive'),
+          button: (close) => ({
+            label: $t('undo'),
+            onclick: () => {
+              close();
+              void undoArchiveAssets([toTimelineAsset(response)]);
+            },
+          }),
+        });
+        eventManager.emit('AssetsArchive', [asset.id]);
+      },
+    },
+  );
+};
+
+const handleUnarchive = (asset: AssetResponseDto) =>
+  executeMutation(
+    () =>
+      updateAssetMutation({
+        success: { toast: 'removed_from_archive' },
+        error: { toast: 'errors.unable_to_add_remove_archive', values: { archived: true } },
+      }),
+    [{ id: asset.id, updateAssetDto: { visibility: AssetVisibility.Timeline } }],
+  );
+
+const handleToggleLocked = async (asset: AssetResponseDto) => {
+  const $t = await getFormatter();
+  const isLocked = asset.visibility === AssetVisibility.Locked;
+
+  const isConfirmed = await modalManager.showDialog({
+    title: isLocked ? $t('remove_from_locked_folder') : $t('move_to_locked_folder'),
+    prompt: isLocked ? $t('remove_from_locked_folder_confirmation') : $t('move_to_locked_folder_confirmation'),
+    confirmText: $t('move'),
+    confirmColor: isLocked ? 'danger' : 'primary',
+    icon: isLocked ? mdiLockOpenVariantOutline : mdiLockOutline,
+  });
+  if (!isConfirmed) {
+    return;
   }
+
+  const visibility = isLocked ? AssetVisibility.Timeline : AssetVisibility.Locked;
+  assetViewerManager.emit('AssetLeave', { asset, reason: isLocked ? 'unlock' : 'lock' });
+  await executeMutation(
+    () => updateAssetsMutation({ error: { toast: 'errors.unable_to_save_settings' } }),
+    [{ assetBulkUpdateDto: { ids: [asset.id], visibility } }],
+  );
+};
+
+export const handleFavoriteAssets = async (
+  selectedAssets: TimelineAsset[],
+  isFavorite: boolean,
+  onFavorite?: OnFavorite,
+) => {
+  const $t = await getFormatter();
+  const assets = selectedAssets.filter((asset) => asset.isFavorite !== isFavorite);
+  const ids = assets.map((asset) => asset.id);
+  if (ids.length === 0) {
+    return;
+  }
+
+  await executeMutation(
+    () =>
+      // Gallery #763: favorites are per user; this route also accepts assets the caller can only view.
+      updateAssetFavoritesMutation({
+        error: { toast: 'errors.unable_to_add_remove_favorites', values: { favorite: isFavorite } },
+      }),
+    [{ assetFavoriteUpdateDto: { ids, isFavorite } }],
+    {
+      onSuccess: () => {
+        for (const asset of assets) {
+          asset.isFavorite = isFavorite;
+        }
+        onFavorite?.(ids, isFavorite);
+        assetMultiSelectManager.clear();
+        toastManager.primary(
+          isFavorite
+            ? $t('added_to_favorites_count', { values: { count: ids.length } })
+            : $t('removed_from_favorites_count', { values: { count: ids.length } }),
+        );
+      },
+    },
+  );
+};
+
+const handleRate = async (asset: AssetResponseDto, rating: number) => {
+  const $t = await getFormatter();
+
+  if (Number.isNaN(rating)) {
+    toastManager.info($t('rate_asset_description'));
+    return;
+  }
+
+  const newRating = rating === 0 ? null : rating;
+  if (asset.exifInfo && asset.exifInfo.rating === newRating) {
+    return;
+  }
+
+  await executeMutation(
+    () => updateAssetMutation({ error: { toast: 'errors.unable_to_set_rating' } }),
+    [{ id: asset.id, updateAssetDto: { rating: newRating } }],
+  );
+};
+
+const handleSetVisibility = async (assets: TimelineAsset[], visibility: AssetVisibility) => {
+  const $t = await getFormatter();
+  const ids = assets.map((asset) => asset.id);
+  const archived = visibility === AssetVisibility.Archive;
+
+  await executeMutation(
+    () => updateAssetsMutation({ error: { toast: 'errors.unable_to_archive_unarchive', values: { archived } } }),
+    [{ assetBulkUpdateDto: { ids, visibility } }],
+    {
+      onSuccess: () => {
+        assetMultiSelectManager.clear();
+        if (!archived) {
+          toastManager.primary($t('unarchived_count', { values: { count: assets.length } }));
+          eventManager.emit('AssetsUnarchive', assets);
+          return;
+        }
+
+        animateRemoval(ids, 'archive');
+        toastManager.primary({
+          description: $t('archived_count', { values: { count: assets.length } }),
+          button: (close) => ({
+            label: $t('undo'),
+            onclick: () => {
+              close();
+              void undoArchiveAssets(assets);
+            },
+          }),
+        });
+        eventManager.emit('AssetsArchive', ids);
+      },
+    },
+  );
+};
+
+export const undoArchiveAssets = async (assets: TimelineAsset[]) => {
+  const $t = await getFormatter();
+
+  await executeMutation(
+    () => updateAssetsMutation({ error: { toast: 'errors.unable_to_archive_unarchive', values: { archived: false } } }),
+    [{ assetBulkUpdateDto: { ids: assets.map((a) => a.id), visibility: AssetVisibility.Timeline } }],
+    {
+      onSuccess: () => {
+        for (const asset of assets) {
+          asset.visibility = AssetVisibility.Timeline;
+        }
+        toastManager.success($t('unarchived_count', { values: { count: assets.length } }));
+        eventManager.emit('AssetsUnarchive', assets);
+        eventManager.emit('AssetsUndoArchive', assets);
+      },
+    },
+  );
+};
+
+const handleBulkRemoveAssetsFromAlbum = async (assetIds: string[], album: AlbumResponseDto) => {
+  const $t = await getFormatter();
+
+  await handleRemoveAssetsFromAlbum(assetIds, album, {
+    confirm: { prompt: $t('remove_assets_album_confirmation', { values: { count: assetIds.length } }) },
+    onSettled: () => assetMultiSelectManager.clear(),
+  });
+};
+
+const handleRemoveAssetsFromAlbum = async (
+  assetIds: string[],
+  album: AlbumResponseDto,
+  options: { confirm?: ConfirmOptions | false; onSettled?: () => void } = {},
+) => {
+  const $t = await getFormatter();
+
+  await executeMutation(removeAssetFromAlbumMutation, [{ id: album.id, bulkIdsDto: { ids: assetIds } }], {
+    ...options,
+    onSuccess: (results) => {
+      const count = results.filter(({ success }) => success).length;
+      toastManager.primary($t('assets_removed_count', { values: { count } }));
+      eventManager.emit('AlbumRemoveAssets', { assetIds, albumIds: [album.id] });
+    },
+  });
 };
 
 const getAssetJobMessage = ($t: MessageFormatter, job: AssetJobName) => {
@@ -508,54 +916,7 @@ const getAssetJobMessage = ($t: MessageFormatter, job: AssetJobName) => {
 const handleRunAssetJob = async (dto: AssetJobsDto) => {
   const $t = await getFormatter();
 
-  try {
-    await runAssetJobs({ assetJobsDto: dto });
-    toastManager.primary(getAssetJobMessage($t, dto.name));
-  } catch (error) {
-    handleError(error, $t('errors.unable_to_submit_job'));
-  }
-};
-
-export const normalizeAngle = (angle: number): number => ((angle % 360) + 360) % 360;
-
-export const mergeRotation = (
-  existingEdits: AssetEditActionItemDto[],
-  additionalAngle: number,
-): AssetEditActionItemDto[] => {
-  const otherEdits = existingEdits.filter((e) => e.action !== AssetEditAction.Rotate);
-  const existingRotate = existingEdits.find((e) => e.action === AssetEditAction.Rotate);
-  const existingAngle = (existingRotate?.parameters as { angle?: number })?.angle ?? 0;
-  const merged = normalizeAngle(existingAngle + additionalAngle);
-
-  if (merged === 0) {
-    return otherEdits;
-  }
-
-  return [...otherEdits, { action: AssetEditAction.Rotate, parameters: { angle: merged } }];
-};
-
-const handleQuickRotate = async (asset: AssetResponseDto, angle: number) => {
-  const $t = await getFormatter();
-
-  try {
-    const existing = await getAssetEdits({ id: asset.id });
-    const edits = mergeRotation(
-      existing.edits.map(({ action, parameters }) => ({ action, parameters })),
-      angle,
-    );
-
-    const editCompleted = waitForWebsocketEvent('AssetEditReadyV2', (event) => event.asset.id === asset.id, 10_000);
-
-    await (edits.length === 0
-      ? removeAssetEdits({ id: asset.id })
-      : editAsset({ id: asset.id, assetEditsCreateDto: { edits } }));
-    await editCompleted;
-
-    const refreshedAsset = await getAssetInfo({ id: asset.id });
-    assetViewerManager.setAsset(refreshedAsset);
-    eventManager.emit('AssetUpdate', refreshedAsset);
-    eventManager.emit('AssetEditsApplied', asset.id);
-  } catch (error) {
-    handleError(error, $t('rotate_error'));
-  }
+  await executeMutation(runAssetJobsMutation, [{ assetJobsDto: dto }], {
+    onSuccess: () => toastManager.primary(getAssetJobMessage($t, dto.name)),
+  });
 };

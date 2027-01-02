@@ -1,7 +1,10 @@
 <script lang="ts">
-  import FilterToggleButton from '$lib/components/filter-panel/filter-toggle-button.svelte';
-  import TimelineGroupingControl from '$lib/components/timeline/TimelineGroupingControl.svelte';
-  import type { TimelineGrouping } from '$lib/managers/timeline-manager/types';
+  import FilterToggleButton from '#lib/components/filter-panel/filter-toggle-button.svelte';
+  import ScopedSearchButton from '#lib/components/search/scoped-search-button.svelte';
+  import TimelineGroupingControl from '#lib/components/timeline/TimelineGroupingControl.svelte';
+  import OverviewSizeControl from '#lib/gallery/timeline/overview/OverviewSizeControl.svelte';
+  import { overviewSize } from '#lib/gallery/timeline/overview/overview-size.svelte.ts';
+  import type { TimelineGrouping } from '#lib/managers/timeline-manager/types.ts';
   import type { Snippet } from 'svelte';
   import { twMerge } from 'tailwind-merge';
 
@@ -11,12 +14,21 @@
     groupingDisabled?: boolean;
     showGrouping?: boolean;
     showFilters?: boolean;
+    // Filters narrow the timeline: the card size control hides, here and on phones. `showFilters` is also on without any.
+    filtersActive?: boolean;
     filters?: Snippet;
     class?: string;
     // Header filter button (shown when the page's FilterPanel is collapsed via externalToggle).
     showFilterButton?: boolean;
     filterActive?: boolean;
     onExpandFilters?: () => void;
+    // "Search here" affordance for surfaces whose search is page-scoped (#1051). Opt-in: most
+    // callers of this toolbar (favorites, archive, tags, trash…) are not searchable pages, and an
+    // icon that silently searched the whole library from inside them would be a lie.
+    showSearchButton?: boolean;
+    onSearch?: () => void;
+    /** The size of the photos where there is no grouping, as in search results. */
+    showPhotoSize?: boolean;
   }
 
   let {
@@ -25,15 +37,27 @@
     groupingDisabled = false,
     showGrouping = true,
     showFilters = false,
+    filtersActive = false,
     filters,
     class: className = '',
     showFilterButton = false,
     filterActive = false,
     onExpandFilters,
+    showSearchButton = false,
+    onSearch,
+    showPhotoSize = false,
   }: Props = $props();
+
+  $effect(() => {
+    if (filtersActive) {
+      return overviewSize.holdFiltered();
+    }
+  });
+
+  const searchButtonVisible = $derived(showSearchButton && onSearch !== undefined);
 </script>
 
-{#if showGrouping || showFilters || (showFilterButton && onExpandFilters)}
+{#if showGrouping || showFilters || (showFilterButton && onExpandFilters) || searchButtonVisible}
   <!--
     Root display is responsive-by-intent:
     - showFilters → `flex` (visible on ALL sizes, so the chip bar still shows on mobile)
@@ -49,7 +73,7 @@
       // pointer-fine:pe-15 (60px) reserves the timeline Scrubber's DESKTOP_WIDTH on the right so the
       // bar's right-aligned actions (Clear all, Add-all-to-collection) don't sit under the scrubber and
       // stay fully clickable. Matches Scrubber's own `pointer: coarse` gate (no scrubber margin on touch).
-      'shrink-0 items-center gap-3 bg-transparent py-2 pe-4 dark:bg-transparent pointer-fine:pe-15',
+      '@container/toolbar shrink-0 items-center gap-3 bg-transparent py-2 pe-4 dark:bg-transparent pointer-fine:pe-15',
       // The compact filter button leads the row when shown — tighten the leading inset so it sits
       // closer to the edge; grouping-only usages keep the standard ps-4.
       showFilterButton ? 'ps-2' : 'ps-4',
@@ -73,8 +97,23 @@
       </div>
     {/if}
 
+    {#if searchButtonVisible}
+      <!-- Desktop-only (`hidden md:flex`), matching the grouping pill it sits beside; below md the
+           nav bar's magnifier is the only trigger.
+           Note the nav magnifier is `xl:hidden` (NavigationBar.svelte), so between md and xl BOTH are
+           on screen. That overlap is accepted, not an oversight: they read as different affordances in
+           different places — global chrome vs. "search this surface" — and it is exactly what the
+           YouTube channel pattern this copies does when its masthead search collapses to an icon. -->
+      <div class="hidden md:flex md:items-center" data-testid="filter-toolbar-search">
+        <ScopedSearchButton onclick={() => onSearch?.()} />
+      </div>
+    {/if}
+
     {#if showFilters}
-      {#if showGrouping}
+      <!-- The separator divides the leading controls from the chip bar, so it must follow whichever
+           of them is present — the grouping pill OR the search button (search mode drops the pill
+           but keeps the button). -->
+      {#if showGrouping || searchButtonVisible}
         <span
           class="hidden h-5 w-px shrink-0 bg-gray-200/70 md:block dark:bg-white/10"
           data-testid="filter-toolbar-separator"
@@ -84,6 +123,15 @@
       <div class="min-w-0 flex-1">
         {@render filters?.()}
       </div>
+    {/if}
+
+    {#if showGrouping || showPhotoSize}
+      <!-- Last in the row, so nothing moves when it comes and goes. It fits itself to the toolbar, not the window. -->
+      <OverviewSizeControl
+        grouping={showGrouping ? grouping : 'day'}
+        crowded={showFilters}
+        disabled={groupingDisabled}
+      />
     {/if}
   </div>
 {/if}

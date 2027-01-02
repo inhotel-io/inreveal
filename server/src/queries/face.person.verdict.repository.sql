@@ -2,23 +2,17 @@
 
 -- FacePersonVerdictRepository.upsertPending
 insert into
-  "face_person_verdict" ("personId", "assetFaceId", "distance")
+  "face_person_verdict" ("personGroupId", "assetFaceId", "distance")
 values
   ($1, $2, $3)
-on conflict ("personId", "assetFaceId")
+on conflict ("personGroupId", "assetFaceId")
 where
-  "personId" is not null do update
+  "personGroupId" is not null do update
 set
   "distance" = "excluded"."distance",
   "updatedAt" = now()
 where
   "face_person_verdict"."status" = $4
-
--- FacePersonVerdictRepository.resolveAssignedFace
-delete from "face_person_verdict"
-where
-  "assetFaceId" = $1
-  and "status" = $2
 
 -- FacePersonVerdictRepository.drainPendingForFaces
 delete from "face_person_verdict"
@@ -50,14 +44,14 @@ where
       "face_person_verdict" as "fpv"
       inner join "asset_face" as "af" on "af"."id" = "fpv"."assetFaceId"
       inner join "asset" on "asset"."id" = "af"."assetId"
-      left join "person" on "person"."id" = "fpv"."personId"
+      left join "person" on "person"."personGroupId" = "fpv"."personGroupId"
     where
-      "fpv"."personId" = $1
+      "fpv"."personGroupId" = $1
       and "fpv"."assetFaceId" = $2
       and "fpv"."status" = $3
       and "fpv"."distance" > $4
       and "fpv"."distance" <= $5
-      and "af"."personId" is null
+      and "af"."personGroupId" is null
       and "af"."deletedAt" is null
       and "af"."isVisible" is true
       and "asset"."deletedAt" is null
@@ -79,8 +73,15 @@ where
           "neg"."assetFaceId" = "fpv"."assetFaceId"
           and "neg"."status" in ($9, $10)
           and (
-            "neg"."personId" = $11
-            or "neg"."identityId" = "person"."identityId"
+            "neg"."personGroupId" = $11
+            or "neg"."identityId" = (
+              SELECT
+                "person_identity"."identityId"
+              FROM
+                "person_identity"
+              WHERE
+                "person_identity"."personGroupId" = "person"."personGroupId"
+            )
           )
       )
   )
@@ -102,7 +103,7 @@ where
       and "fpv"."status" = $3
       and "fpv"."distance" > $4
       and "fpv"."distance" <= $5
-      and "af"."personId" is null
+      and "af"."personGroupId" is null
       and "af"."deletedAt" is null
       and "af"."isVisible" is true
       and "asset"."deletedAt" is null
@@ -133,7 +134,7 @@ where
 -- FacePersonVerdictRepository.markRejected
 insert into
   "face_person_verdict" (
-    "personId",
+    "personGroupId",
     "assetFaceId",
     "identityId",
     "status",
@@ -143,9 +144,9 @@ insert into
   )
 values
   ($1, $2, $3, $4, $5, $6, $7)
-on conflict ("personId", "assetFaceId")
+on conflict ("personGroupId", "assetFaceId")
 where
-  "personId" is not null do update
+  "personGroupId" is not null do update
 set
   "status" = $8,
   "identityId" = coalesce(
@@ -159,7 +160,7 @@ set
 -- FacePersonVerdictRepository.markRejectedMany
 insert into
   "face_person_verdict" (
-    "personId",
+    "personGroupId",
     "assetFaceId",
     "identityId",
     "status",
@@ -169,9 +170,9 @@ insert into
   )
 values
   ($1, $2, $3, $4, $5, $6, $7)
-on conflict ("personId", "assetFaceId")
+on conflict ("personGroupId", "assetFaceId")
 where
-  "personId" is not null do update
+  "personGroupId" is not null do update
 set
   "status" = $8,
   "identityId" = coalesce(
@@ -185,7 +186,7 @@ set
 -- FacePersonVerdictRepository.markIgnored
 insert into
   "face_person_verdict" (
-    "personId",
+    "personGroupId",
     "assetFaceId",
     "identityId",
     "status",
@@ -195,9 +196,9 @@ insert into
   )
 values
   ($1, $2, $3, $4, $5, $6, $7)
-on conflict ("personId", "assetFaceId")
+on conflict ("personGroupId", "assetFaceId")
 where
-  "personId" is not null do update
+  "personGroupId" is not null do update
 set
   "status" = $8,
   "identityId" = coalesce(
@@ -273,8 +274,130 @@ select
   "fpv"."status" as "status",
   "fpv"."source" as "source",
   "fpv"."createdAt" as "createdAt",
-  "fpv"."personId" as "personId",
-  "person"."name" as "personName",
+  "fpv"."personGroupId" as "personId",
+  COALESCE(
+    COALESCE(
+      NULLIF(BTRIM("person"."name", E' \t\n\r\f\v'), ''),
+      (
+        SELECT
+          NULLIF(
+            BTRIM("display_space_person"."name", E' \t\n\r\f\v'),
+            ''
+          )
+        FROM
+          "person_identity" AS "display_person_identity"
+          INNER JOIN "shared_space_person" AS "display_space_person" ON "display_space_person"."identityId" = "display_person_identity"."identityId"
+          INNER JOIN "shared_space_member" AS "display_space_member" ON "display_space_member"."spaceId" = "display_space_person"."spaceId"
+          AND "display_space_member"."userId" = $1
+          AND "display_space_member"."showInTimeline" = true
+        WHERE
+          "display_person_identity"."personGroupId" = "person"."personGroupId"
+          AND "display_space_person"."isHidden" = false
+          AND "display_space_person"."type" = (
+            CASE
+              WHEN EXISTS (
+                SELECT
+                FROM
+                  "person_pet"
+                WHERE
+                  "person_pet"."personGroupId" = "person"."personGroupId"
+              ) THEN 'pet'
+              ELSE 'person'
+            END
+          )
+          AND NULLIF(
+            BTRIM("display_space_person"."name", E' \t\n\r\f\v'),
+            ''
+          ) IS NOT NULL
+          AND EXISTS (
+            WITH
+              "timeline_spaces" AS (
+                SELECT
+                  "spaceId"
+                FROM
+                  "shared_space_member"
+                WHERE
+                  "userId" = $2
+                  AND "showInTimeline" = true
+              )
+            SELECT
+              1
+            FROM
+              "shared_space_person_face" AS "display_space_person_face"
+              INNER JOIN "asset_face" AS "display_profile_face" ON "display_profile_face"."id" = "display_space_person_face"."assetFaceId"
+              INNER JOIN "asset" ON "asset"."id" = "display_profile_face"."assetId"
+            WHERE
+              "display_space_person_face"."personId" = "display_space_person"."id"
+              AND "display_profile_face"."deletedAt" IS NULL
+              AND "display_profile_face"."isVisible" = true
+              AND "asset"."deletedAt" IS NULL
+              AND "asset"."isOffline" = false
+              AND "asset"."visibility" = $3
+              AND (
+                asset."ownerId" = $4
+                OR EXISTS (
+                  SELECT
+                    1
+                  FROM
+                    shared_space_asset
+                    INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_asset."spaceId"
+                  WHERE
+                    shared_space_asset."assetId" = asset.id
+                )
+                OR EXISTS (
+                  SELECT
+                    1
+                  FROM
+                    shared_space_library
+                    INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_library."spaceId"
+                  WHERE
+                    shared_space_library."libraryId" = asset."libraryId"
+                )
+                OR (
+                  EXISTS (
+                    SELECT
+                      1
+                    FROM
+                      shared_space_album
+                      INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_album."spaceId"
+                      INNER JOIN album ON album.id = shared_space_album."albumId"
+                      AND album."deletedAt" IS NULL
+                      INNER JOIN album_asset ON album_asset."albumId" = shared_space_album."albumId"
+                    WHERE
+                      album_asset."assetId" = asset.id
+                      AND "shared_space_album"."showInTimeline" = true
+                  )
+                  OR EXISTS (
+                    SELECT
+                      1
+                    FROM
+                      shared_space_album
+                      INNER JOIN timeline_spaces ON timeline_spaces."spaceId" = shared_space_album."spaceId"
+                      INNER JOIN album ON album.id = shared_space_album."albumId"
+                      AND album."deletedAt" IS NULL
+                      INNER JOIN album_space_asset ON album_space_asset."albumId" = shared_space_album."albumId"
+                      AND album_space_asset."spaceId" = shared_space_album."spaceId"
+                    WHERE
+                      album_space_asset."assetId" = asset.id
+                      AND "shared_space_album"."showInTimeline" = true
+                  )
+                )
+              )
+          )
+        ORDER BY
+          lower(
+            BTRIM("display_space_person"."name", E' \t\n\r\f\v')
+          ),
+          "display_space_person"."updatedAt" DESC,
+          "display_space_person"."id"
+        LIMIT
+          1
+      )
+    ),
+    CASE
+      WHEN "person"."personGroupId" IS NOT NULL THEN ''
+    END
+  ) as "personName",
   "person"."faceAssetId" as "personThumbnailFaceId",
   "fpv"."spacePersonId" as "spacePersonId",
   "ssp"."name" as "spacePersonName",
@@ -284,26 +407,26 @@ select
   "actor"."name" as "actorName"
 from
   "face_person_verdict" as "fpv"
-  left join "person" on "person"."id" = "fpv"."personId"
+  left join "person" on "person"."personGroupId" = "fpv"."personGroupId"
   left join "shared_space_person" as "ssp" on "ssp"."id" = "fpv"."spacePersonId"
   left join "shared_space" on "shared_space"."id" = "ssp"."spaceId"
   left join "user" as "actor" on "actor"."id" = "fpv"."actorId"
 where
-  "fpv"."status" in ($1, $2)
+  "fpv"."status" in ($5, $6)
 order by
   "fpv"."createdAt" desc,
   "fpv"."id" desc
 limit
-  $3
+  $7
 offset
-  $4
+  $8
 
 -- FacePersonVerdictRepository.clearNegativeForTarget
 delete from "face_person_verdict"
 where
   "assetFaceId" in ($1)
   and "status" in ($2, $3)
-  and "face_person_verdict"."personId" = $4
+  and "face_person_verdict"."personGroupId" = $4
 
 -- FacePersonVerdictRepository.deleteOrphanedVerdicts
 delete from "face_person_verdict"
@@ -314,7 +437,7 @@ where
     from
       "face_person_verdict"
     where
-      "personId" is null
+      "personGroupId" is null
       and "spacePersonId" is null
       and "identityId" is null
     limit
@@ -334,7 +457,7 @@ returning
 -- FacePersonVerdictRepository.getNegativeVerdictTokens
 select
   "assetFaceId",
-  "personId",
+  "personGroupId",
   "spacePersonId",
   "identityId"
 from
@@ -345,15 +468,28 @@ where
 
 -- FacePersonVerdictRepository.getPendingForPerson
 select
-  "person"."id",
-  "person"."identityId"
+  "person"."personGroupId",
+  (
+    SELECT
+      "person_identity"."identityId"
+    FROM
+      "person_identity"
+    WHERE
+      "person_identity"."personGroupId" = "person"."personGroupId"
+  ) as "identityId"
 from
   "person"
 where
-  "person"."id" = $1
-  and "person"."name" != $2
+  "person"."personGroupId" = $1
+  and BTRIM("person"."name") <> $2
   and "person"."isHidden" = $3
-  and "person"."type" = $4
+  and not EXISTS (
+    SELECT
+    FROM
+      "person_pet"
+    WHERE
+      "person_pet"."personGroupId" = "person"."personGroupId"
+  )
 
 -- FacePersonVerdictRepository.getPendingForSpacePerson
 select
@@ -414,8 +550,8 @@ where
         from
           "shared_space_album"
           inner join "album_asset" on "album_asset"."albumId" = "shared_space_album"."albumId"
-          inner join "album" on "album"."id" = "shared_space_album"."albumId"
-          and "album"."deletedAt" is null
+          inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+          and "linked_album"."deletedAt" is null
         where
           "album_asset"."assetId" = "asset"."id"
           and "shared_space_album"."spaceId" = $9::uuid
@@ -427,8 +563,8 @@ where
           "shared_space_album"
           inner join "album_space_asset" on "album_space_asset"."albumId" = "shared_space_album"."albumId"
           and "album_space_asset"."spaceId" = "shared_space_album"."spaceId"
-          inner join "album" on "album"."id" = "shared_space_album"."albumId"
-          and "album"."deletedAt" is null
+          inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+          and "linked_album"."deletedAt" is null
         where
           "album_space_asset"."assetId" = "asset"."id"
           and "shared_space_album"."spaceId" = $10::uuid
@@ -437,7 +573,7 @@ where
   )
   and "fpv"."distance" > $11
   and "fpv"."distance" <= $12
-  and "af"."personId" is null
+  and "af"."personGroupId" is null
   and "af"."deletedAt" is null
   and "af"."isVisible" is true
   and "asset"."deletedAt" is null
@@ -503,8 +639,8 @@ where
         from
           "shared_space_album"
           inner join "album_asset" on "album_asset"."albumId" = "shared_space_album"."albumId"
-          inner join "album" on "album"."id" = "shared_space_album"."albumId"
-          and "album"."deletedAt" is null
+          inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+          and "linked_album"."deletedAt" is null
         where
           "album_asset"."assetId" = "asset"."id"
           and "shared_space_album"."spaceId" = $6::uuid
@@ -516,11 +652,115 @@ where
           "shared_space_album"
           inner join "album_space_asset" on "album_space_asset"."albumId" = "shared_space_album"."albumId"
           and "album_space_asset"."spaceId" = "shared_space_album"."spaceId"
-          inner join "album" on "album"."id" = "shared_space_album"."albumId"
-          and "album"."deletedAt" is null
+          inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+          and "linked_album"."deletedAt" is null
         where
           "album_space_asset"."assetId" = "asset"."id"
           and "shared_space_album"."spaceId" = $7::uuid
       )
     )
   )
+
+-- FacePersonVerdictRepository.isFaceAssignableInSpace
+select
+  "asset_face"."id"
+from
+  "asset_face"
+  inner join "asset" on "asset"."id" = "asset_face"."assetId"
+  left join "person" on "person"."personGroupId" = "asset_face"."personGroupId"
+where
+  "asset_face"."id" = $1
+  and "asset_face"."deletedAt" is null
+  and "asset_face"."isVisible" is true
+  and "asset"."deletedAt" is null
+  and "asset"."isOffline" is false
+  and "asset"."visibility" in ($2, $3)
+  and (
+    "person"."personGroupId" is null
+    or "person"."isHidden" = $4
+  )
+  and (
+    exists (
+      select
+        1 as "exists"
+      from
+        "shared_space_asset"
+      where
+        "shared_space_asset"."assetId" = "asset"."id"
+        and "shared_space_asset"."spaceId" = $5::uuid
+    )
+    or exists (
+      select
+        1 as "exists"
+      from
+        "shared_space_library"
+      where
+        "shared_space_library"."libraryId" = "asset"."libraryId"
+        and "shared_space_library"."spaceId" = $6::uuid
+    )
+    or (
+      exists (
+        select
+          1 as "exists"
+        from
+          "shared_space_album"
+          inner join "album_asset" on "album_asset"."albumId" = "shared_space_album"."albumId"
+          inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+          and "linked_album"."deletedAt" is null
+        where
+          "album_asset"."assetId" = "asset"."id"
+          and "shared_space_album"."spaceId" = $7::uuid
+      )
+      or exists (
+        select
+          1 as "exists"
+        from
+          "shared_space_album"
+          inner join "album_space_asset" on "album_space_asset"."albumId" = "shared_space_album"."albumId"
+          and "album_space_asset"."spaceId" = "shared_space_album"."spaceId"
+          inner join "album" as "linked_album" on "linked_album"."id" = "shared_space_album"."albumId"
+          and "linked_album"."deletedAt" is null
+        where
+          "album_space_asset"."assetId" = "asset"."id"
+          and "shared_space_album"."spaceId" = $8::uuid
+      )
+    )
+  )
+
+-- FacePersonVerdictRepository.getFaceOwnerLink
+select
+  "asset_face"."personGroupId" as "personGroupId",
+  (
+    SELECT
+      "person_identity"."identityId"
+    FROM
+      "person_identity"
+    WHERE
+      "person_identity"."personGroupId" = "person"."personGroupId"
+  ) as "identityId",
+  "person"."name" as "ownerPersonName",
+  "asset"."ownerId" as "assetOwnerId",
+  exists (
+    select
+      "shared_space_member"."userId"
+    from
+      "shared_space_member"
+    where
+      "shared_space_member"."spaceId" = $1
+      and "shared_space_member"."userId" = "asset"."ownerId"
+  ) as "ownerIsSpaceMember"
+from
+  "asset_face"
+  inner join "asset" on "asset"."id" = "asset_face"."assetId"
+  left join "person" on "person"."personGroupId" = "asset_face"."personGroupId"
+where
+  "asset_face"."id" = $2
+
+-- FacePersonVerdictRepository.lockFaceForAssignment
+select
+  "id"
+from
+  "asset_face"
+where
+  "id" = $1
+for update

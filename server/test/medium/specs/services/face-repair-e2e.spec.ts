@@ -1,24 +1,25 @@
 import { Kysely } from 'kysely';
-import { AssetVisibility, JobName, SourceType } from 'src/enum';
-import { AccessRepository } from 'src/repositories/access.repository';
-import { ConfigRepository } from 'src/repositories/config.repository';
-import { DatabaseRepository } from 'src/repositories/database.repository';
-import { FaceIdentityRepository } from 'src/repositories/face-identity.repository';
-import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository';
-import { FaceRepairDeclineRepository } from 'src/repositories/face-repair-decline.repository';
-import { FaceRepairRepository } from 'src/repositories/face-repair.repository';
-import { JobRepository } from 'src/repositories/job.repository';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { PersonRepository } from 'src/repositories/person.repository';
-import { SearchRepository } from 'src/repositories/search.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
-import { DB } from 'src/schema';
-import { FaceRepairService } from 'src/services/face-repair.service';
-import { PersonService } from 'src/services/person.service';
-import { newMediumService } from 'test/medium.factory';
-import { getKyselyDB } from 'test/utils';
 import { Mocked } from 'vitest';
+import { AssetVisibility, JobName, SourceType } from 'src/enum.js';
+import { FaceSearchRepository } from 'src/gallery/repositories/face-search.repository.js';
+import { AccessRepository } from 'src/repositories/access.repository.js';
+import { ConfigRepository } from 'src/repositories/config.repository.js';
+import { DatabaseRepository } from 'src/repositories/database.repository.js';
+import { FaceIdentityRepository } from 'src/repositories/face-identity.repository.js';
+import { FacePersonVerdictRepository } from 'src/repositories/face-person-verdict.repository.js';
+import { FaceRepairDeclineRepository } from 'src/repositories/face-repair-decline.repository.js';
+import { FaceRepairRepository } from 'src/repositories/face-repair.repository.js';
+import { JobRepository } from 'src/repositories/job.repository.js';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { PersonRepository } from 'src/repositories/person.repository.js';
+import { SearchRepository } from 'src/repositories/search.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+import { DB } from 'src/schema/index.js';
+import { FaceRepairService } from 'src/services/face-repair.service.js';
+import { PersonService } from 'src/services/person.service.js';
+import { newMediumService } from 'test/medium.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 // Disjoint-axis embeddings (cosine distance ~1.0) stand in for genuinely different people.
 // newEmbedding() all-positive components leave two vectors ~0.75 similar — unusable here.
@@ -62,6 +63,7 @@ const setupRepair = (db: Kysely<DB>) => {
       FaceRepairDeclineRepository,
       FacePersonVerdictRepository,
       SearchRepository,
+      FaceSearchRepository,
       PersonRepository,
       FaceIdentityRepository,
       ConfigRepository,
@@ -70,7 +72,7 @@ const setupRepair = (db: Kysely<DB>) => {
     ],
     mock: [LoggingRepository, JobRepository],
   });
-  const jobMock = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobMock = ctx.getMock(JobRepository);
   jobMock.isActive.mockResolvedValue(false);
   jobMock.queueAll.mockResolvedValue();
   return { sut, ctx, jobMock, faceIdentityRepository: ctx.get(FaceIdentityRepository) };
@@ -89,13 +91,14 @@ const setupPerson = (db: Kysely<DB>) => {
       FaceIdentityRepository,
       PersonRepository,
       SearchRepository,
+      FaceSearchRepository,
       SharedSpaceRepository,
     ],
     mock: [JobRepository, LoggingRepository, SystemMetadataRepository],
   });
-  const metadata = ctx.getMock<SystemMetadataRepository, Mocked<SystemMetadataRepository>>(SystemMetadataRepository);
+  const metadata = ctx.getMock(SystemMetadataRepository);
   metadata.get.mockResolvedValue({ machineLearning: { facialRecognition: { minFaces: 1 } } } as any);
-  const jobs = ctx.getMock<JobRepository, Mocked<JobRepository>>(JobRepository);
+  const jobs = ctx.getMock(JobRepository);
   jobs.queue.mockResolvedValue();
   jobs.queueAll.mockResolvedValue();
   return { sut, ctx };
@@ -108,18 +111,19 @@ const buildLinkedCluster = async (
   ctx: ReturnType<typeof setupRepair>['ctx'],
   ownerId: string,
   embedding: string,
+  // eslint-disable-next-line unicorn/no-unnecessary-parameters
   faceCount: number,
-  name?: string,
+  name = '',
 ) => {
   const faceIdentityRepo = ctx.get(FaceIdentityRepository);
-  const { person } = await ctx.newPerson({ ownerId, name: name ?? '' });
-  const identity = await faceIdentityRepo.ensurePersonIdentity(person.id);
+  const { person } = await ctx.newPerson({ ownerId, name });
+  const identity = await faceIdentityRepo.ensurePersonIdentity(person.personGroupId);
   const faceIds: string[] = [];
   for (let index = 0; index < faceCount; index++) {
     const { asset } = await ctx.newAsset({ ownerId, visibility: AssetVisibility.Timeline });
     const { assetFace } = await ctx.newAssetFace({
       assetId: asset.id,
-      personId: person.id,
+      personGroupId: person.personGroupId,
       sourceType: SourceType.MachineLearning,
     });
     await ctx.database.insertInto('face_search').values({ faceId: assetFace.id, embedding }).execute();
@@ -159,14 +163,14 @@ describe('face re-attribution repair: end-to-end re-home', () => {
     // Alexia: 5 genuine second-axis faces + 3 leaked first-axis faces (contamination).
     const faceIdentityRepo = ctx.get(FaceIdentityRepository);
     const { person: alexia } = await ctx.newPerson({ ownerId: user.id, name: 'Alexia' });
-    const alexiaIdentity = await faceIdentityRepo.ensurePersonIdentity(alexia.id);
+    const alexiaIdentity = await faceIdentityRepo.ensurePersonIdentity(alexia.personGroupId);
 
     const leakedFaceIds: string[] = [];
     for (let i = 0; i < 3; i++) {
       const { asset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
       const { assetFace } = await ctx.newAssetFace({
         assetId: asset.id,
-        personId: alexia.id,
+        personGroupId: alexia.personGroupId,
         sourceType: SourceType.MachineLearning,
       });
       await ctx.database
@@ -184,7 +188,7 @@ describe('face re-attribution repair: end-to-end re-home', () => {
       const { asset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
       const { assetFace } = await ctx.newAssetFace({
         assetId: asset.id,
-        personId: alexia.id,
+        personGroupId: alexia.personGroupId,
         sourceType: SourceType.MachineLearning,
       });
       await ctx.database
@@ -214,11 +218,11 @@ describe('face re-attribution repair: end-to-end re-home', () => {
     // Assert: each leaked face is already re-homed to Karina.
     const reassignedRows = await ctx.database
       .selectFrom('asset_face')
-      .select(['id', 'personId'])
+      .select(['id', 'personGroupId'])
       .where('id', 'in', leakedFaceIds)
       .execute();
     for (const row of reassignedRows) {
-      expect(row.personId).toBe(karina.id);
+      expect(row.personGroupId).toBe(karina.personGroupId);
     }
 
     // Durability / boomerang regression: a subsequent recognition pass over the moved faces must leave them
@@ -228,26 +232,26 @@ describe('face re-attribution repair: end-to-end re-home', () => {
     }
     const afterRecognition = await ctx.database
       .selectFrom('asset_face')
-      .select(['id', 'personId'])
+      .select(['id', 'personGroupId'])
       .where('id', 'in', leakedFaceIds)
       .execute();
     for (const row of afterRecognition) {
-      expect(row.personId).toBe(karina.id);
+      expect(row.personGroupId).toBe(karina.personGroupId);
     }
 
     // Assert: Karina's name is preserved.
     const karinaRow = await ctx.database
       .selectFrom('person')
-      .select(['id', 'name'])
-      .where('id', '=', karina.id)
+      .select(['personGroupId', 'name'])
+      .where('personGroupId', '=', karina.personGroupId)
       .executeTakeFirstOrThrow();
     expect(karinaRow.name).toBe('Karina');
 
     // Assert: Alexia still exists with exactly her 5 genuine faces.
     const alexiaFaceRows = await ctx.database
       .selectFrom('asset_face')
-      .select(['id', 'personId'])
-      .where('personId', '=', alexia.id)
+      .select(['id', 'personGroupId'])
+      .where('personGroupId', '=', alexia.personGroupId)
       .execute();
     expect(alexiaFaceRows).toHaveLength(5);
 
@@ -273,14 +277,14 @@ describe('face re-attribution repair: multi-owner contamination split', () => {
     // Alexia: 5 genuine second-axis faces + 2 leaked first-axis (Karina) + 2 leaked slot-0 (Bob).
     const faceIdentityRepo = ctx.get(FaceIdentityRepository);
     const { person: alexia } = await ctx.newPerson({ ownerId: user.id, name: 'Alexia' });
-    const alexiaIdentity = await faceIdentityRepo.ensurePersonIdentity(alexia.id);
+    const alexiaIdentity = await faceIdentityRepo.ensurePersonIdentity(alexia.personGroupId);
 
     const leakedKarinaFaceIds: string[] = [];
     for (let i = 0; i < 2; i++) {
       const { asset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
       const { assetFace } = await ctx.newAssetFace({
         assetId: asset.id,
-        personId: alexia.id,
+        personGroupId: alexia.personGroupId,
         sourceType: SourceType.MachineLearning,
       });
       await ctx.database
@@ -300,7 +304,7 @@ describe('face re-attribution repair: multi-owner contamination split', () => {
       const { asset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
       const { assetFace } = await ctx.newAssetFace({
         assetId: asset.id,
-        personId: alexia.id,
+        personGroupId: alexia.personGroupId,
         sourceType: SourceType.MachineLearning,
       });
       await ctx.database
@@ -319,7 +323,7 @@ describe('face re-attribution repair: multi-owner contamination split', () => {
       const { asset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
       const { assetFace } = await ctx.newAssetFace({
         assetId: asset.id,
-        personId: alexia.id,
+        personGroupId: alexia.personGroupId,
         sourceType: SourceType.MachineLearning,
       });
       await ctx.database
@@ -344,21 +348,21 @@ describe('face re-attribution repair: multi-owner contamination split', () => {
     // Assert: Karina-leaks re-homed to Karina.
     const karinaLeakRows = await ctx.database
       .selectFrom('asset_face')
-      .select(['id', 'personId'])
+      .select(['id', 'personGroupId'])
       .where('id', 'in', leakedKarinaFaceIds)
       .execute();
     for (const row of karinaLeakRows) {
-      expect(row.personId).toBe(karina.id);
+      expect(row.personGroupId).toBe(karina.personGroupId);
     }
 
     // Assert: Bob-leaks re-homed to Bob.
     const bobLeakRows = await ctx.database
       .selectFrom('asset_face')
-      .select(['id', 'personId'])
+      .select(['id', 'personGroupId'])
       .where('id', 'in', leakedBobFaceIds)
       .execute();
     for (const row of bobLeakRows) {
-      expect(row.personId).toBe(bob.id);
+      expect(row.personGroupId).toBe(bob.personGroupId);
     }
 
     // Assert: no backfill work after the split — no infinite loop.
@@ -380,14 +384,14 @@ describe('face re-attribution repair: minFaces:3 + sub-minFaces stays unassigned
     // Alexia: 3 genuine second-axis faces + 3 leaked first-axis faces (≥ minFaces=3 → should re-home).
     const faceIdentityRepo = ctx.get(FaceIdentityRepository);
     const { person: alexia } = await ctx.newPerson({ ownerId: user.id, name: 'Alexia' });
-    const alexiaIdentity = await faceIdentityRepo.ensurePersonIdentity(alexia.id);
+    const alexiaIdentity = await faceIdentityRepo.ensurePersonIdentity(alexia.personGroupId);
 
     const leakedFaceIds: string[] = [];
     for (let i = 0; i < 3; i++) {
       const { asset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
       const { assetFace } = await ctx.newAssetFace({
         assetId: asset.id,
-        personId: alexia.id,
+        personGroupId: alexia.personGroupId,
         sourceType: SourceType.MachineLearning,
       });
       await ctx.database
@@ -405,7 +409,7 @@ describe('face re-attribution repair: minFaces:3 + sub-minFaces stays unassigned
       const { asset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
       const { assetFace } = await ctx.newAssetFace({
         assetId: asset.id,
-        personId: alexia.id,
+        personGroupId: alexia.personGroupId,
         sourceType: SourceType.MachineLearning,
       });
       await ctx.database
@@ -422,11 +426,11 @@ describe('face re-attribution repair: minFaces:3 + sub-minFaces stays unassigned
     // Bob: one lone face on mixedAxisEmbedding(1) — completely isolated, <3 same-axis neighbors.
     // After repair + recognition this face should remain personId=NULL (sub-minFaces → blank).
     const { person: bob } = await ctx.newPerson({ ownerId: user.id, name: 'Bob' });
-    const bobIdentity = await faceIdentityRepo.ensurePersonIdentity(bob.id);
+    const bobIdentity = await faceIdentityRepo.ensurePersonIdentity(bob.personGroupId);
     const { asset: loneAsset } = await ctx.newAsset({ ownerId: user.id, visibility: AssetVisibility.Timeline });
     const { assetFace: loneFace } = await ctx.newAssetFace({
       assetId: loneAsset.id,
-      personId: bob.id,
+      personGroupId: bob.personGroupId,
       sourceType: SourceType.MachineLearning,
     });
     await ctx.database
@@ -464,21 +468,21 @@ describe('face re-attribution repair: minFaces:3 + sub-minFaces stays unassigned
     // Assert: leaked faces re-homed to Karina.
     const reassignedRows = await ctx.database
       .selectFrom('asset_face')
-      .select(['id', 'personId'])
+      .select(['id', 'personGroupId'])
       .where('id', 'in', leakedFaceIds)
       .execute();
     for (const row of reassignedRows) {
-      expect(row.personId).toBe(karina.id);
+      expect(row.personGroupId).toBe(karina.personGroupId);
     }
 
     // Assert: lone Bob face was NOT in toRepair (no confident Q with ≥3 neighbors) and stays unmodified.
     const loneRow = await ctx.database
       .selectFrom('asset_face')
-      .select('personId')
+      .select('personGroupId')
       .where('id', '=', loneFace.id)
       .executeTakeFirstOrThrow();
     // The lone face was never flagged → its personId is unchanged (still bob.id)
-    expect(loneRow.personId).toBe(bob.id);
+    expect(loneRow.personGroupId).toBe(bob.personGroupId);
 
     // Assert: no backfill work after repair + recognition.
     const afterWork = await faceIdentityRepository.getBackfillWork();

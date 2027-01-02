@@ -7,19 +7,24 @@
 // (shared_space_album_asset_audit) unioned into SharedSpaceAlbumToAssetSync.
 import { Kysely } from 'kysely';
 import { DateTime } from 'luxon';
-import { AssetVisibility, SharedSpaceRole, SyncEntityType, SyncRequestType } from 'src/enum';
-import { AlbumRepository } from 'src/repositories/album.repository';
-import { SharedSpaceRepository } from 'src/repositories/shared-space.repository';
-import { SyncRepository } from 'src/repositories/sync.repository';
-import { DB } from 'src/schema';
-import { SyncTestContext } from 'test/medium.factory';
-import { getKyselyDB } from 'test/utils';
 import { v4 } from 'uuid';
+import { TransactionHandle } from 'src/database.js';
+import { AssetVisibility, SharedSpaceRole, SyncEntityType, SyncRequestType } from 'src/enum.js';
+import { GallerySyncRepository } from 'src/gallery/repositories/gallery-sync.repository.js';
+import { AlbumRepository } from 'src/repositories/album.repository.js';
+import { SharedSpaceRepository } from 'src/repositories/shared-space.repository.js';
+import { DB } from 'src/schema/index.js';
+import { SyncTestContext } from 'test/medium.factory.js';
+import { getKyselyDB } from 'test/utils.js';
 
 let defaultDatabase: Kysely<DB>;
 
+// Runs the sync queries outside a transaction.
+const trx = { unwrap: () => defaultDatabase } as TransactionHandle;
+
 const NOW_ID = 'ffffffff-ffff-7fff-bfff-ffffffffffff';
 
+// eslint-disable-next-line unicorn/no-unnecessary-parameters
 const setup = async (db?: Kysely<DB>) => {
   const ctx = new SyncTestContext(db || defaultDatabase);
   const { auth, user, session } = await ctx.newSyncAuthUser();
@@ -387,7 +392,7 @@ describe('SharedSpaceAlbumToAssetSync — album visibility purge/restore', () =>
       .returning('id')
       .executeTakeFirstOrThrow();
 
-    await ctx.get(SyncRepository).sharedSpaceAlbumToAsset.cleanupAuditTable(31);
+    await new GallerySyncRepository(ctx.database).sharedSpaceAlbumToAsset.cleanupAuditTable(31);
 
     const remaining = await ctx.database.selectFrom(tableName).select('id').execute();
     const remainingIds = remaining.map((r) => r.id);
@@ -480,7 +485,7 @@ describe('contribution visibility parity (album_space_asset)', () => {
   it('purge tombstones a contributed asset so getDeletes drops it for members', async () => {
     const ctx = new SyncTestContext(defaultDatabase);
     const sharedSpace = ctx.get(SharedSpaceRepository);
-    const toAsset = ctx.get(SyncRepository).sharedSpaceAlbumToAsset;
+    const toAsset = new GallerySyncRepository(ctx.database).sharedSpaceAlbumToAsset;
     const { user: owner } = await ctx.newUser();
     const { user: member } = await ctx.newUser();
     const { user: carol } = await ctx.newUser();
@@ -500,14 +505,14 @@ describe('contribution visibility parity (album_space_asset)', () => {
       .execute();
     expect(audit).toHaveLength(1);
 
-    const deletes: any[] = await Array.fromAsync(toAsset.getDeletes({ nowId: NOW_ID, userId: member.id }));
+    const deletes: any[] = await Array.fromAsync(toAsset.getDeletes({ trx, nowId: NOW_ID, userId: member.id }));
     expect(deletes.some((r) => r.albumId === album.id && r.assetId === asset.id)).toBe(true);
   });
 
   it('restore bumps the contribution updateId so getUpserts re-emits it', async () => {
     const ctx = new SyncTestContext(defaultDatabase);
     const sharedSpace = ctx.get(SharedSpaceRepository);
-    const toAsset = ctx.get(SyncRepository).sharedSpaceAlbumToAsset;
+    const toAsset = new GallerySyncRepository(ctx.database).sharedSpaceAlbumToAsset;
     const { user: owner } = await ctx.newUser();
     const { user: member } = await ctx.newUser();
     const { user: carol } = await ctx.newUser();
@@ -540,6 +545,7 @@ describe('contribution visibility parity (album_space_asset)', () => {
     // to a member who acked BEFORE the restore (ack = pre-restore updateId).
     const upserts: any[] = await Array.fromAsync(
       toAsset.getUpserts({
+        trx,
         nowId: NOW_ID,
         userId: member.id,
         ack: { type: SyncEntityType.SharedSpaceAlbumToAssetV1, updateId: before.updateId },
@@ -551,7 +557,7 @@ describe('contribution visibility parity (album_space_asset)', () => {
   it('C1: Locked path (removeAssetsFromAll) drops a contribution — getDeletes emits, row gone, no resurrection', async () => {
     const ctx = new SyncTestContext(defaultDatabase);
     const albums = ctx.get(AlbumRepository);
-    const toAsset = ctx.get(SyncRepository).sharedSpaceAlbumToAsset;
+    const toAsset = new GallerySyncRepository(ctx.database).sharedSpaceAlbumToAsset;
     const { user: owner } = await ctx.newUser();
     const { user: member } = await ctx.newUser();
     const { user: carol } = await ctx.newUser();
@@ -577,11 +583,11 @@ describe('contribution visibility parity (album_space_asset)', () => {
     expect(remaining).toHaveLength(0);
 
     // getDeletes delivers (L, X) to the member (via the album_space_asset_audit delete trigger).
-    const deletes: any[] = await Array.fromAsync(toAsset.getDeletes({ nowId: NOW_ID, userId: member.id }));
+    const deletes: any[] = await Array.fromAsync(toAsset.getDeletes({ trx, nowId: NOW_ID, userId: member.id }));
     expect(deletes.some((r) => r.albumId === album.id && r.assetId === asset.id)).toBe(true);
 
     // No resurrection — the row is deleted, so getUpserts must not re-emit it (matches owned-Locked A8).
-    const upserts: any[] = await Array.fromAsync(toAsset.getUpserts({ nowId: NOW_ID, userId: member.id }));
+    const upserts: any[] = await Array.fromAsync(toAsset.getUpserts({ trx, nowId: NOW_ID, userId: member.id }));
     expect(upserts.some((r) => r.albumId === album.id && r.assetId === asset.id)).toBe(false);
   });
 });

@@ -1,14 +1,18 @@
 import { BadRequestException } from '@nestjs/common';
-import { BulkIdErrorReason } from 'src/dtos/asset-ids.response.dto';
-import { MapAsset } from 'src/dtos/asset-response.dto';
-import { AssetType, AssetVisibility, JobName, JobStatus } from 'src/enum';
-import { DuplicateService } from 'src/services/duplicate.service';
-import { AssetFactory } from 'test/factories/asset.factory';
-import { authStub } from 'test/fixtures/auth.stub';
-import { getForDuplicate } from 'test/mappers';
-import { newUuid } from 'test/small.factory';
-import { makeStream, newTestService, ServiceMocks } from 'test/utils';
 import { beforeEach, describe, expect, it, vitest } from 'vitest';
+import { BulkIdErrorReason } from 'src/dtos/asset-ids.response.dto.js';
+import { MapAsset } from 'src/dtos/asset-response.dto.js';
+import { AlbumUserRole, AssetType, AssetVisibility, JobName, JobStatus } from 'src/enum.js';
+import { Resource } from 'src/resource-paths.js';
+import { DuplicateService } from 'src/services/duplicate.service.js';
+import { AlbumFactory } from 'test/factories/album.factory.js';
+import { AssetFactory } from 'test/factories/asset.factory.js';
+import { AuthFactory } from 'test/factories/auth.factory.js';
+import { UserFactory } from 'test/factories/user.factory.js';
+import { authStub } from 'test/fixtures/auth.stub.js';
+import { getForDuplicate } from 'test/mappers.js';
+import { newUuid } from 'test/small.factory.js';
+import { ServiceMocks, expectResourceEvents, makeStream, newTestService } from 'test/utils.js';
 
 vitest.useFakeTimers();
 
@@ -57,6 +61,12 @@ describe(DuplicateService.name, () => {
     // Default to "no editable spaces" so the new merge branch is a no-op for
     // existing tests. Tests that exercise the merge override per case.
     mocks.sharedSpace.getEditableByAssetIds.mockResolvedValue(new Set());
+    // #763 (E21): default no-op so existing tests that hit the metadata-merge branch
+    // (idsToKeep.length === 1 && idsToTrash.length > 0) don't need to know about the favorite
+    // union unless they're specifically asserting on it.
+    mocks.assetFavorite.mergeOnto.mockResolvedValue(undefined as any);
+    // resolve requires owning the keepers and the trashed copies; grant every requested id unless a test overrides it.
+    mocks.access.asset.checkOwnerAccess.mockImplementation((_userId, ids) => Promise.resolve(new Set(ids)));
   });
 
   it('should work', () => {
@@ -210,6 +220,7 @@ describe(DuplicateService.name, () => {
       mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set());
       await expect(sut.delete(authStub.admin, 'group-1')).rejects.toThrow(BadRequestException);
       expect(mocks.duplicateRepository.delete).not.toHaveBeenCalled();
+      expect(mocks.resource.send).not.toHaveBeenCalled();
     });
 
     it('should dismiss the duplicate group', async () => {
@@ -218,6 +229,16 @@ describe(DuplicateService.name, () => {
       await expect(sut.delete(authStub.admin, 'group-1')).resolves.toBeUndefined();
       expect(mocks.duplicateRepository.delete).toHaveBeenCalledWith(authStub.admin.user.id, 'group-1');
     });
+
+    it('should tell the owner about the dismissed group', async () => {
+      const auth = AuthFactory.create();
+      mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
+      mocks.duplicateRepository.delete.mockResolvedValue();
+
+      await sut.delete(auth, 'group-1');
+
+      expectResourceEvents(mocks, { userIds: [auth.user.id], changed: [Resource.duplicates()] });
+    });
   });
 
   describe('deleteAll', () => {
@@ -225,6 +246,7 @@ describe(DuplicateService.name, () => {
       mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
       await expect(sut.deleteAll(authStub.admin, { ids: ['group-1', 'group-2'] })).rejects.toThrow(BadRequestException);
       expect(mocks.duplicateRepository.deleteAll).not.toHaveBeenCalled();
+      expect(mocks.resource.send).not.toHaveBeenCalled();
     });
 
     it('should dismiss all duplicate groups', async () => {
@@ -232,6 +254,16 @@ describe(DuplicateService.name, () => {
       mocks.duplicateRepository.deleteAll.mockResolvedValue();
       await expect(sut.deleteAll(authStub.admin, { ids: ['group-1', 'group-2'] })).resolves.toBeUndefined();
       expect(mocks.duplicateRepository.deleteAll).toHaveBeenCalledWith(authStub.admin.user.id, ['group-1', 'group-2']);
+    });
+
+    it('should tell the owner once about all dismissed groups', async () => {
+      const auth = AuthFactory.create();
+      mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1', 'group-2']));
+      mocks.duplicateRepository.deleteAll.mockResolvedValue();
+
+      await sut.deleteAll(auth, { ids: ['group-1', 'group-2'] });
+
+      expectResourceEvents(mocks, { userIds: [auth.user.id], changed: [Resource.duplicates()] });
     });
   });
 
@@ -258,6 +290,57 @@ describe(DuplicateService.name, () => {
       ]);
     });
 
+    it('should tell the owner once about the resolved groups', async () => {
+      const auth = AuthFactory.create();
+      const [asset1, asset2] = [AssetFactory.create(), AssetFactory.create()];
+      mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1', 'group-2']));
+      mocks.duplicateRepository.get.mockResolvedValueOnce({
+        duplicateId: 'group-1',
+        assets: [asset1 as unknown as MapAsset],
+      });
+      mocks.duplicateRepository.get.mockResolvedValueOnce({
+        duplicateId: 'group-2',
+        assets: [asset2 as unknown as MapAsset],
+      });
+
+      await sut.resolve(auth, {
+        groups: [
+          { duplicateId: 'group-1', keepAssetIds: [asset1.id], trashAssetIds: [] },
+          { duplicateId: 'group-2', keepAssetIds: [asset2.id], trashAssetIds: [] },
+        ],
+      });
+
+      expectResourceEvents(mocks, { userIds: [auth.user.id], changed: [Resource.duplicates()] });
+    });
+
+    it('should tell the album users when assets are merged into their album', async () => {
+      const auth = AuthFactory.create();
+      const member = UserFactory.create();
+      const album = AlbumFactory.from().albumUser({ userId: member.id }).build();
+      const { user: owner } = album.albumUsers.find(({ role }) => role === AlbumUserRole.Owner)!;
+      const [keep, trash] = [AssetFactory.create(), AssetFactory.create()];
+      mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
+      mocks.access.asset.checkOwnerAccess.mockResolvedValueOnce(new Set([trash.id]));
+      mocks.access.asset.checkOwnerAccess.mockResolvedValueOnce(new Set([keep.id]));
+      mocks.access.album.checkOwnerAccess.mockResolvedValue(new Set([album.id]));
+      mocks.duplicateRepository.get.mockResolvedValue({
+        duplicateId: 'group-1',
+        assets: [keep, trash] as unknown as MapAsset[],
+      });
+      mocks.album.getByAssetIds.mockResolvedValue(new Map([[trash.id, [album.id]]]));
+      mocks.album.getUserIds.mockResolvedValue([owner.id, member.id]);
+
+      await sut.resolve(auth, {
+        groups: [{ duplicateId: 'group-1', keepAssetIds: [keep.id], trashAssetIds: [trash.id] }],
+      });
+
+      expectResourceEvents(
+        mocks,
+        { userIds: [owner.id, member.id], changed: [Resource.album(album)] },
+        { userIds: [auth.user.id], changed: [Resource.duplicates()] },
+      );
+    });
+
     it('should catch and report errors', async () => {
       mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
       mocks.duplicateRepository.get.mockRejectedValue(new Error('Database error'));
@@ -267,6 +350,7 @@ describe(DuplicateService.name, () => {
           groups: [{ duplicateId: 'group-1', keepAssetIds: [], trashAssetIds: [] }],
         }),
       ).resolves.toEqual([{ id: 'group-1', success: false, error: BulkIdErrorReason.UNKNOWN }]);
+      expect(mocks.resource.send).not.toHaveBeenCalled();
     });
   });
 
@@ -286,6 +370,29 @@ describe(DuplicateService.name, () => {
           error: BulkIdErrorReason.NOT_FOUND,
         },
       ]);
+      expect(mocks.resource.send).not.toHaveBeenCalled();
+    });
+
+    it('should only load the assets owned by the user', async () => {
+      const asset = AssetFactory.create();
+      mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
+      mocks.duplicateRepository.get.mockResolvedValue({
+        duplicateId: 'group-1',
+        assets: [asset as unknown as MapAsset],
+      });
+
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
+
+      const result = await sut.resolve(authStub.admin, {
+        groups: [{ duplicateId: 'group-1', keepAssetIds: ['other-user-asset'], trashAssetIds: [asset.id] }],
+      });
+
+      expect(mocks.duplicateRepository.get).toHaveBeenCalledWith(authStub.admin.user.id, 'group-1');
+      expect(result[0].success).toBe(true);
+      expect(mocks.asset.updateAllExif).not.toHaveBeenCalled();
+      for (const [ids] of mocks.asset.updateAll.mock.calls) {
+        expect(ids).toEqual([asset.id]);
+      }
     });
 
     it('should skip when keepAssetIds contains non-member', async () => {
@@ -370,11 +477,41 @@ describe(DuplicateService.name, () => {
       expect(result[0].errorMessage).toContain('Every asset must be in either keepAssetIds or trashAssetIds');
     });
 
+    it("should fail before any write if a keeper is another owner's asset", async () => {
+      const theirs = AssetFactory.create();
+      const mine = AssetFactory.create();
+      mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
+      mocks.access.asset.checkOwnerAccess.mockImplementation((_userId, ids) =>
+        Promise.resolve(new Set([...ids].filter((id) => id !== theirs.id))),
+      );
+      mocks.duplicateRepository.get.mockResolvedValue({
+        duplicateId: 'group-1',
+        assets: [theirs as unknown as MapAsset, mine as unknown as MapAsset],
+      });
+
+      await expect(
+        sut.resolve(authStub.admin, {
+          groups: [{ duplicateId: 'group-1', keepAssetIds: [theirs.id], trashAssetIds: [mine.id] }],
+        }),
+      ).resolves.toEqual([
+        {
+          id: 'group-1',
+          success: false,
+          error: BulkIdErrorReason.NO_PERMISSION,
+          errorMessage: 'No permission to update assets',
+        },
+      ]);
+
+      expect(mocks.sharedSpace.getEditableByAssetIds).not.toHaveBeenCalled();
+      expect(mocks.sharedSpace.addAssets).not.toHaveBeenCalled();
+      expect(mocks.asset.updateAll).not.toHaveBeenCalled();
+      expect(mocks.assetFavorite.mergeOnto).not.toHaveBeenCalled();
+    });
+
     it('should sync merged tags to asset_exif.tags', async () => {
       const asset1 = AssetFactory.create();
       const asset2 = AssetFactory.create();
       mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set(['asset-2']));
       mocks.access.tag.checkOwnerAccess.mockResolvedValue(new Set(['tag-1', 'tag-2']));
       mocks.duplicateRepository.get.mockResolvedValue({
         duplicateId: 'group-1',
@@ -431,7 +568,6 @@ describe(DuplicateService.name, () => {
       const asset1 = AssetFactory.create({ visibility: AssetVisibility.Timeline });
       const asset2 = AssetFactory.create({ visibility: AssetVisibility.Archive });
       mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset2.id]));
       mocks.duplicateRepository.get.mockResolvedValue({
         duplicateId: 'group-1',
         assets: [asset1 as unknown as MapAsset, asset2 as unknown as MapAsset],
@@ -445,6 +581,29 @@ describe(DuplicateService.name, () => {
       expect(mocks.asset.updateAll).toHaveBeenCalledWith(
         [asset1.id],
         expect.objectContaining({ visibility: AssetVisibility.Archive }),
+      );
+    });
+
+    it('should tell the owner when tags are merged into the kept asset', async () => {
+      const auth = AuthFactory.create();
+      const tag = { id: 'tag-1', value: 'Work', createdAt: '', updatedAt: '', parentId: null, color: null };
+      const [keep, trash] = [AssetFactory.create(), AssetFactory.create()];
+      mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([trash.id]));
+      mocks.access.tag.checkOwnerAccess.mockResolvedValue(new Set([tag.id]));
+      mocks.duplicateRepository.get.mockResolvedValue({
+        duplicateId: 'group-1',
+        assets: [keep, { ...trash, tags: [tag] }] as unknown as MapAsset[],
+      });
+
+      await sut.resolve(auth, {
+        groups: [{ duplicateId: 'group-1', keepAssetIds: [keep.id], trashAssetIds: [trash.id] }],
+      });
+
+      expectResourceEvents(
+        mocks,
+        { userIds: [auth.user.id], changed: [Resource.tags()] },
+        { userIds: [auth.user.id], changed: [Resource.duplicates()] },
       );
     });
 
@@ -475,7 +634,6 @@ describe(DuplicateService.name, () => {
       // eslint-disable-next-line unicorn/consistent-function-scoping -- test helper, kept local to this describe
       const setupBaseDuplicate = (asset1: any, asset2: any) => {
         mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
-        mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset2.id]));
         mocks.duplicateRepository.get.mockResolvedValue({
           duplicateId: 'group-1',
           assets: [asset1 as unknown as MapAsset, asset2 as unknown as MapAsset],
@@ -581,7 +739,6 @@ describe(DuplicateService.name, () => {
         const asset1 = AssetFactory.create();
         const asset2 = AssetFactory.create();
         setupBaseDuplicate(asset1, asset2);
-        mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset1.id, asset2.id]));
 
         const result = await sut.resolve(authStub.admin, {
           groups: [{ duplicateId: 'group-1', keepAssetIds: [], trashAssetIds: [asset1.id, asset2.id] }],
@@ -680,20 +837,19 @@ describe(DuplicateService.name, () => {
       const asset2 = AssetFactory.create();
       const checksum = Buffer.from('abc123', 'hex');
       mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset2.id]));
       mocks.duplicateRepository.get.mockResolvedValue({
         duplicateId: 'group-1',
         assets: [asset1 as unknown as MapAsset, asset2 as unknown as MapAsset],
       });
-      mocks.asset.getChecksumsByIds.mockResolvedValue([{ id: asset2.id, checksum }]);
+      mocks.galleryAsset.getChecksumsByIds.mockResolvedValue([{ id: asset2.id, checksum }]);
 
       const result = await sut.resolve(authStub.admin, {
         groups: [{ duplicateId: 'group-1', keepAssetIds: [asset1.id], trashAssetIds: [asset2.id] }],
       });
 
       expect(result[0].success).toBe(true);
-      expect(mocks.asset.getChecksumsByIds).toHaveBeenCalledWith([asset2.id]);
-      expect(mocks.duplicateRepository.createChecksumTombstones).toHaveBeenCalledWith([
+      expect(mocks.galleryAsset.getChecksumsByIds).toHaveBeenCalledWith([asset2.id]);
+      expect(mocks.galleryDuplicate.createChecksumTombstones).toHaveBeenCalledWith([
         { assetId: asset1.id, ownerId: authStub.admin.user.id, checksum },
       ]);
     });
@@ -705,12 +861,11 @@ describe(DuplicateService.name, () => {
       const checksum2 = Buffer.from('aabb', 'hex');
       const checksum3 = Buffer.from('ccdd', 'hex');
       mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset2.id, asset3.id]));
       mocks.duplicateRepository.get.mockResolvedValue({
         duplicateId: 'group-1',
         assets: [asset1 as unknown as MapAsset, asset2 as unknown as MapAsset, asset3 as unknown as MapAsset],
       });
-      mocks.asset.getChecksumsByIds.mockResolvedValue([
+      mocks.galleryAsset.getChecksumsByIds.mockResolvedValue([
         { id: asset2.id, checksum: checksum2 },
         { id: asset3.id, checksum: checksum3 },
       ]);
@@ -720,7 +875,7 @@ describe(DuplicateService.name, () => {
       });
 
       expect(result[0].success).toBe(true);
-      expect(mocks.duplicateRepository.createChecksumTombstones).toHaveBeenCalledWith([
+      expect(mocks.galleryDuplicate.createChecksumTombstones).toHaveBeenCalledWith([
         { assetId: asset1.id, ownerId: authStub.admin.user.id, checksum: checksum2 },
         { assetId: asset1.id, ownerId: authStub.admin.user.id, checksum: checksum3 },
       ]);
@@ -732,19 +887,18 @@ describe(DuplicateService.name, () => {
       const asset3 = AssetFactory.create();
       const checksum = Buffer.from('eeff', 'hex');
       mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset3.id]));
       mocks.duplicateRepository.get.mockResolvedValue({
         duplicateId: 'group-1',
         assets: [asset1 as unknown as MapAsset, asset2 as unknown as MapAsset, asset3 as unknown as MapAsset],
       });
-      mocks.asset.getChecksumsByIds.mockResolvedValue([{ id: asset3.id, checksum }]);
+      mocks.galleryAsset.getChecksumsByIds.mockResolvedValue([{ id: asset3.id, checksum }]);
 
       const result = await sut.resolve(authStub.admin, {
         groups: [{ duplicateId: 'group-1', keepAssetIds: [asset1.id, asset2.id], trashAssetIds: [asset3.id] }],
       });
 
       expect(result[0].success).toBe(true);
-      expect(mocks.duplicateRepository.createChecksumTombstones).toHaveBeenCalledWith([
+      expect(mocks.galleryDuplicate.createChecksumTombstones).toHaveBeenCalledWith([
         { assetId: asset1.id, ownerId: authStub.admin.user.id, checksum },
       ]);
     });
@@ -753,7 +907,6 @@ describe(DuplicateService.name, () => {
       const asset1 = AssetFactory.create();
       const asset2 = AssetFactory.create();
       mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset1.id, asset2.id]));
       mocks.duplicateRepository.get.mockResolvedValue({
         duplicateId: 'group-1',
         assets: [asset1 as unknown as MapAsset, asset2 as unknown as MapAsset],
@@ -764,21 +917,20 @@ describe(DuplicateService.name, () => {
       });
 
       expect(result[0].success).toBe(true);
-      expect(mocks.asset.getChecksumsByIds).not.toHaveBeenCalled();
-      expect(mocks.duplicateRepository.createChecksumTombstones).not.toHaveBeenCalled();
+      expect(mocks.galleryAsset.getChecksumsByIds).not.toHaveBeenCalled();
+      expect(mocks.galleryDuplicate.createChecksumTombstones).not.toHaveBeenCalled();
     });
 
     it('should succeed even if tombstone insert fails', async () => {
       const asset1 = AssetFactory.create();
       const asset2 = AssetFactory.create();
       mocks.access.duplicate.checkOwnerAccess.mockResolvedValue(new Set(['group-1']));
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset2.id]));
       mocks.duplicateRepository.get.mockResolvedValue({
         duplicateId: 'group-1',
         assets: [asset1 as unknown as MapAsset, asset2 as unknown as MapAsset],
       });
-      mocks.asset.getChecksumsByIds.mockResolvedValue([{ id: asset2.id, checksum: Buffer.from('aa', 'hex') }]);
-      mocks.duplicateRepository.createChecksumTombstones.mockRejectedValue(new Error('DB error'));
+      mocks.galleryAsset.getChecksumsByIds.mockResolvedValue([{ id: asset2.id, checksum: Buffer.from('aa', 'hex') }]);
+      mocks.galleryDuplicate.createChecksumTombstones.mockRejectedValue(new Error('DB error'));
 
       const result = await sut.resolve(authStub.admin, {
         groups: [{ duplicateId: 'group-1', keepAssetIds: [asset1.id], trashAssetIds: [asset2.id] }],
@@ -800,8 +952,8 @@ describe(DuplicateService.name, () => {
       });
 
       expect(result[0].success).toBe(true);
-      expect(mocks.asset.getChecksumsByIds).not.toHaveBeenCalled();
-      expect(mocks.duplicateRepository.createChecksumTombstones).not.toHaveBeenCalled();
+      expect(mocks.galleryAsset.getChecksumsByIds).not.toHaveBeenCalled();
+      expect(mocks.galleryDuplicate.createChecksumTombstones).not.toHaveBeenCalled();
     });
   });
 
@@ -949,6 +1101,24 @@ describe(DuplicateService.name, () => {
       expect(mocks.asset.upsertJobStatus).toHaveBeenCalledWith(
         ...expectedAssetIds.map((assetId) => ({ assetId, duplicatesDetectedAt: expect.any(Date) })),
       );
+    });
+
+    it('should not merge the existing duplicate group into itself', async () => {
+      const duplicateId = hasDupe.duplicateId;
+      mocks.assetJob.getForSearchDuplicatesJob.mockResolvedValue(hasDupe);
+      mocks.duplicateRepository.search.mockResolvedValue([
+        { assetId: 'asset-3', distance: 0.01, duplicateId },
+        { assetId: 'asset-4', distance: 0.01, duplicateId: 'other-duplicate-id' },
+      ]);
+      mocks.duplicateRepository.merge.mockResolvedValue();
+
+      await sut.handleSearchDuplicates({ id: hasDupe.id });
+
+      expect(mocks.duplicateRepository.merge).toHaveBeenCalledWith({
+        assetIds: ['asset-4', hasDupe.id],
+        targetId: duplicateId,
+        sourceIds: ['other-duplicate-id'],
+      });
     });
 
     it('should remove duplicateId if no duplicates found and asset has duplicateId', async () => {

@@ -1,15 +1,16 @@
 <script lang="ts" generics="T extends { id: string }">
-  import ImageThumbnail from '$lib/components/assets/thumbnail/ImageThumbnail.svelte';
-  import ControlAppBar from '$lib/components/shared-components/ControlAppBar.svelte';
-  import SearchBar from '$lib/elements/SearchBar.svelte';
-  import { handleError } from '$lib/utils/handle-error';
+  import ImageThumbnail from '#lib/components/assets/thumbnail/ImageThumbnail.svelte';
+  import ControlAppBar from '#lib/components/shared-components/ControlAppBar.svelte';
+  import SearchBar from '#lib/elements/SearchBar.svelte';
+  import { handleError } from '#lib/utils/handle-error.ts';
+  import { normalizeSearchString } from '#lib/utils/string-utils.ts';
   import { Button, Icon, IconButton, modalManager, toastManager } from '@immich/ui';
   import { mdiCallMerge, mdiMerge, mdiSwapHorizontal, mdiSwapVertical } from '@mdi/js';
   import { onMount } from 'svelte';
+  import { t } from 'svelte-i18n';
   import { flip } from 'svelte/animate';
   import { quintOut } from 'svelte/easing';
   import { fly } from 'svelte/transition';
-  import { t } from 'svelte-i18n';
 
   interface Props {
     person: T;
@@ -67,14 +68,14 @@
   };
 
   const handleSearch = async () => {
-    const name = searchName.trim().toLowerCase();
+    const name = normalizeSearchString(searchName);
     if (!name) {
       searchedPeople = [];
       return;
     }
 
     if (!searchPeople) {
-      searchedPeople = people.filter((person) => getDisplayName(person).toLowerCase().includes(name));
+      searchedPeople = people.filter((person) => normalizeSearchString(getDisplayName(person)).includes(name));
       return;
     }
 
@@ -248,8 +249,8 @@
         </div>
       </div>
 
-      <div class="flex h-14 w-40 place-items-center gap-4 sm:w-48 md:w-full">
-        <div class="md:w-96">
+      <div class="flex h-14 w-full place-items-center gap-2 md:gap-4">
+        <div class="min-w-0 grow md:w-96 md:grow-0">
           <SearchBar
             bind:name={searchName}
             {showLoadingSpinner}
@@ -275,10 +276,10 @@
       </div>
 
       <div
-        class="mt-6 immich-scrollbar overflow-y-auto rounded-3xl bg-gray-200 p-10 dark:bg-immich-dark-gray"
+        class="mt-4 immich-scrollbar overflow-y-auto rounded-3xl bg-gray-200 p-4 md:mt-6 md:p-10 dark:bg-immich-dark-gray"
         style:max-height={Math.max(screenHeight - 400, 200) + 'px'}
       >
-        <div class="grid-col-2 grid gap-8 md:grid-cols-3 lg:grid-cols-6 xl:grid-cols-8 2xl:grid-cols-10">
+        <div class="grid grid-cols-3 gap-4 sm:grid-cols-4 md:gap-8 lg:grid-cols-6 xl:grid-cols-8 2xl:grid-cols-10">
           {#each visiblePeople as mergePerson (mergePerson.id)}
             <button
               type="button"

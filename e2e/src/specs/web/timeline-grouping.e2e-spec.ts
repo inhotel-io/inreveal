@@ -1,7 +1,7 @@
 import type { AssetMediaResponseDto, LoginResponseDto } from '@immich/sdk';
 import { expect, test } from '@playwright/test';
-import { thumbnailUtils, timelineUtils } from 'src/ui/specs/timeline/utils';
-import { utils } from 'src/utils';
+import { thumbnailUtils, timelineUtils } from 'src/gallery-timeline.js';
+import { utils } from 'src/utils.js';
 
 test.describe('Timeline grouping navigation', () => {
   let admin: LoginResponseDto;
@@ -53,7 +53,11 @@ test.describe('Timeline grouping navigation', () => {
     await targetYearCard.click();
 
     await expect(page.getByTestId('timeline-grouping-month')).toHaveAttribute('aria-pressed', 'true');
-    await page.getByTestId('timeline-bucket-card').filter({ hasText: 'Dec 2000' }).click();
+    await page
+      .getByTestId('timeline-bucket-card')
+      .filter({ hasText: 'December 2000' })
+      .getByTestId('timeline-bucket-card-title')
+      .click();
 
     await expect(page.getByTestId('timeline-grouping-day')).toHaveAttribute('aria-pressed', 'true');
     await expect(page.getByTestId('active-filters-bar')).not.toBeVisible();

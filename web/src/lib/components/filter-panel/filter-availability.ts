@@ -1,12 +1,13 @@
+import { hasAspectChoice } from '#lib/gallery/filter-panel/aspect-class.ts';
 import type { FilterSection, FilterSuggestionsResponse } from './filter-panel';
 
 /**
- * Whether a filter section can do anything for the user right now (#910).
- *
- * - `available`   — render normally.
- * - `empty`       — the current filters narrowed it to nothing; grey it out with `(0)`.
- * - `unavailable` — nothing in this scope could ever populate it; do not render it at all.
- */
+Whether a filter section can do anything for the user right now (#910).
+
+- `available`   — render normally.
+- `empty`       — the current filters narrowed it to nothing; grey it out with `(0)`.
+- `unavailable` — nothing in this scope could ever populate it; do not render it at all.
+*/
 export type SectionAvailability = 'available' | 'empty' | 'unavailable';
 
 export interface AvailabilityInput {
@@ -21,15 +22,15 @@ export interface AvailabilityInput {
 }
 
 /**
- * Whether this section's facet offers the user a choice. Not simply "is the list empty": a control that
- * can only select everything, or only select nothing, is equally useless.
- */
+Whether this section's facet offers the user a choice. Not simply "is the list empty": a control that
+can only select everything, or only select nothing, is equally useless.
+*/
 function isSectionEmpty(section: FilterSection, facets: FilterSuggestionsResponse): boolean {
   switch (section) {
     case 'people': {
       // Zero named people is still useful while unnamed faces exist — the empty state is the only
-      // prompt to name one.
-      return facets.people.length === 0 && !facets.hasUnnamedPeople;
+      // prompt to name one — and while there are photos of unidentified people to list.
+      return facets.people.length === 0 && !facets.hasUnnamedPeople && !facets.hasUnidentifiedPeople;
     }
     case 'location': {
       return facets.countries.length === 0;
@@ -53,12 +54,17 @@ function isSectionEmpty(section: FilterSection, facets: FilterSuggestionsRespons
       return !(facets.mediaTypes.includes('IMAGE') && facets.mediaTypes.includes('VIDEO'));
     }
     case 'favorites': {
-      return !facets.hasFavorites;
+      // A member's shared favorites keep the section useful when the viewer has none of their own.
+      return !facets.hasFavorites && !facets.hasSharedFavorites;
     }
     case 'albums': {
       // Needs both sides: with nothing filed "Has album" is empty, with everything filed "Has no
       // album" is, and either way the control cannot discriminate.
       return !(facets.hasAssetsInAlbum && facets.hasAssetsNotInAlbum);
+    }
+    case 'aspect': {
+      // One class cannot discriminate. A response without the field (an older server) counts as none.
+      return !hasAspectChoice(facets.aspectClasses);
     }
     default: {
       return false;

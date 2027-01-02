@@ -1,8 +1,8 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Insertable } from 'kysely';
-import { OnJob } from 'src/decorators';
-import { BulkIdResponseDto, BulkIdsDto } from 'src/dtos/asset-ids.response.dto';
-import { AuthDto } from 'src/dtos/auth.dto';
+import { OnJob } from 'src/decorators.js';
+import { BulkIdResponseDto, BulkIdsDto } from 'src/dtos/asset-ids.response.dto.js';
+import { AuthDto } from 'src/dtos/auth.dto.js';
 import {
   TagBulkAssetsDto,
   TagBulkAssetsResponseDto,
@@ -10,26 +10,37 @@ import {
   TagResponseDto,
   TagUpdateDto,
   TagUpsertDto,
+  TagsForAssetsResponseDto,
   mapTag,
-} from 'src/dtos/tag.dto';
-import { JobName, JobStatus, Permission, QueueName } from 'src/enum';
-import { TagAssetTable } from 'src/schema/tables/tag-asset.table';
-import { BaseService } from 'src/services/base.service';
-import { addAssets, removeAssets } from 'src/utils/asset.util';
-import { updateLockedColumns } from 'src/utils/database';
-import { upsertTags } from 'src/utils/tag';
+} from 'src/dtos/tag.dto.js';
+import { JobName, JobStatus, Permission, QueueName } from 'src/enum.js';
+import { checkAssetEditAccess } from 'src/gallery/utils/access-grants.js';
+import { galleryTagBulkFeedback } from 'src/gallery/utils/tag-bulk-feedback.js';
+import { ownAssetIds } from 'src/gallery/utils/tag-owner-metadata.js';
+import { Resource } from 'src/resource-paths.js';
+import { TagAssetTable } from 'src/schema/tables/tag-asset.table.js';
+import { BaseService } from 'src/services/base.service.js';
+import { addAssets, removeAssets } from 'src/utils/asset.util.js';
+import { updateLockedColumns } from 'src/utils/database.js';
+import { findOrFail } from 'src/utils/misc.js';
+import { upsertTags } from 'src/utils/tag.js';
 
 @Injectable()
 export class TagService extends BaseService {
   async getAll(auth: AuthDto) {
     const tags = await this.tagRepository.getAll(auth.user.id);
-    return tags.map((tag) => mapTag(tag));
+    return tags.map((tag) => ({ ...mapTag(tag), ownerId: tag.userId }));
   }
 
   async get(auth: AuthDto, id: string): Promise<TagResponseDto> {
     await this.requireAccess({ auth, permission: Permission.TagRead, ids: [id] });
     const tag = await this.findOrFail(id);
     return mapTag(tag);
+  }
+
+  async getAllForAssets(auth: AuthDto, assetIds: string[]): Promise<TagsForAssetsResponseDto[]> {
+    await this.requireAccess({ auth, permission: Permission.AssetUpdate, ids: assetIds });
+    return this.tagRepository.getIdsForAssets(assetIds);
   }
 
   async create(auth: AuthDto, dto: TagCreateDto) {
@@ -51,6 +62,7 @@ export class TagService extends BaseService {
 
     const { color } = dto;
     const tag = await this.tagRepository.create({ userId, value, color, parentId: parent?.id });
+    this.resourceRepository.send({ userIds: [userId], changed: [Resource.tags()] });
 
     return mapTag(tag);
   }
@@ -58,44 +70,84 @@ export class TagService extends BaseService {
   async update(auth: AuthDto, id: string, dto: TagUpdateDto): Promise<TagResponseDto> {
     await this.requireAccess({ auth, permission: Permission.TagUpdate, ids: [id] });
 
-    const { color } = dto;
-    const tag = await this.tagRepository.update(id, { color });
+    const { name, color } = dto;
+    const existing = await this.findOrFail(id);
+
+    let value;
+    if (name) {
+      const parts = existing.value.split('/');
+      parts[parts.length - 1] = name;
+      value = parts.join('/');
+    } else {
+      value = existing.value;
+    }
+
+    const assetIds = value === existing.value ? [] : await this.tagRepository.getAssetIdsByTagId(id);
+    const tag = await this.tagRepository.update(id, { value, color });
+    await this.syncAssetTags(auth, assetIds);
+    this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.tag({ id })] });
+
     return mapTag(tag);
   }
 
   async upsert(auth: AuthDto, dto: TagUpsertDto) {
     const tags = await upsertTags(this.tagRepository, { userId: auth.user.id, tags: dto.tags });
+    if (tags.length > 0) {
+      this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.tags()] });
+    }
+
     return tags.map((tag) => mapTag(tag));
   }
 
   async remove(auth: AuthDto, id: string): Promise<void> {
     await this.requireAccess({ auth, permission: Permission.TagDelete, ids: [id] });
 
-    // TODO sync tag changes for affected assets
-
+    const assetIds = await this.tagRepository.getAssetIdsByTagId(id);
     await this.tagRepository.delete(id);
+    await this.syncAssetTags(auth, assetIds);
+    this.resourceRepository.send({ userIds: [auth.user.id], deleted: [Resource.tag({ id })] });
   }
 
   async bulkTagAssets(auth: AuthDto, dto: TagBulkAssetsDto): Promise<TagBulkAssetsResponseDto> {
     const [tagIds, assetIds] = await Promise.all([
       this.checkAccess({ auth, permission: Permission.TagAsset, ids: dto.tagIds }),
+      checkAssetEditAccess(this.accessRepository, { auth, ids: dto.assetIds }),
+    ]);
+
+    const results = await this.tagRepository.upsertAssetIds(toTagAssets(tagIds, assetIds));
+    const ownAssets = await ownAssetIds(this.accessRepository, auth, assetIds);
+    const changedAssetIds = new Set(results.map((item) => item.assetId));
+    for (const assetId of changedAssetIds) {
+      await this.updateTags(assetId, ownAssets);
+      await this.eventRepository.emit('AssetTag', { assetId, userId: auth.user.id });
+    }
+
+    if (changedAssetIds.size > 0) {
+      this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.tags()] });
+    }
+
+    return { count: changedAssetIds.size, ...galleryTagBulkFeedback(dto, tagIds, assetIds) };
+  }
+
+  async bulkUntagAssets(auth: AuthDto, dto: TagBulkAssetsDto): Promise<TagBulkAssetsResponseDto> {
+    const [tagIds, assetIds] = await Promise.all([
+      this.checkAccess({ auth, permission: Permission.TagAsset, ids: dto.tagIds }),
       this.checkAccess({ auth, permission: Permission.AssetUpdate, ids: dto.assetIds }),
     ]);
 
-    const items: Insertable<TagAssetTable>[] = [];
-    for (const tagId of tagIds) {
-      for (const assetId of assetIds) {
-        items.push({ tagId, assetId });
-      }
+    const results = await this.tagRepository.deleteAssetIds([...tagIds], [...assetIds]);
+    const ownAssets = await ownAssetIds(this.accessRepository, auth, assetIds);
+    const changedAssetIds = new Set(results.map((item) => item.assetId));
+    for (const assetId of changedAssetIds) {
+      await this.updateTags(assetId, ownAssets);
+      await this.eventRepository.emit('AssetUntag', { assetId });
     }
 
-    const results = await this.tagRepository.upsertAssetIds(items);
-    for (const assetId of new Set(results.map((item) => item.assetId))) {
-      await this.updateTags(assetId);
-      await this.eventRepository.emit('AssetTag', { assetId });
+    if (changedAssetIds.size > 0) {
+      this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.tags()] });
     }
 
-    return { count: results.length };
+    return { count: changedAssetIds.size };
   }
 
   async addAssets(auth: AuthDto, id: string, dto: BulkIdsDto): Promise<BulkIdResponseDto[]> {
@@ -104,16 +156,21 @@ export class TagService extends BaseService {
     const results = await addAssets(
       auth,
       { access: this.accessRepository, bulk: this.tagRepository },
-      { parentId: id, assetIds: dto.ids },
+      { parentId: id, assetIds: dto.ids, permission: Permission.AssetUpdate },
     );
 
+    const ownAssets = await ownAssetIds(this.accessRepository, auth, dto.ids);
     for (const { id: assetId, success } of results) {
       if (!success) {
         continue;
       }
 
-      await this.updateTags(assetId);
-      await this.eventRepository.emit('AssetTag', { assetId });
+      await this.updateTags(assetId, ownAssets);
+      await this.eventRepository.emit('AssetTag', { assetId, userId: auth.user.id });
+    }
+
+    if (results.some(({ success }) => success)) {
+      this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.tag({ id })] });
     }
 
     return results;
@@ -128,13 +185,18 @@ export class TagService extends BaseService {
       { parentId: id, assetIds: dto.ids, canAlwaysRemove: Permission.TagDelete },
     );
 
+    const ownAssets = await ownAssetIds(this.accessRepository, auth, dto.ids);
     for (const { id: assetId, success } of results) {
       if (!success) {
         continue;
       }
 
-      await this.updateTags(assetId);
+      await this.updateTags(assetId, ownAssets);
       await this.eventRepository.emit('AssetUntag', { assetId });
+    }
+
+    if (results.some(({ success }) => success)) {
+      this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.tag({ id })] });
     }
 
     return results;
@@ -146,19 +208,35 @@ export class TagService extends BaseService {
     return JobStatus.Success;
   }
 
-  private async findOrFail(id: string) {
-    const tag = await this.tagRepository.get(id);
-    if (!tag) {
-      throw new BadRequestException('Tag not found');
-    }
-    return tag;
+  private findOrFail(id: string) {
+    return findOrFail(() => this.tagRepository.get(id), 'Tag');
   }
 
-  private async updateTags(assetId: string) {
+  private async updateTags(assetId: string, ownAssets: Set<string>) {
+    // Gallery: only the asset owner's own tag change may touch their metadata (tag-owner-metadata.ts)
+    if (!ownAssets.has(assetId)) {
+      return;
+    }
     const { tags } = await this.assetRepository.getForUpdateTags(assetId);
     await this.assetRepository.upsertExif({
       exif: updateLockedColumns({ assetId, tags: tags.map(({ value }) => value) }),
       lockedPropertiesBehavior: 'append',
     });
   }
+
+  private async syncAssetTags(auth: AuthDto, assetIds: string[]) {
+    if (assetIds.length === 0) {
+      return;
+    }
+
+    const ownAssets = await ownAssetIds(this.accessRepository, auth, assetIds);
+    for (const assetId of assetIds) {
+      await this.updateTags(assetId, ownAssets);
+    }
+
+    await this.jobRepository.queueAll(assetIds.map((id) => ({ name: JobName.SidecarWrite, data: { id } })));
+  }
 }
+
+const toTagAssets = (tagIds: Set<string>, assetIds: Set<string>): Insertable<TagAssetTable>[] =>
+  [...tagIds].flatMap((tagId) => [...assetIds].map((assetId) => ({ tagId, assetId })));
